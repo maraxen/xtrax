@@ -43,6 +43,8 @@ from xtrax.export.divergence import (
     validate_probe_deps,
 )
 from xtrax.export.hf_weights import (
+    CheckpointKeyError,
+    CheckpointKeyReport,
     HFWeightsError,
     LoadedWeights,
     WeightReport,
@@ -125,6 +127,8 @@ __all__ = [
     "VULKAN_SPIRV",
     "WASM32",
     "Backend",
+    "CheckpointKeyError",
+    "CheckpointKeyReport",
     "CompileError",
     "CompileResult",
     "ComposerError",

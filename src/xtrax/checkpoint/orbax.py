@@ -9,8 +9,11 @@ adopted here (debt #739). The on-disk layout is unchanged: checkpoints written
 through the legacy kwargs by earlier xtrax releases restore as before.
 """
 
+from collections.abc import Collection
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from xtrax.checkpoint.accounting import account_checkpoint_keys, flatten_tree_keys, load_from_tree
 
 try:
     import orbax.checkpoint as ocp
@@ -109,23 +112,51 @@ def save_checkpoint(
     manager.wait_until_finished()
 
 
+def _extract_checkpoint_metadata_tree(manager: CheckpointManager, step: int) -> Any | None:
+    """Return the item metadata PyTree for ``step`` when the manager exposes it."""
+    if not hasattr(manager, "item_metadata"):
+        return None
+    meta = manager.item_metadata(step)
+    if meta is None:
+        return None
+    try:
+        meta_item = meta[_ITEM]
+    except (KeyError, TypeError):
+        return None
+    if meta_item is None:
+        return None
+    return getattr(meta_item, "tree", meta_item)
+
+
 def load_checkpoint(
     manager: CheckpointManager,
     state_template: ResumableState,
     step: int | None = None,
+    *,
+    allowlist: Collection[str] = (),
+    allow_missing: bool = False,
+    allow_unused: bool = False,
+    strict: bool = True,
 ) -> ResumableState:
-    """Load a checkpoint from the manager.
+    """Load a checkpoint from the manager with fail-closed key accounting.
 
     Args:
         manager: CheckpointManager instance.
         state_template: Template ResumableState for pytree structure.
             Required for orbax to reconstruct the pytree.
         step: Step number to load. If None, uses latest_step().
+        allowlist: Checkpoint key paths explicitly permitted to go unused.
+        allow_missing: Permit expected template keys absent from the checkpoint.
+        allow_unused: Permit un-allowlisted unused checkpoint keys.
+        strict: When True (default), refuse unexcused missing or unused keys with
+            :class:`CheckpointKeyError`.
 
     Returns:
         The loaded ResumableState.
 
     Raises:
+        CheckpointKeyError: When ``strict=True`` and checkpoint keys mismatch
+            ``state_template`` outside ``allowlist`` / explicit flags.
         FileNotFoundError: If checkpoint doesn't exist or directory is empty.
     """
     ocp_mod = require_orbax()
@@ -135,8 +166,42 @@ def load_checkpoint(
         if step is None:
             raise FileNotFoundError("No checkpoints found in directory")
 
-    # Restore the checkpoint
+    need_partial = False
+    meta_tree = _extract_checkpoint_metadata_tree(manager, step)
+    if meta_tree is not None:
+        ckpt_keys = flatten_tree_keys(meta_tree).keys()
+        tmpl_keys = flatten_tree_keys(state_template).keys()
+        report = account_checkpoint_keys(
+            ckpt_keys,
+            tmpl_keys,
+            allowlist=allowlist,
+            allow_missing=allow_missing,
+            allow_unused=allow_unused,
+            strict=strict,
+            source=f"step {step}",
+        )
+        need_partial = bool(report.allowlisted_keys or report.missing_keys or report.unused_keys)
+
+    if need_partial:
+        # Restore without template/partial_restore: orbax 0.11.x's tree_trim
+        # enforces strict=True inside partial_restore and rejects mismatched keys.
+        raw_loaded = manager.restore(
+            step,
+            args=ocp_mod.args.Composite(**{_ITEM: ocp_mod.args.PyTreeRestore()}),
+        )[_ITEM]
+        reconstructed, _ = load_from_tree(
+            state_template,
+            flatten_tree_keys(raw_loaded),
+            allowlist=allowlist,
+            allow_missing=allow_missing,
+            allow_unused=allow_unused,
+            strict=strict,
+            source=f"step {step}",
+        )
+        return reconstructed
+
     loaded = manager.restore(
-        step, args=ocp_mod.args.Composite(**{_ITEM: ocp_mod.args.PyTreeRestore(state_template)})
+        step,
+        args=ocp_mod.args.Composite(**{_ITEM: ocp_mod.args.PyTreeRestore(state_template)}),
     )
     return loaded[_ITEM]
