@@ -128,6 +128,74 @@ def _read_safetensors(repo_id: str | None, filename: str, local_path: Path | Non
     return load_file(path)
 
 
+def _account_hf_keys(
+    tensor_keys: Collection[str],
+    *,
+    expected_keys: Collection[str] | None,
+    allowlist: Collection[str],
+    allow_missing: bool,
+    allow_unused: bool,
+    strict: bool,
+    source: str,
+) -> tuple[CheckpointKeyReport | None, frozenset[str] | None]:
+    """Run fail-closed key accounting for ``load_hf_weights`` when ``expected_keys`` is set."""
+    if expected_keys is None:
+        return None, None
+    expected_set = frozenset(expected_keys)
+    try:
+        key_report = account_checkpoint_keys(
+            tensor_keys,
+            expected_set,
+            allowlist=allowlist,
+            allow_missing=allow_missing,
+            allow_unused=allow_unused,
+            strict=strict,
+            source=source,
+        )
+    except CheckpointKeyError as exc:
+        raise _HFCheckpointKeyError(
+            str(exc),
+            missing_keys=exc.missing_keys,
+            unused_keys=exc.unused_keys,
+            allowlisted_keys=exc.allowlisted_keys,
+            source=exc.source,
+        ) from exc
+    return key_report, expected_set
+
+
+def _cast_hf_tensors(
+    tensors: dict[str, Any],
+    *,
+    expected_set: frozenset[str] | None,
+    target: Target,
+    request_features: frozenset[str],
+    cast_to: str,
+) -> tuple[dict[str, Any], list[str]]:
+    """Filter to ``expected_set`` (when provided) and cast tensor dtypes inside ``target``."""
+    import jax.numpy as jnp
+
+    cast: list[str] = []
+    out: dict[str, Any] = {}
+    for name in sorted(tensors):
+        if expected_set is not None and name not in expected_set:
+            continue
+        arr = tensors[name]
+        current = dtype_name(arr.dtype)
+        if current == "f64":
+            msg = (
+                f"tensor {name!r} is f64, which no target carries: IREE demotes it "
+                f"to f32 and rewrites the artifact's signature. Cast it yourself, "
+                f"so the precision loss is a decision rather than a surprise."
+            )
+            raise DtypeNotSupportedError(msg)
+        if _accepts(target, current, request_features):
+            out[name] = jnp.asarray(arr)
+            continue
+        cast.append(f"{name}: {current} -> {cast_to}")
+        out[name] = jnp.asarray(arr).astype(jnp.dtype(_numpy_name(cast_to)))
+    return out, cast
+
+
 def load_hf_weights(
     repo_id: str | None = None,
     target: Target | None = None,
@@ -197,56 +265,29 @@ def load_hf_weights(
         )
         raise DtypeNotSupportedError(msg)
 
-    import jax.numpy as jnp
-
     tensors = _read_safetensors(repo_id, filename, local_path)
     source = str(local_path) if local_path is not None else f"{repo_id}/{filename}"
     if not tensors:
         msg = f"{source} contained no tensors"
         raise HFWeightsError(msg)
 
-    key_report: CheckpointKeyReport | None = None
-    expected_set: frozenset[str] | None = None
-    if expected_keys is not None:
-        expected_set = frozenset(expected_keys)
-        try:
-            key_report = account_checkpoint_keys(
-                tensors.keys(),
-                expected_set,
-                allowlist=allowlist,
-                allow_missing=allow_missing,
-                allow_unused=allow_unused,
-                strict=strict,
-                source=source,
-            )
-        except CheckpointKeyError as exc:
-            raise _HFCheckpointKeyError(
-                str(exc),
-                missing_keys=exc.missing_keys,
-                unused_keys=exc.unused_keys,
-                allowlisted_keys=exc.allowlisted_keys,
-                source=exc.source,
-            ) from exc
+    key_report, expected_set = _account_hf_keys(
+        tensors.keys(),
+        expected_keys=expected_keys,
+        allowlist=allowlist,
+        allow_missing=allow_missing,
+        allow_unused=allow_unused,
+        strict=strict,
+        source=source,
+    )
 
-    cast: list[str] = []
-    out: dict[str, Any] = {}
-    for name in sorted(tensors):
-        if expected_set is not None and name not in expected_set:
-            continue
-        arr = tensors[name]
-        current = dtype_name(arr.dtype)
-        if current == "f64":
-            msg = (
-                f"tensor {name!r} is f64, which no target carries: IREE demotes it "
-                f"to f32 and rewrites the artifact's signature. Cast it yourself, "
-                f"so the precision loss is a decision rather than a surprise."
-            )
-            raise DtypeNotSupportedError(msg)
-        if _accepts(target, current, request_features):
-            out[name] = jnp.asarray(arr)
-            continue
-        cast.append(f"{name}: {current} -> {cast_to}")
-        out[name] = jnp.asarray(arr).astype(jnp.dtype(_numpy_name(cast_to)))
+    out, cast = _cast_hf_tensors(
+        tensors,
+        expected_set=expected_set,
+        target=target,
+        request_features=request_features,
+        cast_to=cast_to,
+    )
 
     return LoadedWeights(
         tensors=out,

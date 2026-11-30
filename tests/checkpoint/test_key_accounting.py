@@ -195,6 +195,34 @@ class TestOrbaxLoadCheckpointAccounting:
         np.testing.assert_array_equal(restored["w"], jnp.array([4.0]))
         np.testing.assert_array_equal(restored["new_bias"], jnp.array([7.0]))
 
+    def test_partial_restore_reconstructs_struct_container(self, tmp_path) -> None:
+        mgr = get_checkpoint_manager(tmp_path)
+        save_checkpoint(
+            mgr,
+            {
+                "layer": _ToyWeights(weight=jnp.array([1.0, 2.0]), bias=jnp.array([3.0])),
+                "stale": jnp.array([9.0]),
+            },
+            step=0,
+        )
+        template = {
+            "layer": _ToyWeights(weight=jnp.zeros((2,)), bias=jnp.zeros((1,))),
+            "extra_new": jnp.array([5.0]),
+        }
+
+        restored = load_checkpoint(
+            mgr,
+            template,
+            step=0,
+            allowlist=["stale"],
+            allow_missing=True,
+        )
+        assert isinstance(restored["layer"], _ToyWeights)
+        np.testing.assert_array_equal(restored["layer"].weight, jnp.array([1.0, 2.0]))
+        np.testing.assert_array_equal(restored["layer"].bias, jnp.array([3.0]))
+        np.testing.assert_array_equal(restored["extra_new"], jnp.array([5.0]))
+        assert "stale" not in restored
+
 
 class TestLoadHfWeightsKeyAccounting:
     def test_strict_rejects_unused_passes_allowlist_and_reports_missing(

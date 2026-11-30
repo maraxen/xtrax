@@ -13,7 +13,7 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from xtrax.checkpoint.accounting import account_checkpoint_keys, flatten_tree_keys
+from xtrax.checkpoint.accounting import account_checkpoint_keys, flatten_tree_keys, load_from_tree
 
 try:
     import orbax.checkpoint as ocp
@@ -112,6 +112,22 @@ def save_checkpoint(
     manager.wait_until_finished()
 
 
+def _extract_checkpoint_metadata_tree(manager: CheckpointManager, step: int) -> Any | None:
+    """Return the item metadata PyTree for ``step`` when the manager exposes it."""
+    if not hasattr(manager, "item_metadata"):
+        return None
+    meta = manager.item_metadata(step)
+    if meta is None:
+        return None
+    try:
+        meta_item = meta[_ITEM]
+    except (KeyError, TypeError):
+        return None
+    if meta_item is None:
+        return None
+    return getattr(meta_item, "tree", meta_item)
+
+
 def load_checkpoint(
     manager: CheckpointManager,
     state_template: ResumableState,
@@ -151,34 +167,41 @@ def load_checkpoint(
             raise FileNotFoundError("No checkpoints found in directory")
 
     need_partial = False
-    if hasattr(manager, "item_metadata"):
-        meta = manager.item_metadata(step)
-        if meta is not None:
-            try:
-                meta_item = meta[_ITEM]
-            except (KeyError, TypeError):
-                meta_item = None
-            meta_tree = getattr(meta_item, "tree", meta_item) if meta_item is not None else None
-            if meta_tree is not None:
-                ckpt_keys = flatten_tree_keys(meta_tree).keys()
-                tmpl_keys = flatten_tree_keys(state_template).keys()
-                report = account_checkpoint_keys(
-                    ckpt_keys,
-                    tmpl_keys,
-                    allowlist=allowlist,
-                    allow_missing=allow_missing,
-                    allow_unused=allow_unused,
-                    strict=strict,
-                    source=f"step {step}",
-                )
-                need_partial = bool(
-                    report.allowlisted_keys or report.missing_keys or report.unused_keys
-                )
+    meta_tree = _extract_checkpoint_metadata_tree(manager, step)
+    if meta_tree is not None:
+        ckpt_keys = flatten_tree_keys(meta_tree).keys()
+        tmpl_keys = flatten_tree_keys(state_template).keys()
+        report = account_checkpoint_keys(
+            ckpt_keys,
+            tmpl_keys,
+            allowlist=allowlist,
+            allow_missing=allow_missing,
+            allow_unused=allow_unused,
+            strict=strict,
+            source=f"step {step}",
+        )
+        need_partial = bool(report.allowlisted_keys or report.missing_keys or report.unused_keys)
 
-    restore_args = (
-        ocp_mod.args.PyTreeRestore(state_template, partial_restore=True)
-        if need_partial
-        else ocp_mod.args.PyTreeRestore(state_template)
+    if need_partial:
+        # Restore without template/partial_restore: orbax 0.11.x's tree_trim
+        # enforces strict=True inside partial_restore and rejects mismatched keys.
+        raw_loaded = manager.restore(
+            step,
+            args=ocp_mod.args.Composite(**{_ITEM: ocp_mod.args.PyTreeRestore()}),
+        )[_ITEM]
+        reconstructed, _ = load_from_tree(
+            state_template,
+            flatten_tree_keys(raw_loaded),
+            allowlist=allowlist,
+            allow_missing=allow_missing,
+            allow_unused=allow_unused,
+            strict=strict,
+            source=f"step {step}",
+        )
+        return reconstructed
+
+    loaded = manager.restore(
+        step,
+        args=ocp_mod.args.Composite(**{_ITEM: ocp_mod.args.PyTreeRestore(state_template)}),
     )
-    loaded = manager.restore(step, args=ocp_mod.args.Composite(**{_ITEM: restore_args}))
     return loaded[_ITEM]
