@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 from xtrax.export.hf_weights import (
+    CheckpointKeyError,
     HFWeightsError,
     LoadedWeights,
     WeightReport,
@@ -214,3 +215,73 @@ class TestNumpyNameExpansion:
         path = _write(tmp_path / "m.safetensors", {"w": np.ones((2,), dtype=np.int8)})
         loaded = load_hf_weights(target=target, local_path=path, cast_to="bool")
         assert loaded.tensors["w"].dtype == jnp.bool_
+
+
+class TestCheckpointKeyAccounting:
+    def test_strict_refuses_silently_unused_checkpoint_keys(self, bf16_checkpoint):
+        with pytest.raises(CheckpointKeyError) as excinfo:
+            load_hf_weights(
+                target=NATIVE,
+                local_path=bf16_checkpoint,
+                expected_keys={"layer.0.weight", "layer.0.bias"},
+            )
+        err = excinfo.value
+        assert isinstance(err, HFWeightsError)
+        assert err.unused_keys == ("layer.1.weight",)
+        assert err.missing_keys == ()
+        assert "layer.1.weight" in str(err)
+
+    def test_explicit_allowlist_passes_and_excludes_ignored_tensors(self, tmp_path):
+        path = _write(
+            tmp_path / "model.safetensors",
+            {
+                "layer.0.weight": np.ones((2, 2), dtype=jnp.bfloat16),
+                "ignored_f64_head": np.ones((2,), dtype=np.float64),
+            },
+        )
+        loaded = load_hf_weights(
+            target=NATIVE,
+            local_path=path,
+            expected_keys={"layer.0.weight"},
+            allowlist={"ignored_f64_head"},
+        )
+        assert set(loaded.tensors) == {"layer.0.weight"}
+        assert loaded.report.tensors_seen == 2
+        assert loaded.report.key_accounting is not None
+        assert loaded.report.key_accounting.ok is True
+        assert loaded.report.key_accounting.allowlisted_keys == ("ignored_f64_head",)
+
+    def test_missing_and_unused_keys_reported_together(self, bf16_checkpoint):
+        with pytest.raises(CheckpointKeyError) as excinfo:
+            load_hf_weights(
+                target=NATIVE,
+                local_path=bf16_checkpoint,
+                expected_keys={"layer.0.weight", "layer.0.bias", "layer.2.weight"},
+            )
+        err = excinfo.value
+        assert err.missing_keys == ("layer.2.weight",)
+        assert err.unused_keys == ("layer.1.weight",)
+        assert "layer.2.weight" in str(err)
+        assert "layer.1.weight" in str(err)
+
+    def test_non_strict_returns_inventory_without_raising(self, bf16_checkpoint):
+        loaded = load_hf_weights(
+            target=NATIVE,
+            local_path=bf16_checkpoint,
+            expected_keys={"layer.0.weight", "layer.2.weight"},
+            strict=False,
+        )
+        assert set(loaded.tensors) == {"layer.0.weight"}
+        acct = loaded.report.key_accounting
+        assert acct is not None
+        assert acct.ok is False
+        assert acct.missing_keys == ("layer.2.weight",)
+        assert acct.unused_keys == ("layer.0.bias", "layer.1.weight")
+
+    def test_allowlist_without_expected_keys_raises(self, bf16_checkpoint):
+        with pytest.raises(ValueError, match="expected_keys"):
+            load_hf_weights(
+                target=NATIVE,
+                local_path=bf16_checkpoint,
+                allowlist={"layer.1.weight"},
+            )
