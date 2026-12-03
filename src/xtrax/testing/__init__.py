@@ -10,6 +10,12 @@ JAX and torch generators are different streams. Feed both sides one
 """
 
 from xtrax.testing.guard import SelfParityError, assert_distinct_callables
+from xtrax.testing.invariants import (
+    DynamicalDriftResult,
+    build_dynamical_probe_payload,
+    build_structural_probe_payload,
+    verify_dynamical_drift,
+)
 from xtrax.testing.lanes import (
     CollapsedSamplerResult,
     DistributionalResult,
@@ -39,6 +45,7 @@ from xtrax.testing.triton_lowering import (
 __all__ = [
     "CollapsedSamplerResult",
     "DistributionalResult",
+    "DynamicalDriftResult",
     "InjectedSource",
     "KnobCoverage",
     "NegativeControl",
@@ -52,6 +59,8 @@ __all__ = [
     "TritonLoweringResult",
     "align_logits",
     "assert_distinct_callables",
+    "build_dynamical_probe_payload",
+    "build_structural_probe_payload",
     "collapsed_sampler_lane",
     "distributional_lane",
     "knob_coverage",
@@ -60,5 +69,6 @@ __all__ = [
     "order_from_randn",
     "require_negative_control",
     "teacher_forced_lane",
+    "verify_dynamical_drift",
     "verify_triton_lowering",
 ]

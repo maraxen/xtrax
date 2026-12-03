@@ -12,6 +12,7 @@ Zero module-level ``jax`` import and strictly scoped within
 import dataclasses
 import enum
 import math
+import re
 
 from xtrax.profiling.claims import (
     CONTRACT_VERSION,
@@ -81,6 +82,125 @@ class TriageThresholds:
         "5090",
         "rtx_pro_6000",
     )
+    min_theoretical_occupancy_flag: float = 0.50
+    reg_cliff_regs_flag: int = 65
+    reg_cliff_threads_per_block: int = 256
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ArchProfile:
+    """NVIDIA SM resource ceilings and FP64 ratio for arch-aware triage."""
+
+    sm_arch: str
+    max_warps_per_sm: int
+    max_blocks_per_sm: int
+    regs_per_sm: int
+    reg_alloc_unit_warp: int
+    reg_alloc_unit_thread: int
+    max_smem_bytes: int
+    fp64_ratio: str
+    low_fp64: bool
+
+
+_ARCH_PROFILES: dict[str, ArchProfile] = {
+    "sm_80": ArchProfile(
+        sm_arch="sm_80",
+        max_warps_per_sm=64,
+        max_blocks_per_sm=32,
+        regs_per_sm=65536,
+        reg_alloc_unit_warp=256,
+        reg_alloc_unit_thread=8,
+        max_smem_bytes=166912,
+        fp64_ratio="1:2",
+        low_fp64=False,
+    ),
+    "sm_89": ArchProfile(
+        sm_arch="sm_89",
+        max_warps_per_sm=48,
+        max_blocks_per_sm=24,
+        regs_per_sm=65536,
+        reg_alloc_unit_warp=256,
+        reg_alloc_unit_thread=8,
+        max_smem_bytes=102400,
+        fp64_ratio="1:64",
+        low_fp64=True,
+    ),
+    "sm_90": ArchProfile(
+        sm_arch="sm_90",
+        max_warps_per_sm=64,
+        max_blocks_per_sm=32,
+        regs_per_sm=65536,
+        reg_alloc_unit_warp=256,
+        reg_alloc_unit_thread=8,
+        max_smem_bytes=233472,
+        fp64_ratio="1:2",
+        low_fp64=False,
+    ),
+    "sm_120": ArchProfile(
+        sm_arch="sm_120",
+        max_warps_per_sm=48,
+        max_blocks_per_sm=24,
+        regs_per_sm=65536,
+        reg_alloc_unit_warp=256,
+        reg_alloc_unit_thread=8,
+        max_smem_bytes=102400,
+        fp64_ratio="1:64",
+        low_fp64=True,
+    ),
+}
+
+
+def _normalize_compute_capability(compute_capability: str | None) -> str | None:
+    """Normalize ``'8.9'`` / ``'sm_89'`` / ``'12.0'`` into ``'sm_<cc>'``."""
+    if compute_capability is None:
+        return None
+    raw = compute_capability.strip().lower()
+    if not raw:
+        return None
+    sm_match = re.fullmatch(r"sm_(\d+)", raw)
+    if sm_match:
+        return f"sm_{int(sm_match.group(1))}"
+    cc_match = re.fullmatch(r"(\d+)\.(\d+)", raw)
+    if cc_match:
+        return f"sm_{int(cc_match.group(1))}{int(cc_match.group(2))}"
+    return None
+
+
+def resolve_arch_profile(
+    device_kind: str | None,
+    compute_capability: str | None = None,
+) -> ArchProfile | None:
+    """Resolve an :class:`ArchProfile` from ``compute_capability`` or ``device_kind``.
+
+    Supported architectures are ``sm_80`` (A100), ``sm_89`` (L40S/L4/RTX 4090),
+    ``sm_90`` (H100/H200), and ``sm_120`` (RTX 5090 / RTX PRO 6000 Blackwell).
+    ``sm_100`` (B200) is intentionally distinct and never aliased to ``sm_120``.
+    """
+    cc_sm = _normalize_compute_capability(compute_capability)
+    if cc_sm is not None:
+        return _ARCH_PROFILES.get(cc_sm)
+    if not device_kind or not device_kind.strip():
+        return None
+    norm = re.sub(r"[^a-z0-9]+", "_", device_kind.lower()).strip("_")
+    tokens = set(norm.split("_"))
+    if norm in _ARCH_PROFILES:
+        return _ARCH_PROFILES[norm]
+    if "sm_100" in norm or bool(tokens & {"b200", "gb200"}):
+        return None
+    if "a100" in tokens:
+        return _ARCH_PROFILES["sm_80"]
+    if bool(tokens & {"l40s", "l40", "l4", "4090"}) or "rtx_4090" in norm:
+        return _ARCH_PROFILES["sm_89"]
+    if bool(tokens & {"h100", "h200"}):
+        return _ARCH_PROFILES["sm_90"]
+    if (
+        "rtx_pro_6000_blackwell" in norm
+        or "rtx_pro_6000" in norm
+        or "rtx_5090" in norm
+        or "5090" in tokens
+    ):
+        return _ARCH_PROFILES["sm_120"]
+    return None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -189,20 +309,27 @@ def _rule_fp64_saturation(
 
     f64_vregs = _max_metric_across((prod, diag), "ptx_f64_vregs_max") or 0.0
     dev = (prod.device_kind or "").lower()
-    low_fp64_dev = any(sub in dev for sub in thresholds.low_fp64_device_substrings)
+    arch = _resolve_arch_for_bundle(prod, diag)
+    low_fp64_dev = (arch is not None and arch.low_fp64) or any(
+        sub in dev for sub in thresholds.low_fp64_device_substrings
+    )
     if not (low_fp64_dev or f64_vregs > 0.0):
         return None
 
     top_name, _ = _top_scope_share(diag)
+    evidence: dict[str, float | str] = {
+        "mixed_over_single_ratio": ratio,
+        "ptx_f64_vregs_max": f64_vregs,
+        "device_kind": prod.device_kind or "",
+    }
+    if arch is not None:
+        evidence["sm_arch"] = arch.sm_arch
+        evidence["fp64_ratio"] = arch.fp64_ratio
     return BottleneckFinding(
         category=BottleneckCategory.FP64_PIPE_SATURATION,
         severity="high",
         target_kernel=top_name,
-        evidence={
-            "mixed_over_single_ratio": ratio,
-            "ptx_f64_vregs_max": f64_vregs,
-            "device_kind": prod.device_kind or "",
-        },
+        evidence=evidence,
         summary=(
             f"Mixed precision slowdown {ratio:.2f}x with "
             f"device_kind={prod.device_kind!r} / f64_vregs={f64_vregs:.0f}."
@@ -250,18 +377,104 @@ def _rule_spatial_dead_work(
     )
 
 
+def _resolve_arch_for_bundle(
+    prod: ProbeRecord,
+    diag: ProbeRecord | None,
+) -> ArchProfile | None:
+    """Resolve an :class:`ArchProfile` from ``prod`` / ``diag`` device metadata."""
+    device_kind = prod.device_kind or (diag.device_kind if diag is not None else None)
+    sm_arch = prod.config.get("sm_arch") or (
+        diag.config.get("sm_arch") if diag is not None else None
+    )
+    return resolve_arch_profile(device_kind, sm_arch)
+
+
+def _resolve_block_threads(
+    prod: ProbeRecord,
+    diag: ProbeRecord | None,
+    default_threads: int,
+) -> int:
+    """Read ``ptx_block_threads`` from ``diag``/``prod`` metrics or config."""
+    for rec in (diag, prod):
+        if rec is None:
+            continue
+        raw_val: float | str | None = rec.metrics.get("ptx_block_threads")
+        if raw_val is None:
+            raw_val = rec.config.get("ptx_block_threads")
+        if raw_val is None:
+            continue
+        try:
+            parsed = float(raw_val)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(parsed) and parsed >= 1.0:
+            return int(math.ceil(parsed))
+    return max(1, int(default_threads))
+
+
+def _active_warps_for_regs(
+    arch: ArchProfile,
+    phys_regs: int,
+    block_warps: int,
+) -> tuple[int, int]:
+    """Compute ``(aligned_regs_per_thread, active_warps_per_sm)`` with block snapping."""
+    if phys_regs <= 0:
+        max_by_blocks = min(arch.max_warps_per_sm, arch.max_blocks_per_sm * block_warps)
+        return 0, max_by_blocks
+    unit_t = arch.reg_alloc_unit_thread
+    aligned = ((phys_regs + unit_t - 1) // unit_t) * unit_t
+    regs_per_warp = max(arch.reg_alloc_unit_warp, aligned * 32)
+    max_warps_by_regs = arch.regs_per_sm // regs_per_warp
+    snapped = (max_warps_by_regs // block_warps) * block_warps
+    active_warps = min(arch.max_warps_per_sm, snapped, arch.max_blocks_per_sm * block_warps)
+    return aligned, active_warps
+
+
+def _evaluate_arch_occupancy_cliff(
+    arch: ArchProfile | None,
+    phys_regs: float | None,
+    block_threads: int,
+    thresholds: TriageThresholds,
+) -> tuple[bool, dict[str, float | str]]:
+    """Evaluate arch-normalized occupancy and the 64 -> 72 reg/thread cliff."""
+    if arch is None:
+        return False, {}
+    arch_ev: dict[str, float | str] = {
+        "sm_arch": arch.sm_arch,
+        "max_warps_per_sm": float(arch.max_warps_per_sm),
+        "max_blocks_per_sm": float(arch.max_blocks_per_sm),
+        "fp64_ratio": arch.fp64_ratio,
+    }
+    if phys_regs is None or not math.isfinite(phys_regs) or phys_regs <= 0.0:
+        return False, arch_ev
+    block_warps = max(1, (block_threads + 31) // 32)
+    aligned, active_warps = _active_warps_for_regs(arch, int(math.ceil(phys_regs)), block_warps)
+    _, ref_warps = _active_warps_for_regs(arch, 64, block_warps)
+    theoretical_occ = active_warps / arch.max_warps_per_sm
+    arch_ev["aligned_regs_per_thread"] = float(aligned)
+    arch_ev["theoretical_occupancy"] = theoretical_occ
+    occ_low = theoretical_occ < thresholds.min_theoretical_occupancy_flag
+    occ_drop_25pct = ref_warps > 0 and (active_warps * 4 <= ref_warps * 3)
+    cliff_hit = phys_regs >= thresholds.reg_cliff_regs_flag and (occ_low or occ_drop_25pct)
+    return cliff_hit, arch_ev
+
+
 def _rule_register_spill(
     prod: ProbeRecord,
     diag: ProbeRecord | None,
     thresholds: TriageThresholds,
 ) -> BottleneckFinding | None:
-    """Flag PTX local-memory register spills or high register pressure."""
+    """Flag PTX local-memory register spills, high register pressure, or occupancy cliffs."""
     records = (diag, prod)
     spill_bytes = _max_metric_across(records, "ptxas_spill_bytes_max")
     triton_spills = _max_metric_across(records, "triton_spills_max")
     lmem_bytes = _max_metric_across(records, "ptx_lmem_bytes_max")
     phys_regs = _max_metric_across(records, "ptxas_regs_max")
     vregs = _max_metric_across(records, "ptx_vregs_max")
+
+    arch = _resolve_arch_for_bundle(prod, diag)
+    block_threads = _resolve_block_threads(prod, diag, thresholds.reg_cliff_threads_per_block)
+    cliff_hit, arch_ev = _evaluate_arch_occupancy_cliff(arch, phys_regs, block_threads, thresholds)
 
     triggered = any(
         (
@@ -270,12 +483,13 @@ def _rule_register_spill(
             lmem_bytes is not None and lmem_bytes >= thresholds.ptx_lmem_bytes_flag,
             phys_regs is not None and phys_regs >= thresholds.ptx_regs_flag,
             phys_regs is None and vregs is not None and vregs >= thresholds.ptx_vregs_flag,
+            cliff_hit,
         )
     )
     if not triggered:
         return None
 
-    evidence: dict[str, float | str] = {}
+    evidence: dict[str, float | str] = dict(arch_ev)
     for key, val in (
         ("ptxas_spill_bytes_max", spill_bytes),
         ("triton_spills_max", triton_spills),
@@ -291,7 +505,10 @@ def _rule_register_spill(
         severity="high",
         target_kernel=top_name,
         evidence=evidence,
-        summary="Register pressure / local memory spilling detected in compiled PTX/ptxas.",
+        summary=(
+            "Register pressure / occupancy cliff / local memory spilling detected in "
+            "compiled PTX/ptxas."
+        ),
         playbook_ref=(
             "agent_assets/skills/xtrax-optimizing/references/kernel-optimization-loop.md"
             "#register-spill-pressure"
@@ -438,8 +655,10 @@ def triage_probe_bundle(
 
 
 __all__ = [
+    "ArchProfile",
     "BottleneckCategory",
     "BottleneckFinding",
     "TriageThresholds",
+    "resolve_arch_profile",
     "triage_probe_bundle",
 ]

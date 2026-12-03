@@ -16,6 +16,10 @@ from types import TracebackType
 from typing import Any
 
 BACKEND_COMPILE_EVENT = "/jax/core/compile/backend_compile_duration"
+CACHE_HIT_EVENT = "/jax/compilation_cache/cache_hits"
+CACHE_MISS_EVENT = "/jax/compilation_cache/cache_misses"
+CACHE_TIME_SAVED_EVENT = "/jax/compilation_cache/compile_time_saved_sec"
+CACHE_RETRIEVAL_TIME_EVENT = "/jax/compilation_cache/cache_retrieval_time_sec"
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,44 +155,89 @@ def explain_cache_miss(
 
 
 class BackendCompileCount:
-    """Compilations observed inside :func:`count_backend_compiles`.
+    """Compilations and cache events observed inside :func:`count_backend_compiles`.
 
     ``count`` is the number of backend-compile events. ``seconds`` is their
-    summed duration, as JAX reported it.
+    summed duration, as JAX reported it. ``cache_hits`` and ``cache_misses``
+    count persistent compilation cache events; ``compile_time_saved_seconds``
+    and ``cache_retrieval_seconds`` sum their reported durations.
     """
 
     def __init__(self) -> None:
         self.count = 0
         self.seconds = 0.0
-        # One bound method, stored once: unregister matches by this object.
+        self.cache_hits = 0
+        self.cache_misses = 0
+        self.compile_time_saved_seconds = 0.0
+        self.cache_retrieval_seconds = 0.0
+        # Bound methods stored once: unregister matches by these objects.
         self._listener = self._on_duration
+        self._event_listener = self._on_event
 
     def _on_duration(self, event: str, duration_secs: float, **_: object) -> None:
         if event == BACKEND_COMPILE_EVENT:
             self.count += 1
             self.seconds += float(duration_secs)
+        elif event == CACHE_TIME_SAVED_EVENT:
+            self.compile_time_saved_seconds += float(duration_secs)
+        elif event == CACHE_RETRIEVAL_TIME_EVENT:
+            self.cache_retrieval_seconds += float(duration_secs)
+
+    def _on_event(self, event: str, **_: object) -> None:
+        if event == CACHE_HIT_EVENT:
+            self.cache_hits += 1
+        elif event == CACHE_MISS_EVENT:
+            self.cache_misses += 1
+
+    @property
+    def compile_cache_state(self) -> str:
+        """Classify observed compilation cache behavior.
+
+        Returns one of ``"cold"``, ``"warm_hit"``, ``"mixed"``, or ``"unknown"``.
+        """
+        if self.cache_hits == 0 and self.cache_misses == 0 and self.count == 0:
+            return "unknown"
+        if self.cache_hits == 0:
+            return "cold"
+        if self.cache_misses == 0 and (self.count == 0 or self.count <= self.cache_hits):
+            return "warm_hit"
+        return "mixed"
+
+
+def _load_monitoring_hook(module_name: str, attr_name: str) -> Callable[..., None]:
+    if module_name == "jax._src.monitoring":
+        from jax._src import monitoring
+    else:
+        import jax.monitoring as monitoring
+
+    hook = getattr(monitoring, attr_name, None)
+    if hook is None:
+        raise AttributeError(f"{module_name}.{attr_name}")
+    return hook
 
 
 def _load_private_unregister() -> Callable[..., None]:
-    from jax._src import monitoring
-
-    unregister = getattr(monitoring, "unregister_event_duration_listener", None)
-    if unregister is None:
-        raise AttributeError("jax._src.monitoring.unregister_event_duration_listener")
-    return unregister
+    return _load_monitoring_hook("jax._src.monitoring", "unregister_event_duration_listener")
 
 
 def _load_public_unregister() -> Callable[..., None]:
-    import jax.monitoring as monitoring
-
-    unregister = getattr(monitoring, "unregister_event_duration_listener", None)
-    if unregister is None:
-        raise AttributeError("jax.monitoring.unregister_event_duration_listener")
-    return unregister
+    return _load_monitoring_hook("jax.monitoring", "unregister_event_duration_listener")
 
 
-def _unregister_duration_listener(callback: Callable[..., None]) -> None:
-    """Detach ``callback`` from JAX's duration-listener list.
+def _load_private_event_unregister() -> Callable[..., None]:
+    return _load_monitoring_hook("jax._src.monitoring", "unregister_event_listener")
+
+
+def _load_public_event_unregister() -> Callable[..., None]:
+    return _load_monitoring_hook("jax.monitoring", "unregister_event_listener")
+
+
+def _unregister_listener(
+    callback: Callable[..., None],
+    hook_name: str,
+    loaders: tuple[tuple[str, Callable[[], Callable[..., None]]], ...],
+) -> None:
+    """Detach ``callback`` using ``loaders`` in priority order.
 
     The reference unregisters through ``jax._src.monitoring``. That symbol is
     private, so a JAX move must not leak the listener into later measurements:
@@ -196,10 +245,7 @@ def _unregister_duration_listener(callback: Callable[..., None]) -> None:
     if both are gone.
     """
     failures: list[str] = []
-    for label, loader in (
-        ("jax._src.monitoring", _load_private_unregister),
-        ("jax.monitoring", _load_public_unregister),
-    ):
+    for label, loader in loaders:
         try:
             unregister = loader()
         except (ImportError, AttributeError) as exc:
@@ -212,9 +258,33 @@ def _unregister_duration_listener(callback: Callable[..., None]) -> None:
             continue
         return
     raise RuntimeError(
-        "JAX moved unregister_event_duration_listener; "
+        f"JAX moved {hook_name}; "
         "count_backend_compiles cannot detach its listener. "
         "Tried jax._src.monitoring, then jax.monitoring. " + " | ".join(failures)
+    )
+
+
+def _unregister_duration_listener(callback: Callable[..., None]) -> None:
+    """Detach ``callback`` from JAX's duration-listener list."""
+    _unregister_listener(
+        callback,
+        "unregister_event_duration_listener",
+        (
+            ("jax._src.monitoring", _load_private_unregister),
+            ("jax.monitoring", _load_public_unregister),
+        ),
+    )
+
+
+def _unregister_event_listener(callback: Callable[..., None]) -> None:
+    """Detach ``callback`` from JAX's point-event listener list."""
+    _unregister_listener(
+        callback,
+        "unregister_event_listener",
+        (
+            ("jax._src.monitoring", _load_private_event_unregister),
+            ("jax.monitoring", _load_public_event_unregister),
+        ),
     )
 
 
@@ -226,7 +296,14 @@ class _BackendCompileCounter:
         import jax.monitoring
 
         jax.monitoring.register_event_duration_secs_listener(self._stats._listener)
-        return self._stats
+        registered_event = False
+        try:
+            jax.monitoring.register_event_listener(self._stats._event_listener)
+            registered_event = True
+            return self._stats
+        finally:
+            if not registered_event:
+                _unregister_duration_listener(self._stats._listener)
 
     def __exit__(
         self,
@@ -234,24 +311,29 @@ class _BackendCompileCounter:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        _unregister_duration_listener(self._stats._listener)
+        try:
+            _unregister_event_listener(self._stats._event_listener)
+        finally:
+            _unregister_duration_listener(self._stats._listener)
 
 
 def count_backend_compiles() -> _BackendCompileCounter:
-    """Context manager counting XLA backend compiles and their total seconds.
+    """Context manager counting XLA backend compiles, durations, and cache events.
 
     ``with count_backend_compiles() as cc`` counts every
-    ``/jax/core/compile/backend_compile_duration`` event JAX reports while the
-    block runs, whichever function caused it. ``cc.count`` is the event count
-    and ``cc.seconds`` is the summed duration.
+    ``/jax/core/compile/backend_compile_duration`` event and persistent
+    ``/jax/compilation_cache/*`` event JAX reports while the block runs,
+    whichever function caused it. ``cc.count`` is the duration event count,
+    ``cc.seconds`` is the summed duration, and ``cc.compile_cache_state``
+    classifies cache hit/miss activity.
 
     Returns:
         A context manager yielding a :class:`BackendCompileCount`.
 
     Raises:
         RuntimeError: JAX no longer exposes ``unregister_event_duration_listener``
-            on ``jax._src.monitoring`` or ``jax.monitoring``, so the listener
-            cannot be detached.
+            or ``unregister_event_listener`` on ``jax._src.monitoring`` or
+            ``jax.monitoring``, so a listener cannot be detached.
     """
     return _BackendCompileCounter()
 

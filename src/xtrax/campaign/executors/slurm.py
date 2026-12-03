@@ -201,6 +201,43 @@ def fn_import_roots(fn_spec: str) -> list[str]:
     return roots
 
 
+def _has_active_myxcel_provenance(start: Path) -> bool:
+    """True when ``MYXCEL_PROVENANCE_*`` env vars or ``.myxcel_provenance.json`` are active."""
+    if any(k.startswith("MYXCEL_PROVENANCE_") and val.strip() for k, val in os.environ.items()):
+        return True
+    resolved = start.resolve()
+    return any(
+        (parent / ".myxcel_provenance.json").is_file() for parent in (resolved, *resolved.parents)
+    )
+
+
+def _resolve_local_git_sha_for_slurm() -> str | None:
+    """Resolve ``XTRAX_GIT_SHA`` for local ``.git`` checkouts without active myxcel provenance."""
+    cwd = Path.cwd()
+    if _has_active_myxcel_provenance(cwd):
+        return None
+    try:
+        top = subprocess.check_output(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=cwd,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        return None
+    if not top:
+        return None
+    top_path = Path(top)
+    if _has_active_myxcel_provenance(top_path):
+        return None
+    from xtrax.profiling.record import _capture_git_sha
+
+    sha = _capture_git_sha(top_path)
+    if not sha or sha == "unknown":
+        return None
+    return sha
+
+
 def task_environment(
     fn_spec: str,
 ) -> tuple[list[str], list[str], dict[str, str], list[str]]:
@@ -208,10 +245,11 @@ def task_environment(
 
     Returns the launcher (the generating interpreter, by absolute path, running the
     xtrax CLI), the ``PYTHONPATH`` roots for ``fn_spec``, the exported variables (the
-    resolved, absolute run-ledger root and the telemetry opt-out) and comment lines that
-    name the layer each value came from. Array tasks start in sbatch's working
-    directory, possibly with no exported environment (``--export=NONE``), so nothing
-    here may depend on ``PATH``, the cwd or the submitting shell.
+    resolved, absolute run-ledger root, telemetry opt-out, and local git SHA when
+    not under myxcel provenance) and comment lines that name the layer each value came
+    from. Array tasks start in sbatch's working directory, possibly with no exported
+    environment (``--export=NONE``), so nothing here may depend on ``PATH``, the cwd
+    or the submitting shell.
     """
     from xtrax.telemetry.ledger import DEFAULT_LEDGER_ROOT, resolve_root
     from xtrax.telemetry.record import telemetry_opted_out
@@ -237,11 +275,75 @@ def task_environment(
     if telemetry_opted_out():
         env["XTRAX_TELEMETRY_OPTOUT"] = "1"
         comments.append("XTRAX_TELEMETRY_OPTOUT: set at generation")
+    git_sha = _resolve_local_git_sha_for_slurm()
+    if git_sha is not None:
+        env["XTRAX_GIT_SHA"] = git_sha
+        comments.append("XTRAX_GIT_SHA: resolved from local git checkout at generation")
     return [python, "-P", "-c", _CLI_BOOTSTRAP], pythonpath, env, comments
+
+
+def _validate_cache_arg(value: str, name: str) -> tuple[str, bool]:
+    """Validate an explicit SLURM cache path or disable word -> ``(token, is_disabled)``."""
+    token = value.strip()
+    if "\n" in token or "\x00" in token:
+        raise ValueError(f"{name} contains a newline or NUL")
+    if token.lower() in ("", "none", "off"):
+        return "off", True
+    if not Path(token).is_absolute():
+        raise ValueError(
+            f"{name}={value!r} must be an absolute directory or 'off': "
+            "a relative path would resolve against each task's working directory"
+        )
+    return token, False
+
+
+def _apply_triton_cache_env(
+    env: dict[str, str],
+    comments: list[str],
+    *,
+    triton_cache: str | None,
+    jax_cache_dir: str | None,
+) -> None:
+    """Populate ``XTRAX_TRITON_CACHE_DIR`` and ``TRITON_CACHE_DIR`` in ``env``."""
+    from xtrax.jax_cache import (
+        ENV_RAW_TRITON_DIR,
+        ENV_TRITON_DIR,
+        _is_inside_root,
+        _provenance_root,
+    )
+
+    if triton_cache is not None:
+        token, disabled = _validate_cache_arg(triton_cache, "triton_cache")
+        comments[:] = [c for c in comments if not c.startswith(f"{ENV_TRITON_DIR}:")]
+        if disabled:
+            env[ENV_TRITON_DIR] = "off"
+            env.pop(ENV_RAW_TRITON_DIR, None)
+            comments.append(f"{ENV_TRITON_DIR}: triton_cache=off at generation")
+            return
+        env[ENV_TRITON_DIR] = token
+        env[ENV_RAW_TRITON_DIR] = token
+        comments.append(f"{ENV_TRITON_DIR}: triton_cache passed at generation")
+        return
+    if ENV_TRITON_DIR in env:
+        if env[ENV_TRITON_DIR].strip().lower() not in ("", "none", "off"):
+            env[ENV_RAW_TRITON_DIR] = env[ENV_TRITON_DIR]
+        return
+    if jax_cache_dir is not None:
+        jax_path = Path(jax_cache_dir)
+        prov_root = _provenance_root(Path.cwd()) or _provenance_root(jax_path)
+        if prov_root is None or not _is_inside_root(jax_path, prov_root):
+            default_triton = str(jax_path / "triton")
+            env[ENV_TRITON_DIR] = default_triton
+            env[ENV_RAW_TRITON_DIR] = default_triton
+            comments.append(
+                f"{ENV_TRITON_DIR}: defaulted to {default_triton} outside provenance_root"
+            )
 
 
 def compilation_cache_env(
     compilation_cache: str | None,
+    *,
+    triton_cache: str | None = None,
 ) -> tuple[dict[str, str], list[str]]:
     """Cache variables to bake into an array script, and comment lines naming their source.
 
@@ -255,26 +357,31 @@ def compilation_cache_env(
 
     Args:
         compilation_cache: An absolute cluster directory, ``"off"``, or None.
+        triton_cache: Optional absolute Triton cache directory, ``"off"``, or None.
 
     Returns:
         ``(env, comments)``.
     """
     from xtrax.jax_cache import ENV_DIR, ENV_POLICY, portable_env
 
-    if compilation_cache is not None and compilation_cache.strip().lower() in ("", "none", "off"):
-        return {ENV_POLICY: "off"}, [f"{ENV_POLICY}: compilation_cache=off at generation"]
     env: dict[str, str] = {}
     comments: list[str] = []
+    if compilation_cache is not None:
+        jax_token, jax_disabled = _validate_cache_arg(compilation_cache, "compilation_cache")
+        if jax_disabled:
+            env[ENV_POLICY] = "off"
+            comments.append(f"{ENV_POLICY}: compilation_cache=off at generation")
+            if triton_cache is not None:
+                _apply_triton_cache_env(
+                    env, comments, triton_cache=triton_cache, jax_cache_dir=None
+                )
+            return env, comments
     for name, (value, source) in portable_env().items():
         env[name] = value
         comments.append(f"{name}: decided by {source} at generation")
     if compilation_cache is not None:
-        if not Path(compilation_cache.strip()).is_absolute():
-            raise ValueError(
-                f"compilation_cache={compilation_cache!r} must be an absolute directory or "
-                "'off': a relative path would resolve against each task's working directory"
-            )
-        env[ENV_DIR] = compilation_cache.strip()
+        jax_token, _ = _validate_cache_arg(compilation_cache, "compilation_cache")
+        env[ENV_DIR] = jax_token
         env[ENV_POLICY] = "on"
         comments = [c for c in comments if not c.startswith(f"{ENV_POLICY}:")]
         comments.append(f"{ENV_DIR}: compilation_cache passed at generation")
@@ -284,6 +391,12 @@ def compilation_cache_env(
         )
     else:
         comments.append("JAX compilation cache: the directory resolves on each node")
+    _apply_triton_cache_env(
+        env,
+        comments,
+        triton_cache=triton_cache,
+        jax_cache_dir=env.get(ENV_DIR),
+    )
     return env, comments
 
 
@@ -327,6 +440,7 @@ class SlurmArrayExecutor:
         env: Mapping[str, str] | None = None,
         env_comments: Sequence[str] = (),
         compilation_cache: str | None = None,
+        triton_cache: str | None = None,
     ) -> None:
         """Configure the array script.
 
@@ -403,6 +517,9 @@ class SlurmArrayExecutor:
             if "\n" in token or "\x00" in token:
                 raise ValueError("compilation_cache contains a newline or NUL")
         self.compilation_cache = compilation_cache
+        if triton_cache is not None:
+            _validate_cache_arg(triton_cache, "triton_cache")
+        self.triton_cache = triton_cache
         self.output_log = output_log
         self.error_log = error_log
         self.job_id = job_id
@@ -546,7 +663,10 @@ class SlurmArrayExecutor:
             launcher_words = d_launcher if launcher_words is None else launcher_words
             pythonpath = d_pythonpath if pythonpath is None else pythonpath
             env = d_env if env is None else env
-        cache_env, cache_comments = compilation_cache_env(self.compilation_cache)
+        cache_env, cache_comments = compilation_cache_env(
+            self.compilation_cache,
+            triton_cache=self.triton_cache,
+        )
         # A caller-supplied env wins over the baked cache variables for the same name.
         env = {**cache_env, **env}
         comments = [*comments, *cache_comments]

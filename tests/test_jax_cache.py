@@ -36,6 +36,9 @@ _ALL_ENV = (
     "XTRAX_JAX_CACHE_MIN_ENTRY_BYTES",
     "XTRAX_JAX_CACHE",
     "JAX_COMPILATION_CACHE_DIR",
+    "XTRAX_TRITON_CACHE_DIR",
+    "TRITON_CACHE_DIR",
+    "MYXCEL_PROVENANCE_ROOT",
 )
 
 
@@ -335,12 +338,23 @@ def restore_jax_state():
     )
     saved = {name: getattr(jax.config, name) for name in names}
     saved_applied = jax_cache._applied
+    saved_triton_flag = jax_cache._triton_set_by_xtrax
+    saved_triton_val = jax_cache._triton_exported_value
+    saved_triton_env = os.environ.get("TRITON_CACHE_DIR")
     jax_cache._applied = None
+    jax_cache._triton_set_by_xtrax = False
+    jax_cache._triton_exported_value = None
     yield
     for name, value in saved.items():
         jax.config.update(name, value)
     compilation_cache.reset_cache()
     jax_cache._applied = saved_applied
+    jax_cache._triton_set_by_xtrax = saved_triton_flag
+    jax_cache._triton_exported_value = saved_triton_val
+    if saved_triton_env is None:
+        os.environ.pop("TRITON_CACHE_DIR", None)
+    else:
+        os.environ["TRITON_CACHE_DIR"] = saved_triton_env
 
 
 def test_configure_applies_directory_and_knobs(proj, restore_jax_state, caplog) -> None:
@@ -881,3 +895,176 @@ def test_slurm_refuses_a_relative_compilation_cache_path() -> None:
     env, _ = compilation_cache_env("/orcd/x/cache")
     assert env[ENV_DIR] == "/orcd/x/cache"
     assert compilation_cache_env("off")[0] == {"XTRAX_JAX_CACHE": "off"}
+
+
+# ---------------------------------------------------------------- triton cache & provenance (FR-1)
+
+
+def test_triton_constants_and_cache_setting_tail_fields() -> None:
+    import dataclasses
+
+    assert jax_cache.ENV_TRITON_DIR == "XTRAX_TRITON_CACHE_DIR"
+    assert jax_cache.ENV_RAW_TRITON_DIR == "TRITON_CACHE_DIR"
+    assert jax_cache.KEY_TRITON_DIR == "triton_cache_dir"
+    fields = [f.name for f in dataclasses.fields(jax_cache.CacheSetting)]
+    assert fields[-2:] == ["triton_dir", "triton_source"]
+
+
+def test_triton_cache_dir_source_layers(proj, monkeypatch, tmp_path) -> None:
+    cache_home = tmp_path / "xdg_cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
+
+    # Layer 5b: XDG fallback when jax_base_dir is None
+    assert jax_cache.triton_cache_dir_source(start=proj) == (
+        cache_home / "xtrax" / "triton",
+        "default ($XDG_CACHE_HOME/xtrax/triton)",
+    )
+
+    # Layer 5a: <jax_base_dir>/triton when outside provenance_root
+    jax_base = tmp_path / "outside_jax"
+    assert jax_cache.triton_cache_dir_source(start=proj, jax_base_dir=jax_base) == (
+        jax_base / "triton",
+        "default (jax_base_dir/triton)",
+    )
+
+    # Layer 4: user config
+    cfg = _user_config(f'triton_cache_dir = "{tmp_path / "user_triton"}"\n')
+    assert jax_cache.triton_cache_dir_source(start=proj) == (
+        tmp_path / "user_triton",
+        f"user config {cfg}",
+    )
+
+    # Layer 3: TRITON_CACHE_DIR beats user config (empty TRITON_CACHE_DIR counts as unset)
+    monkeypatch.setenv("TRITON_CACHE_DIR", "")
+    assert jax_cache.triton_cache_dir_source(start=proj)[0] == tmp_path / "user_triton"
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "raw_triton"))
+    assert jax_cache.triton_cache_dir_source(start=proj) == (
+        tmp_path / "raw_triton",
+        "$TRITON_CACHE_DIR",
+    )
+
+    # Layer 2: XTRAX_TRITON_CACHE_DIR beats TRITON_CACHE_DIR
+    monkeypatch.setenv("XTRAX_TRITON_CACHE_DIR", str(tmp_path / "xtrax_triton"))
+    assert jax_cache.triton_cache_dir_source(start=proj) == (
+        tmp_path / "xtrax_triton",
+        "$XTRAX_TRITON_CACHE_DIR",
+    )
+
+    # Layer 1: explicit triton_path beats everything
+    assert jax_cache.triton_cache_dir_source(tmp_path / "explicit_triton", start=proj) == (
+        tmp_path / "explicit_triton",
+        "explicit argument",
+    )
+
+
+def test_triton_dir_in_pyproject_is_refused(proj, tmp_path) -> None:
+    _pyproject(proj, '[tool.xtrax]\ntriton_cache_dir = ".xtrax/triton"\n')
+    with pytest.raises(JaxCacheConfigError, match="triton_cache_dir"):
+        jax_cache.triton_cache_dir_source(start=proj)
+
+
+@pytest.mark.parametrize("word", ["", "none", "off", "OFF"])
+def test_triton_disable_words_stop_search_without_fallback(
+    proj, monkeypatch, tmp_path, word
+) -> None:
+    cache_home = tmp_path / "xdg_cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
+    _user_config(f'triton_cache_dir = "{tmp_path / "user_triton"}"\n')
+    monkeypatch.setenv("XTRAX_TRITON_CACHE_DIR", word)
+    path, src = jax_cache.triton_cache_dir_source(start=proj, jax_base_dir=tmp_path / "jax")
+    assert path is None
+    assert src == "$XTRAX_TRITON_CACHE_DIR (disabled)"
+
+
+def test_triton_fallback_skips_jax_base_inside_provenance_root(
+    proj, monkeypatch, tmp_path, caplog
+) -> None:
+    cache_home = tmp_path / "xdg_cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
+    (proj / ".myxcel_provenance.json").write_text("{}")
+
+    # jax_base_dir inside provenance_root must NOT put triton under jax_base_dir/triton
+    jax_inside = proj / ".xtrax" / "jax"
+    t_dir, t_src = jax_cache.triton_cache_dir_source(start=proj, jax_base_dir=jax_inside)
+    assert t_dir == cache_home / "xtrax" / "triton"
+    assert "XDG_CACHE_HOME" in t_src
+
+    caplog.set_level(logging.WARNING, logger="xtrax.jax_cache")
+    setting = resolve(jax_inside, start=proj)
+    assert "provenance_root" in caplog.text
+    assert setting.triton_dir == cache_home / "xtrax" / "triton"
+
+    with pytest.raises(JaxCacheDirError, match="provenance_root"):
+        resolve(jax_inside, start=proj, strict_provenance_isolation=True)
+
+    # Policy off does not raise even under strict_provenance_isolation
+    off_setting = resolve(jax_inside, start=proj, policy="off", strict_provenance_isolation=True)
+    assert off_setting.enabled is False
+
+
+def test_provenance_root_env_and_git_detection(proj, monkeypatch, tmp_path) -> None:
+    cache_home = tmp_path / "xdg_cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
+    monkeypatch.setenv("MYXCEL_PROVENANCE_ROOT", str(proj))
+    with pytest.raises(JaxCacheDirError, match="provenance_root"):
+        resolve(
+            tmp_path / "outside_jax",
+            start=proj,
+            triton_path=proj / "triton_inside",
+            strict_provenance_isolation=True,
+        )
+
+    monkeypatch.delenv("MYXCEL_PROVENANCE_ROOT")
+    git_proj = tmp_path / "git_proj"
+    git_proj.mkdir()
+    (git_proj / ".git").mkdir()
+    with pytest.raises(JaxCacheDirError, match="provenance_root"):
+        resolve(git_proj / "jax", start=git_proj, strict_provenance_isolation=True)
+
+
+def test_apply_exports_and_clears_triton_cache_dir(
+    proj, restore_jax_state, monkeypatch, tmp_path
+) -> None:
+    cache_home = tmp_path / "xdg_cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
+
+    # Unconfigured JAX leaves enabled=False and JAX untouched while exporting TRITON_CACHE_DIR
+    s = configure(start=proj)
+    assert s.enabled is False
+    assert not s.configured
+    assert s.triton_dir == cache_home / "xtrax" / "triton"
+    assert os.environ.get("TRITON_CACHE_DIR") == str(cache_home / "xtrax" / "triton")
+    rec = s.as_record()
+    assert rec["triton_dir"] == str(cache_home / "xtrax" / "triton")
+    assert "triton_source" in rec
+
+    # Turning policy off clears TRITON_CACHE_DIR because xtrax set it
+    s_off = configure("off", start=proj)
+    assert s_off.policy == "off"
+    assert "TRITON_CACHE_DIR" not in os.environ
+
+    # Pre-existing TRITON_CACHE_DIR not set by xtrax is NOT cleared when policy is off
+    jax_cache._triton_set_by_xtrax = False
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "preexisting"))
+    configure("off", start=proj)
+    assert os.environ.get("TRITON_CACHE_DIR") == str(tmp_path / "preexisting")
+
+
+def test_portable_env_carries_xtrax_triton_cache_dir_only(proj, monkeypatch, tmp_path) -> None:
+    _user_config(f'triton_cache_dir = "{tmp_path / "local_triton"}"\n')
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "raw_triton"))
+    assert jax_cache.ENV_TRITON_DIR not in jax_cache.portable_env(start=proj)
+
+    monkeypatch.setenv("XTRAX_TRITON_CACHE_DIR", str(tmp_path / "shared_triton"))
+    carried = jax_cache.portable_env(start=proj)
+    assert carried[jax_cache.ENV_TRITON_DIR] == (
+        str(tmp_path / "shared_triton"),
+        "$XTRAX_TRITON_CACHE_DIR",
+    )
+
+    monkeypatch.setenv("XTRAX_TRITON_CACHE_DIR", "off")
+    carried_off = jax_cache.portable_env(start=proj)
+    assert carried_off[jax_cache.ENV_TRITON_DIR] == (
+        "off",
+        "$XTRAX_TRITON_CACHE_DIR (disabled)",
+    )

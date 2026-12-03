@@ -2,15 +2,25 @@
 
 import importlib
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
-from controller.profiling_bathos import resolve_bathos_provenance
+from controller.profiling_bathos import (
+    export_probe_cell_evidence,
+    map_invariant_to_bathos_spec,
+    map_scale_relative_atol_to_bathos,
+    resolve_bathos_provenance,
+    split_probe_git_sha_for_bathos,
+)
+from xtrax.profiling.compare import InvariantClass
+from xtrax.profiling.record import ProbeRecord
 
 
-def test_resolve_bathos_provenance_raises_when_bathos_absent(monkeypatch):
+def _block_bathos_imports(monkeypatch):
     orig_import = importlib.__import__
 
     def _no_bathos(name, *args, **kwargs):
@@ -18,13 +28,35 @@ def test_resolve_bathos_provenance_raises_when_bathos_absent(monkeypatch):
             raise ImportError("no bathos")
         return orig_import(name, *args, **kwargs)
 
-    monkeypatch.delitem(sys.modules, "bathos", raising=False)
-    monkeypatch.delitem(sys.modules, "bathos.config", raising=False)
-    monkeypatch.delitem(sys.modules, "bathos.query", raising=False)
+    for key in list(sys.modules):
+        if key == "bathos" or key.startswith("bathos."):
+            monkeypatch.delitem(sys.modules, key, raising=False)
     monkeypatch.setattr("builtins.__import__", _no_bathos)
+
+
+def test_resolve_bathos_provenance_raises_when_bathos_absent(monkeypatch):
+    _block_bathos_imports(monkeypatch)
 
     with pytest.raises(ImportError, match=r"Install xtrax\[controller\]"):
         resolve_bathos_provenance("run-abc")
+
+
+def test_parity_helpers_raise_when_bathos_absent(monkeypatch, tmp_path):
+    _block_bathos_imports(monkeypatch)
+
+    with pytest.raises(ImportError, match=r"Install xtrax\[controller\]"):
+        map_invariant_to_bathos_spec(InvariantClass.STRUCTURAL)
+
+    with pytest.raises(ImportError, match=r"Install xtrax\[controller\]"):
+        export_probe_cell_evidence(
+            tmp_path,
+            lambda x: x,
+            lambda x: x,
+            record_id="rec-1",
+            cell_id="cell-1",
+            run_id="run-1",
+            git_sha="a" * 40,
+        )
 
 
 def test_resolve_bathos_provenance_mocked(monkeypatch, tmp_path):
@@ -97,3 +129,271 @@ def test_resolve_bathos_provenance_live_integration(tmp_path):
     pytest.importorskip("bathos.query")
     result = resolve_bathos_provenance("nonexistent-run-id", catalog_dir=str(tmp_path))
     assert isinstance(result, dict)
+
+
+def test_split_probe_git_sha_for_bathos():
+    clean = "a1b2c3d4" * 5
+    assert split_probe_git_sha_for_bathos(clean) == (clean, False)
+    assert split_probe_git_sha_for_bathos(f"{clean}-dirty") == (clean, True)
+
+    for bad in (
+        "unknown",
+        f"{clean}-unverified",
+        "A" * 40,
+        "g" * 40,
+        "a" * 39,
+        "a" * 7,
+        f" {clean}",
+        f"{clean} ",
+        "",
+    ):
+        with pytest.raises(ValueError):
+            split_probe_git_sha_for_bathos(bad)
+
+
+def test_map_scale_relative_atol_to_bathos():
+    from xtrax.testing.kernel_parity import scale_relative_atol
+
+    small_ref = np.array([0.1, -0.2], dtype=np.float32)
+    tol_small = map_scale_relative_atol_to_bathos(small_ref, 1e-4)
+    assert tol_small == {"atol": pytest.approx(scale_relative_atol(small_ref, 1e-4)), "rtol": 0.0}
+    assert tol_small["atol"] == pytest.approx(1e-4)
+
+    large_ref = np.array([150.0, -40.0], dtype=np.float32)
+    tol_large = map_scale_relative_atol_to_bathos(large_ref, 1e-5)
+    assert tol_large == {"atol": pytest.approx(1.5e-3), "rtol": 0.0}
+    assert tol_large["atol"] == pytest.approx(scale_relative_atol(large_ref, 1e-5))
+
+    for bad_rel in (-1e-5, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            map_scale_relative_atol_to_bathos(small_ref, bad_rel)
+
+    with pytest.raises(ValueError):
+        map_scale_relative_atol_to_bathos(np.array([float("inf")]), 1e-5)
+
+
+def test_map_invariant_to_bathos_spec_mocked(monkeypatch):
+    fake_schema = SimpleNamespace(
+        PRONGS=frozenset({"reimplementation", "optimisation", "approximation"}),
+        LAYERS_UNDER_TEST=frozenset({"kernel", "module", "model", "pipeline", "api", "cli"}),
+        DATA_TIERS_ORDER=("smoke", "toy", "production_shape"),
+        PARITY_KINDS_ORDER=(
+            "bitwise",
+            "within_tolerance",
+            "distributional",
+            "behavioural",
+            "association",
+            "approximate",
+        ),
+    )
+    fake_parity = SimpleNamespace(schema=fake_schema)
+    monkeypatch.setitem(sys.modules, "bathos", SimpleNamespace(parity=fake_parity))
+    monkeypatch.setitem(sys.modules, "bathos.parity", fake_parity)
+    monkeypatch.setitem(sys.modules, "bathos.parity.schema", fake_schema)
+
+    s_struct = map_invariant_to_bathos_spec(InvariantClass.STRUCTURAL)
+    assert s_struct["declaration_block"] == "check"
+    assert s_struct["supplementary_check"] is True
+    assert s_struct["parity_kinds"] == ()
+
+    s_point = map_invariant_to_bathos_spec(InvariantClass.POINTWISE_NUMERICAL)
+    assert s_point["declaration_block"] == "use"
+    assert s_point["parity_kinds"] == ("bitwise", "within_tolerance")
+
+    s_dyn = map_invariant_to_bathos_spec(InvariantClass.DYNAMICAL_AMORTIZED)
+    assert s_dyn["parity_kinds"] == ("behavioural", "distributional", "within_tolerance")
+
+    s_perf = map_invariant_to_bathos_spec(InvariantClass.PERFORMANCE_RESOURCE)
+    assert s_perf["prong"] == "optimisation"
+    assert s_perf["requires_bundle"] is False
+
+    s_pareto = map_invariant_to_bathos_spec(
+        InvariantClass.REGIME_PARETO, prong="approximation", layer="module", data_tier="toy"
+    )
+    assert s_pareto["prong"] == "approximation"
+    assert s_pareto["layer_under_test"] == "module"
+    assert s_pareto["data_tier"] == "toy"
+    assert s_pareto["parity_kinds"] == ("approximate",)
+    assert s_pareto["requires_bundle"] is True
+
+    with pytest.raises(ValueError):
+        map_invariant_to_bathos_spec(InvariantClass.PERFORMANCE_RESOURCE, prong="reimplementation")
+    with pytest.raises(ValueError):
+        map_invariant_to_bathos_spec(InvariantClass.STRUCTURAL, prong="invalid_prong")
+    with pytest.raises(ValueError):
+        map_invariant_to_bathos_spec(InvariantClass.STRUCTURAL, layer="invalid_layer")
+    with pytest.raises(ValueError):
+        map_invariant_to_bathos_spec(InvariantClass.STRUCTURAL, data_tier="invalid_tier")
+
+
+def test_export_probe_cell_evidence_mocked(monkeypatch, tmp_path):
+    write_calls: list[dict] = []
+
+    class _FakeSession:
+        def __init__(self, side, frameworks):
+            self.side = side
+            self.frameworks = frameworks
+            self.records = []
+
+        def call(self, entry, *args, **kwargs):
+            out = entry(*args, **kwargs)
+            self.records.append(
+                {
+                    "schema": "bathos.compared_call/1",
+                    "side": self.side,
+                    "entry": {"qualname": "fn", "file": "f.py", "file_sha256": "1" * 64},
+                    "input_sha256": "2" * 64,
+                    "outcome": "returned",
+                    "output_sha256": "3" * 64,
+                    "call_count": 1,
+                    "pid": 123,
+                }
+            )
+            return out
+
+    @contextmanager
+    def _fake_compared_call(*, side, frameworks=None):
+        yield _FakeSession(side, frameworks)
+
+    def _fake_write_cell_evidence(**kwargs):
+        write_calls.append(kwargs)
+        manifest = {
+            "schema_version": "cell_evidence.v1",
+            "record_id": kwargs["record_id"],
+            "cell_id": kwargs["cell_id"],
+            "run_id": kwargs["run_id"],
+            "ours_bundle_sha256": "4" * 64,
+            "reference_bundle_sha256": "5" * 64,
+            "compared_calls": kwargs["compared_calls"],
+            "witnesses": kwargs["witnesses"],
+        }
+        return "6" * 64, manifest
+
+    fake_cc = SimpleNamespace(compared_call=_fake_compared_call, digest_value=lambda _v: "7" * 64)
+    fake_ev = SimpleNamespace(write_cell_evidence=_fake_write_cell_evidence)
+    fake_parity = SimpleNamespace(compared_call=fake_cc, evidence=fake_ev)
+    monkeypatch.setitem(sys.modules, "bathos", SimpleNamespace(parity=fake_parity))
+    monkeypatch.setitem(sys.modules, "bathos.parity", fake_parity)
+    monkeypatch.setitem(sys.modules, "bathos.parity.compared_call", fake_cc)
+    monkeypatch.setitem(sys.modules, "bathos.parity.evidence", fake_ev)
+
+    sha = "a" * 40
+    probe = ProbeRecord(
+        probe_id="xtrax-profile:kernel",
+        stage=2,
+        n_atoms=64,
+        platform="gpu",
+        device_kind="NVIDIA L40S",
+        git_sha=f"{sha}-dirty",
+        config={"compile_cache_state": "cold"},
+    )
+    x = np.array([1.0, 2.0], dtype=np.float32)
+    res = export_probe_cell_evidence(
+        tmp_path,
+        lambda v: v * 2.0,
+        lambda v: v + v,
+        record_id="rec-1",
+        cell_id="cell-1",
+        args=(x,),
+        probe_record=probe,
+    )
+    assert res["manifest_sha256"] == "6" * 64
+    assert res["ours_bundle_sha256"] == "4" * 64
+    assert res["reference_bundle_sha256"] == "5" * 64
+    assert res["git_hash"] == sha
+    assert res["git_dirty"] is True
+    assert len(res["compared_calls"]) == 2
+    assert {c["side"] for c in res["compared_calls"]} == {"ours", "reference"}
+    assert write_calls[0]["witnesses"]["git_hash"] == sha
+    assert write_calls[0]["witnesses"]["git_dirty"] is True
+    assert write_calls[0]["witnesses"]["compile_cache_state"] == "cold"
+
+    with pytest.raises(ValueError):
+        export_probe_cell_evidence(
+            tmp_path,
+            lambda v: v,
+            lambda v: v,
+            record_id="rec-1",
+            cell_id="cell-1",
+            run_id="run-1",
+            args=(x,),
+            git_sha="unknown",
+        )
+
+
+def test_bathos_parity_live_integration(tmp_path):
+    bathos_schema = pytest.importorskip("bathos.parity.schema")
+    bathos_evidence = pytest.importorskip("bathos.parity.evidence")
+    bathos_metrics = pytest.importorskip("bathos.parity.metrics")
+    bathos_store = pytest.importorskip("bathos.parity.store")
+
+    for inv in InvariantClass:
+        spec = map_invariant_to_bathos_spec(inv)
+        assert spec["prong"] in bathos_schema.PRONGS
+        assert spec["layer_under_test"] in bathos_schema.LAYERS_UNDER_TEST
+        assert spec["data_tier"] in bathos_schema.DATA_TIERS_ORDER
+        for kind in spec["parity_kinds"]:
+            assert kind in bathos_schema.PARITY_KINDS_ORDER
+
+    ref = np.array([200.0, 3.0], dtype=np.float32)
+    ours = np.array([200.001, 3.0], dtype=np.float32)
+    tol = map_scale_relative_atol_to_bathos(ref, 1e-5)
+    cmp_res = bathos_metrics.compare_within_tolerance(ours, ref, **tol)
+    assert cmp_res.within_tolerance is True
+
+    sha = "b" * 40
+    git_hash, git_dirty = split_probe_git_sha_for_bathos(f"{sha}-dirty")
+    assert bathos_schema.evidence_run_counts_as_dirty(
+        {
+            "run_id": "run-1",
+            "git_hash": git_hash,
+            "git_dirty": git_dirty,
+            "git_provenance_source": "git",
+            "cited_by_counted_cell": True,
+        }
+    )
+
+    store = bathos_store.ParityStore(tmp_path / "parity_store")
+    exported = export_probe_cell_evidence(
+        store,
+        lambda v: v * 2.0,
+        lambda v: v + v,
+        record_id="xtrax-kernel-rec",
+        cell_id="cell-sm89-f32",
+        run_id="run-live-1",
+        args=(ref,),
+        git_sha=sha,
+    )
+    assert exported["schema_version"] == "cell_evidence.v1"
+    assert exported["git_hash"] == sha
+    assert exported["git_dirty"] is False
+    loaded = bathos_evidence.load_cell_evidence_for_record(store, "xtrax-kernel-rec")
+    assert len(loaded) == 1
+    assert bathos_evidence.validate_cell_evidence(loaded[0], store=store) == []
+    assert loaded[0]["ours_bundle_sha256"] == exported["ours_bundle_sha256"]
+    assert loaded[0]["reference_bundle_sha256"] == exported["reference_bundle_sha256"]
+    assert {c["side"] for c in loaded[0]["compared_calls"]} == {"ours", "reference"}
+
+    # Internal '..' in probe_id must sanitize cleanly for ParityStore
+    exported_dots = export_probe_cell_evidence(
+        store,
+        lambda v: v * 2.0,
+        lambda v: v + v,
+        record_id="xtrax-kernel-rec-dots",
+        cell_id="cell-sm89-f32",
+        probe_record=ProbeRecord(
+            probe_id="kernel..v2",
+            stage=1,
+            n_atoms=2,
+            platform="cpu",
+            device_kind="cpu",
+            x64_enabled=False,
+            jax_version="0.11.1",
+            jaxlib_version="0.11.1",
+            xla_flags="",
+            git_sha=sha,
+        ),
+        args=(ref,),
+    )
+    assert ".." not in exported_dots["run_id"]
+    assert exported_dots["run_id"] == "kernel_v2"

@@ -164,6 +164,9 @@ KEY_MAX_BYTES = "jax_cache_max_size_bytes"
 KEY_NAMESPACE = "jax_cache_namespace"
 
 ENV_JAX_DIR = "JAX_COMPILATION_CACHE_DIR"
+ENV_TRITON_DIR = "XTRAX_TRITON_CACHE_DIR"
+ENV_RAW_TRITON_DIR = "TRITON_CACHE_DIR"
+KEY_TRITON_DIR = "triton_cache_dir"
 
 NAMESPACES = ("auto", "none", "cpu-flags")
 
@@ -201,6 +204,8 @@ class CacheSetting:
     knob_sources: Mapping[str, str] = field(default_factory=dict, hash=False)
     policy: str = "on"
     policy_source: str = "default"
+    triton_dir: Path | None = None
+    triton_source: str = "unset"
 
     @property
     def configured(self) -> bool:
@@ -240,6 +245,8 @@ class CacheSetting:
             "min_entry_size_bytes": self.min_entry_size_bytes,
             "max_size_bytes": self.max_size_bytes,
             "knob_sources": dict(self.knob_sources),
+            "triton_dir": None if self.triton_dir is None else str(self.triton_dir),
+            "triton_source": self.triton_source,
         }
 
 
@@ -369,6 +376,139 @@ def cache_dir_source(
         # directory and write ./none, so they disable here and apply() clears JAX's flag.
         return None, f"{source} (disabled)"
     return _absolute(raw, source, origin.parent if origin is not None else None), source
+
+
+def _provenance_root(start: Path | None = None) -> Path | None:
+    """Return active ``provenance_root`` (``$MYXCEL_PROVENANCE_ROOT`` or nearest ancestor)."""
+    env_root = os.environ.get("MYXCEL_PROVENANCE_ROOT", "").strip()
+    if env_root:
+        return Path(os.path.expanduser(env_root)).resolve()
+    if start is None:
+        return None
+    cur = start.resolve()
+    for candidate in (cur, *cur.parents):
+        if (candidate / ".myxcel_provenance.json").is_file() or (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+def _is_inside_root(path: Path, root: Path) -> bool:
+    """Return True when ``path`` resolves inside ``root``."""
+    try:
+        return path.resolve().is_relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def _default_xdg_triton_dir() -> tuple[Path, str]:
+    """Return the default user-level Triton cache directory outside any repository."""
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        return (
+            Path(os.path.expanduser(xdg)) / APP / "triton",
+            "default ($XDG_CACHE_HOME/xtrax/triton)",
+        )
+    return Path.home() / ".cache" / APP / "triton", "default (~/.cache/xtrax/triton)"
+
+
+def _reject_or_warn_project_key(
+    key: str,
+    env_var: str,
+    in_project: tuple[Any, Path] | None,
+    *,
+    overridden: bool,
+) -> None:
+    """Refuse machine-local cache directory keys in ``pyproject.toml`` unless overridden."""
+    if in_project is None:
+        return
+    if overridden:
+        logger.warning(
+            "ignoring [tool.%s] %s in %s: a machine path in a committed pyproject.toml is "
+            "no longer read; move it to %s or $%s",
+            APP,
+            key,
+            in_project[1],
+            _user_config_path(APP),
+            env_var,
+        )
+        return
+    raise JaxCacheConfigError(
+        f"project config {in_project[1]}: [tool.{APP}] {key!r} is not allowed. A committed "
+        f"pyproject.toml is pushed to other machines, so it must not hold a machine path. Set "
+        f"the directory in {_user_config_path(APP)} or ${env_var}."
+    )
+
+
+def _resolve_dir_raw(
+    raw: Any,
+    source: str,
+    origin: Path | None,
+    key: str,
+) -> tuple[Path | None, str]:
+    """Validate and resolve a configured directory token (or disable word)."""
+    if isinstance(raw, Path):
+        if str(raw) in ("", "."):
+            raise JaxCacheConfigError(
+                f"{source}: Path('') and Path('.') are ambiguous; pass 'none' or an explicit path"
+            )
+        raw = str(raw)
+    if not isinstance(raw, str):
+        raise JaxCacheConfigError(f'{source}: {key!r} must be a string path or "none", got {raw!r}')
+    if _is_disabled(raw):
+        return None, f"{source} (disabled)"
+    return _absolute(raw, source, origin.parent if origin is not None else None), source
+
+
+def _triton_cache_dir_source(
+    triton_path: Path | str | None = None,
+    start: Path | str | None = None,
+    *,
+    jax_base_dir: Path | None = None,
+    tolerate_legacy: bool = False,
+) -> tuple[Path | None, str]:
+    start_dir = _start_dir(start)
+    in_project = _pyproject_value(APP, KEY_TRITON_DIR, start_dir)
+    env_raw = os.environ.get(ENV_RAW_TRITON_DIR, "")
+    ignore_raw_env = _triton_set_by_xtrax and env_raw == _triton_exported_value
+    overridden = (
+        tolerate_legacy
+        or triton_path is not None
+        or ENV_TRITON_DIR in os.environ
+        or (not ignore_raw_env and bool(env_raw.strip()))
+    )
+    _reject_or_warn_project_key(KEY_TRITON_DIR, ENV_TRITON_DIR, in_project, overridden=overridden)
+    raw, source, origin = _layered(
+        KEY_TRITON_DIR,
+        ENV_TRITON_DIR,
+        triton_path,
+        start_dir,
+        also_env=None if ignore_raw_env else ENV_RAW_TRITON_DIR,
+        project=False,
+    )
+    if raw is not None:
+        return _resolve_dir_raw(raw, source, origin, KEY_TRITON_DIR)
+    if jax_base_dir is not None:
+        prov_root = _provenance_root(start_dir) or _provenance_root(jax_base_dir)
+        if prov_root is None or not _is_inside_root(jax_base_dir, prov_root):
+            return jax_base_dir / "triton", "default (jax_base_dir/triton)"
+    return _default_xdg_triton_dir()
+
+
+def triton_cache_dir_source(
+    triton_path: Path | str | None = None,
+    start: Path | str | None = None,
+    *,
+    jax_base_dir: Path | None = None,
+) -> tuple[Path | None, str]:
+    """Resolve ``(triton cache dir or None, source)`` across layers (1)-(5).
+
+    Order: explicit ``triton_path`` > ``$XTRAX_TRITON_CACHE_DIR`` > ``$TRITON_CACHE_DIR`` >
+    ``triton_cache_dir`` in ``~/.config/xtrax/config.toml`` (refusing ``pyproject.toml``) >
+    ``<jax_base_dir>/triton`` when outside ``provenance_root``/git top-level, else
+    ``${XDG_CACHE_HOME:-~/.cache}/xtrax/triton``. Disable words in layers (1)-(4) stop the
+    search immediately and return ``(None, f"{source} (disabled)")``.
+    """
+    return _triton_cache_dir_source(triton_path, start, jax_base_dir=jax_base_dir)
 
 
 def _parse_policy(raw: Any, source: str) -> str:
@@ -525,7 +665,35 @@ def portable_env(start: Path | str | None = None) -> dict[str, tuple[str, str]]:
     if _carried(ns_src):
         assert ns_src is not None
         carried[ENV_NAMESPACE] = (ns, ns_src)
+    if ENV_TRITON_DIR in os.environ:
+        triton_dir, triton_src = triton_cache_dir_source(start=start_dir)
+        if triton_src.startswith(f"${ENV_TRITON_DIR}"):
+            carried[ENV_TRITON_DIR] = ("off" if triton_dir is None else str(triton_dir), triton_src)
     return carried
+
+
+def _check_provenance_isolation(
+    jax_base_dir: Path | None,
+    triton_dir: Path | None,
+    start_dir: Path,
+    *,
+    strict: bool,
+) -> None:
+    """Warn (or raise ``JaxCacheDirError`` when ``strict``) if inside ``provenance_root``."""
+    prov_root = _provenance_root(start_dir)
+    if prov_root is None and jax_base_dir is not None:
+        prov_root = _provenance_root(jax_base_dir)
+    if prov_root is None:
+        return
+    for label, candidate in (("JAX compilation cache", jax_base_dir), ("Triton cache", triton_dir)):
+        if candidate is not None and _is_inside_root(candidate, prov_root):
+            msg = (
+                f"{label} directory {candidate} lies inside provenance_root {prov_root}; "
+                "untracked cache files may invalidate tree verification"
+            )
+            logger.warning(msg)
+            if strict:
+                raise JaxCacheDirError(msg)
 
 
 def resolve(
@@ -537,6 +705,8 @@ def resolve(
     max_size_bytes: int | None = None,
     namespace: str | None = None,
     policy: str | bool | None = None,
+    triton_path: Path | str | None = None,
+    strict_provenance_isolation: bool = False,
 ) -> CacheSetting:
     """Resolve the cache setting without touching JAX or the filesystem.
 
@@ -549,18 +719,36 @@ def resolve(
         max_size_bytes: See the module docstring.
         namespace: See the module docstring.
         policy: ``"on"``/``"off"`` to decide whether the cache is used; None reads the layers.
+        triton_path: Explicit Triton cache directory, or disable word.
+        strict_provenance_isolation: When True and ``policy == "on"``, raise
+            :class:`JaxCacheDirError` if resolved JAX or Triton caches lie inside
+            ``provenance_root``.
 
     Returns:
         The resolved :class:`CacheSetting`; ``enabled`` only when a directory resolved and the
         policy is on.
     """
     start_dir = _start_dir(start)
-    base, source = cache_dir_source(path, start_dir, tolerate_legacy=_explicit_policy_off(policy))
+    tolerate_legacy = _explicit_policy_off(policy)
+    base, source = cache_dir_source(path, start_dir, tolerate_legacy=tolerate_legacy)
     if policy is None and path is not None:
         # The caller chose this run's cache explicitly; it outranks the project's policy.
         pol, pol_source = ("on" if base is not None else "off"), "explicit argument"
     else:
         pol, pol_source = policy_source(policy, start_dir)
+    triton_dir, triton_source = _triton_cache_dir_source(
+        triton_path,
+        start_dir,
+        jax_base_dir=base,
+        tolerate_legacy=tolerate_legacy,
+    )
+    if pol == "on":
+        _check_provenance_isolation(
+            base,
+            triton_dir,
+            start_dir,
+            strict=strict_provenance_isolation,
+        )
 
     knob_sources: dict[str, str] = {}
     explicit = {
@@ -597,6 +785,8 @@ def resolve(
             knob_sources=knob_sources,
             policy=pol,
             policy_source=pol_source,
+            triton_dir=triton_dir,
+            triton_source=triton_source,
         )
     return CacheSetting(
         dir=_namespaced(base, ns),
@@ -610,6 +800,8 @@ def resolve(
         knob_sources=knob_sources,
         policy=pol,
         policy_source=pol_source,
+        triton_dir=triton_dir,
+        triton_source=triton_source,
     )
 
 
@@ -720,6 +912,8 @@ def _prepare_directory(directory: Path, base_dir: Path | None = None) -> None:
 
 _LOCK = threading.Lock()
 _applied: CacheSetting | None = None
+_triton_set_by_xtrax: bool = False
+_triton_exported_value: str | None = None
 
 
 def configure(
@@ -731,6 +925,8 @@ def configure(
     max_size_bytes: int | None = None,
     namespace: str | None = None,
     policy: str | bool | None = None,
+    triton_path: Path | str | None = None,
+    strict_provenance_isolation: bool = False,
 ) -> CacheSetting:
     """Resolve the cache setting and apply it to JAX. Idempotent; safe before or after import.
 
@@ -756,6 +952,8 @@ def configure(
         max_size_bytes: See :func:`resolve`.
         namespace: See :func:`resolve`.
         policy: See :func:`resolve`.
+        triton_path: See :func:`resolve`.
+        strict_provenance_isolation: See :func:`resolve`.
 
     Returns:
         The applied :class:`CacheSetting`.
@@ -775,6 +973,8 @@ def configure(
         max_size_bytes=max_size_bytes,
         namespace=namespace,
         policy=policy,
+        triton_path=triton_path,
+        strict_provenance_isolation=strict_provenance_isolation,
     )
     return apply(setting)
 
@@ -839,6 +1039,22 @@ def current() -> CacheSetting | None:
         return _applied
 
 
+def _apply_triton_env(setting: CacheSetting) -> None:
+    """Export or clear ``TRITON_CACHE_DIR`` according to ``setting``."""
+    global _triton_set_by_xtrax, _triton_exported_value
+    if setting.triton_dir is not None and setting.policy == "on":
+        val = str(setting.triton_dir)
+        os.environ[ENV_RAW_TRITON_DIR] = val
+        _triton_set_by_xtrax = True
+        _triton_exported_value = val
+    elif _triton_set_by_xtrax and (
+        setting.explicitly_off or setting.triton_source.endswith("(disabled)")
+    ):
+        os.environ.pop(ENV_RAW_TRITON_DIR, None)
+        _triton_set_by_xtrax = False
+        _triton_exported_value = None
+
+
 def apply(setting: CacheSetting) -> CacheSetting:
     """Apply an already resolved setting to JAX without re-resolving. Idempotent.
 
@@ -857,6 +1073,7 @@ def apply(setting: CacheSetting) -> CacheSetting:
     """
     global _applied
     with _LOCK:
+        _apply_triton_env(setting)
         if not setting.enabled:
             if not setting.explicitly_off:
                 # No directory resolved and nothing said off: JAX's own settings stay.

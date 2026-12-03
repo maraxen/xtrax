@@ -19,6 +19,7 @@ import json
 import os
 import re
 import tempfile
+import tomllib
 import uuid
 from collections.abc import Iterator, Sequence
 from datetime import datetime
@@ -44,6 +45,17 @@ PROVISIONAL_TRIAGE_CATEGORIES: tuple[str, ...] = (
     "register_spill_pressure",
     "spatial_dead_work",
     "atomic_contention",
+)
+_DEFAULT_TRIAGE_FEATURE_VERSIONS: dict[str, str] = {
+    "fp64_pipe_saturation": "0.1.0",
+    "register_spill_pressure": "0.2.0",
+    "spatial_dead_work": "0.1.0",
+    "atomic_contention": "0.1.0",
+}
+_CACHE_LAUNDERING_MARKERS: tuple[str, ...] = (
+    "compile_cache_state_mismatch_laundering_risk",
+    "compile_budget_cannot_be_verified_on_warm_or_unknown_cache_hit",
+    "cache_laundering",
 )
 
 TRIAGE_SHADOW_ENFORCER = (
@@ -108,6 +120,8 @@ class AlgedonicSignalKind(enum.Enum):
     PARITY_ESCAPE = "parity_escape"
     HEURISTIC_MISCALIBRATED = "heuristic_miscalibrated"
     TRIAGE_GAP = "triage_gap"
+    CACHE_LAUNDERING = "cache_laundering"
+    COMPILE_BLOWUP = "compile_blowup"
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -124,6 +138,8 @@ class AlgedonicThresholds:
     max_not_measured_rate: float = 0.30
     min_triage_gap_count: int = 2
     min_shadow_labels_for_demote: int = 10
+    min_cache_laundering_count: int = 1
+    min_compile_blowup_count: int = 1
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -531,7 +547,7 @@ def emit_triage_shadow_verdicts(
     findings: Sequence[BottleneckFinding],
     *,
     stage: str = "shadow",
-    feature_version: str = "0.1.0",
+    feature_version: str | None = None,
 ) -> int:
     """Emit ``shadow.verdict`` events for all four provisional triage rules."""
     try:
@@ -542,17 +558,23 @@ def emit_triage_shadow_verdicts(
     if pipeline_mod.get_pipeline() is None:
         return 0
 
+    resolved_versions = None if feature_version is not None else _resolve_triage_feature_versions()
     subject_key = make_triage_subject_key(prod)
     inputs_sha256 = _triage_inputs_digest(prod)
     fired = {f.category.value for f in findings}
     count = 0
     for cat in PROVISIONAL_TRIAGE_CATEGORIES:
+        cat_version = (
+            feature_version
+            if feature_version is not None
+            else (resolved_versions.get(cat, "0.1.0") if resolved_versions is not None else "0.1.0")
+        )
         ok = events_mod.emit_verdict(
             feature=f"xtrax.triage.{cat}",
             subject_key=subject_key,
             verdict=(cat in fired),
             stage=stage,
-            feature_version=feature_version,
+            feature_version=cat_version,
             inputs_sha256=inputs_sha256,
         )
         if ok:
@@ -752,12 +774,53 @@ def _default_shadow_repo_root(repo_root: Path | None) -> Path:
     return Path(__file__).resolve().parents[3]
 
 
+def _resolve_triage_shadow_dir(repo_root: Path | None = None) -> Path | None:
+    """Resolve mode-state directory via ``CISTERNAL_MODE_STATE_DIR`` or ``<root>/audit/shadow``."""
+    root = _default_shadow_repo_root(repo_root)
+    env_val = os.getenv("CISTERNAL_MODE_STATE_DIR")
+    if env_val is not None:
+        try:
+            res_mod = importlib.import_module("cisternal.shadow.resolution")
+            resolve_fn = getattr(res_mod, "resolve_mode_state_dir", None)
+            if callable(resolve_fn):
+                return Path(resolve_fn(repo_root=root).path).resolve()
+        except ImportError:
+            pass
+        except Exception:
+            return None
+        stripped = env_val.strip()
+        if not stripped or stripped.lower() == "none":
+            return None
+        return Path(stripped).resolve()
+    return root / "audit" / "shadow"
+
+
+def _resolve_triage_feature_versions(repo_root: Path | None = None) -> dict[str, str]:
+    """Read per-category ``feature_version`` from ``triage_<cat>.toml`` with defaults."""
+    versions = dict(_DEFAULT_TRIAGE_FEATURE_VERSIONS)
+    shadow_dir = _resolve_triage_shadow_dir(repo_root)
+    if shadow_dir is None or not shadow_dir.is_dir():
+        return versions
+    for cat in PROVISIONAL_TRIAGE_CATEGORIES:
+        toml_path = shadow_dir / f"triage_{cat}.toml"
+        if not toml_path.is_file():
+            continue
+        try:
+            data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        fv = data.get("promotion", {}).get("feature_version")
+        if isinstance(fv, str) and fv.strip():
+            versions[cat] = fv.strip()
+    return versions
+
+
 def collect_triage_shadow_checks(
     log_dir: Path | None,
     *,
     repo_root: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Evaluate all ``audit/shadow/triage_*.toml`` gates against ``log_dir``."""
+    """Evaluate all ``triage_*.toml`` gates against ``log_dir``."""
     if log_dir is None:
         return []
     try:
@@ -766,8 +829,8 @@ def collect_triage_shadow_checks(
         return []
 
     root = _default_shadow_repo_root(repo_root)
-    shadow_dir = root / "audit" / "shadow"
-    if not shadow_dir.is_dir():
+    shadow_dir = _resolve_triage_shadow_dir(root)
+    if shadow_dir is None or not shadow_dir.is_dir():
         return []
 
     results: list[dict[str, Any]] = []
@@ -1076,6 +1139,133 @@ def _detect_shadow_and_triage_signals(
     return signals
 
 
+def _matching_reasons(row: dict[str, Any], markers: tuple[str, ...]) -> list[str]:
+    reasons = row.get("reasons")
+    if not isinstance(reasons, list | tuple):
+        return []
+    hits: list[str] = []
+    for raw in reasons:
+        text = str(raw)
+        lowered = text.lower()
+        if any(marker in lowered for marker in markers):
+            hits.append(text)
+    return hits
+
+
+def _collect_event_reason_hits(
+    norm_events: list[tuple[int, str, float, dict[str, Any]]],
+    *,
+    event_name: str,
+    reason_code: str,
+) -> tuple[list[str], list[str]]:
+    reasons: list[str] = []
+    probe_ids: list[str] = []
+    for _idx, name, _ts, fields in norm_events:
+        is_direct = name == event_name
+        is_not_meas = (
+            name == "xtrax.profile.not_measured"
+            and str(fields.get("reason_code", "")).lower() == reason_code
+        )
+        if not (is_direct or is_not_meas):
+            continue
+        reasons.append(str(fields.get("reason") or name))
+        pid = fields.get("probe_id") or fields.get("candidate_probe_id") or ""
+        probe_ids.append(str(pid))
+    return reasons, probe_ids
+
+
+def _first_reason(row: dict[str, Any], default: str) -> str:
+    reasons = row.get("reasons")
+    if isinstance(reasons, list | tuple) and reasons:
+        return str(reasons[0])
+    return default
+
+
+def _detect_cache_laundering(
+    norm_events: list[tuple[int, str, float, dict[str, Any]]],
+    compare_rows: list[dict[str, Any]],
+    thresholds: AlgedonicThresholds,
+) -> AlgedonicSignal | None:
+    matched_reasons: list[str] = []
+    probe_ids: list[str] = []
+    for row in compare_rows:
+        hits = _matching_reasons(row, _CACHE_LAUNDERING_MARKERS)
+        if hits or bool(row.get("cache_laundering")):
+            matched_reasons.extend(hits or ["cache_laundering"])
+            probe_ids.append(str(row.get("candidate_probe_id") or ""))
+    ev_reasons, ev_pids = _collect_event_reason_hits(
+        norm_events,
+        event_name="xtrax.profile.cache_laundering",
+        reason_code="cache_laundering",
+    )
+    matched_reasons.extend(ev_reasons)
+    probe_ids.extend(ev_pids)
+    count = len(probe_ids)
+    if count < thresholds.min_cache_laundering_count:
+        return None
+    return AlgedonicSignal(
+        kind=AlgedonicSignalKind.CACHE_LAUNDERING,
+        severity="error",
+        summary=f"Compile cache laundering detected in {count} comparison/probe record(s).",
+        evidence={
+            "count": count,
+            "reasons": matched_reasons,
+            "probe_ids": [pid for pid in probe_ids if pid],
+        },
+        recommended_action=(
+            "Stop promotion; ensure baseline and candidate share matched cold/mixed "
+            "compile_cache_state and never verify compile budgets on warm_hit records."
+        ),
+    )
+
+
+def _is_compile_blowup_row(row: dict[str, Any]) -> bool:
+    if row.get("verdict_status") == "reject_compile_time":
+        return True
+    markers = ("compile_blowup", "max_compile_seconds=", "history_median=")
+    for text in _matching_reasons(row, markers):
+        if "compile_blowup" in text.lower() or "compile_seconds=" in text.lower():
+            return True
+    return False
+
+
+def _detect_compile_blowup(
+    norm_events: list[tuple[int, str, float, dict[str, Any]]],
+    compare_rows: list[dict[str, Any]],
+    thresholds: AlgedonicThresholds,
+) -> AlgedonicSignal | None:
+    matched_reasons: list[str] = []
+    probe_ids: list[str] = []
+    for row in compare_rows:
+        if _is_compile_blowup_row(row):
+            matched_reasons.append(_first_reason(row, "reject_compile_time"))
+            probe_ids.append(str(row.get("candidate_probe_id") or ""))
+    ev_reasons, ev_pids = _collect_event_reason_hits(
+        norm_events,
+        event_name="xtrax.profile.compile_blowup",
+        reason_code="compile_blowup",
+    )
+    matched_reasons.extend(ev_reasons)
+    probe_ids.extend(ev_pids)
+    count = len(probe_ids)
+    if count < thresholds.min_compile_blowup_count:
+        return None
+    return AlgedonicSignal(
+        kind=AlgedonicSignalKind.COMPILE_BLOWUP,
+        severity="error",
+        summary=f"Compile-time blowup detected in {count} comparison/probe record(s).",
+        evidence={
+            "count": count,
+            "reasons": matched_reasons,
+            "probe_ids": [pid for pid in probe_ids if pid],
+        },
+        recommended_action=(
+            "Halt optimization cycle; inspect XLA/Triton compile duration growth, "
+            "unbounded loop unrolling, or shape polymorphism before re-probing."
+        ),
+    )
+
+
 def detect_algedonic_signals(
     events: Sequence[dict[str, Any]],
     *,
@@ -1094,6 +1284,8 @@ def detect_algedonic_signals(
         _detect_instrument_degraded(unwrapped, eff_thr),
         _detect_noise_streak(compare_rows, eff_thr),
         _detect_guardrail_erosion(unwrapped, compare_rows, eff_thr),
+        _detect_cache_laundering(unwrapped, compare_rows, eff_thr),
+        _detect_compile_blowup(unwrapped, compare_rows, eff_thr),
     ):
         if cand is not None:
             signals.append(cand)

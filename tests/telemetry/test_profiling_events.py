@@ -636,6 +636,35 @@ def test_detect_algedonic_signals_all_six_positive_and_negative_controls(tmp_pat
         {"name": "xtrax.profile.parity_escape", "ts": 15.0, "fields": {"probe_id": "p"}},
         {"name": "xtrax.profile.triage", "ts": 16.0, "fields": {"unclassified_slowdown": True}},
         {"name": "xtrax.profile.triage", "ts": 17.0, "fields": {"unclassified_slowdown": True}},
+        {
+            "name": "xtrax.profile.compare",
+            "ts": "2026-11-23T10:00:05+00:00",
+            "fields": {
+                "baseline_probe_id": "p",
+                "candidate_probe_id": "n_launder",
+                "baseline_sha": SHA_A,
+                "candidate_sha": "e" * 40,
+                "primary_metric": "total_step_seconds",
+                "verdict_status": "reject_unverifiable",
+                "reasons": [
+                    "compile_cache_state_mismatch_laundering_risk: "
+                    "baseline='cold' != candidate='warm_hit'"
+                ],
+            },
+        },
+        {
+            "name": "xtrax.profile.compare",
+            "ts": "2026-11-23T10:00:06+00:00",
+            "fields": {
+                "baseline_probe_id": "p",
+                "candidate_probe_id": "n_blowup",
+                "baseline_sha": SHA_A,
+                "candidate_sha": "f" * 40,
+                "primary_metric": "total_step_seconds",
+                "verdict_status": "reject_compile_time",
+                "reasons": ["compile_seconds=45.0000s > max_compile_seconds=10.0000s"],
+            },
+        },
     ]
     bad_shadow = [
         {
@@ -840,3 +869,137 @@ def test_live_cisternal_shadow_tomls_and_isolation_attestation(tmp_path):
     mode_data = load_mode_state(REPO_ROOT / "audit" / "shadow" / "triage_spatial_dead_work.toml")
     with pytest.raises(GateCheckError, match="0 verdicts and 0 labels"):
         evaluate_gate(mode_data, shadow_dir, repo_root=REPO_ROOT)
+
+
+def test_shadow_register_spill_v020_version_isolation_and_mode_state_dir(
+    monkeypatch, tmp_path: Path
+) -> None:
+    pytest.importorskip("cisternal.shadow")
+    import tomllib
+
+    from cisternal.shadow.mode_state import load_mode_state
+
+    assert len(PROVISIONAL_TRIAGE_CATEGORIES) == 4
+    toml_path = REPO_ROOT / "audit" / "shadow" / "triage_register_spill_pressure.toml"
+    loaded = load_mode_state(toml_path)
+    assert loaded["feature"]["version"] == "0.2.0"
+    assert loaded["promotion"]["feature_version"] == "0.2.0"
+    assert loaded["shadow"]["writes_isolated"] is True
+
+    raw = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+    assert "sm_80" in raw["promotion"]["threshold_basis"]
+    assert "sm_120" in raw["promotion"]["threshold_basis"]
+
+    # Default feature_version=None reads per-category versions from TOMLs (0.2.0 vs 0.1.0)
+    default_dir = tmp_path / "shadow_verdicts"
+    state = _install_fake_cisternal(monkeypatch, default_dir)
+    monkeypatch.delenv("CISTERNAL_MODE_STATE_DIR", raising=False)
+    prod = _sample_prod()
+    with profiling_telemetry_session(log_dir=default_dir):
+        emit_triage_shadow_verdicts(
+            prod, [_sample_finding(BottleneckCategory.REGISTER_SPILL_PRESSURE)]
+        )
+        emit_triage_shadow_verdicts(prod, [], feature_version="__isolation_audit__")
+
+    default_emit = state["verdicts"][:4]
+    by_feat = {v["feature"]: v["feature_version"] for v in default_emit}
+    assert by_feat == {
+        "xtrax.triage.fp64_pipe_saturation": "0.1.0",
+        "xtrax.triage.register_spill_pressure": "0.2.0",
+        "xtrax.triage.spatial_dead_work": "0.1.0",
+        "xtrax.triage.atomic_contention": "0.1.0",
+    }
+    override_emit = state["verdicts"][4:]
+    assert all(v["feature_version"] == "__isolation_audit__" for v in override_emit)
+
+
+def test_collect_triage_shadow_checks_honors_cisternal_mode_state_dir(
+    monkeypatch, tmp_path: Path
+) -> None:
+    pytest.importorskip("cisternal.shadow")
+
+    custom_shadow_dir = tmp_path / "custom_shadow"
+    custom_shadow_dir.mkdir()
+    orig_toml = REPO_ROOT / "audit" / "shadow" / "triage_register_spill_pressure.toml"
+    custom_toml = custom_shadow_dir / "triage_register_spill_pressure.toml"
+    updated_toml = orig_toml.read_text(encoding="utf-8").replace(
+        'feature_version = "0.2.0"', 'feature_version = "0.9.9"'
+    )
+    custom_toml.write_text(updated_toml, encoding="utf-8")
+
+    empty_logs = tmp_path / "empty_logs"
+    empty_logs.mkdir()
+    monkeypatch.setenv("CISTERNAL_MODE_STATE_DIR", str(custom_shadow_dir))
+
+    checks = collect_triage_shadow_checks(empty_logs, repo_root=REPO_ROOT)
+    assert len(checks) == 1
+    assert checks[0]["feature"] == "xtrax.triage.register_spill_pressure"
+    assert checks[0]["status"] == "uncalibrated"
+
+    # Also verify emit_triage_shadow_verdicts picks up CISTERNAL_MODE_STATE_DIR
+    verdict_dir = tmp_path / "v_logs"
+    state = _install_fake_cisternal(monkeypatch, verdict_dir)
+    with profiling_telemetry_session(log_dir=verdict_dir):
+        emit_triage_shadow_verdicts(_sample_prod(), [])
+    by_feat = {v["feature"]: v["feature_version"] for v in state["verdicts"]}
+    assert by_feat["xtrax.triage.register_spill_pressure"] == "0.9.9"
+    assert by_feat["xtrax.triage.spatial_dead_work"] == "0.1.0"
+
+
+def test_algedonic_cache_laundering_and_compile_blowup_controls() -> None:
+    # Negative controls: clean keep and unrelated parity rejection emit neither signal
+    clean_compare = [
+        {
+            "name": "xtrax.profile.compare",
+            "ts": 1.0,
+            "fields": {
+                "baseline_probe_id": "b",
+                "candidate_probe_id": "c",
+                "baseline_sha": SHA_A,
+                "candidate_sha": "b" * 40,
+                "primary_metric": "total_step_seconds",
+                "verdict_status": "keep",
+                "reasons": ["compile_budget_ok:1.2500s"],
+            },
+        },
+        {
+            "name": "xtrax.profile.compare",
+            "ts": 2.0,
+            "fields": {
+                "baseline_probe_id": "b",
+                "candidate_probe_id": "c2",
+                "baseline_sha": SHA_A,
+                "candidate_sha": "c" * 40,
+                "primary_metric": "total_step_seconds",
+                "verdict_status": "reject_parity",
+                "reasons": ["parity_rel_err > max_rel_err"],
+            },
+        },
+    ]
+    assert detect_algedonic_signals(clean_compare) == []
+
+    # Positive control 1: warm-hit compile budget laundering via sidecar verdict only
+    warm_budget_verdict = [
+        {
+            "candidate_probe_id": "c_warm",
+            "status": "reject_unverifiable",
+            "reasons": ["compile_budget_cannot_be_verified_on_warm_or_unknown_cache_hit"],
+        }
+    ]
+    sigs_launder = detect_algedonic_signals([], verdicts=warm_budget_verdict)
+    assert [s.kind for s in sigs_launder] == [AlgedonicSignalKind.CACHE_LAUNDERING]
+    assert sigs_launder[0].evidence["count"] == 1
+    assert sigs_launder[0].evidence["probe_ids"] == ["c_warm"]
+
+    # Positive control 2: compile blowup via sidecar reject_compile_time
+    blowup_verdict = [
+        {
+            "candidate_probe_id": "c_slow_compile",
+            "status": "reject_compile_time",
+            "reasons": ["compile_seconds=36.0000s > 3.00x history_median=4.0000s"],
+        }
+    ]
+    sigs_blowup = detect_algedonic_signals([], verdicts=blowup_verdict)
+    assert [s.kind for s in sigs_blowup] == [AlgedonicSignalKind.COMPILE_BLOWUP]
+    assert sigs_blowup[0].evidence["count"] == 1
+    assert sigs_blowup[0].evidence["probe_ids"] == ["c_slow_compile"]

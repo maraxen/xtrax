@@ -38,6 +38,7 @@ jax is imported lazily inside the functions, so importing this module stays
 free of jax (the ``xtrax.profiling`` leaf contract).
 """
 
+import math
 import statistics
 import tempfile
 import time
@@ -86,6 +87,19 @@ class UnitProbeResult:
             ``memory_stats()``, or ``None`` on CPU / unavailable stats. Note
             that XLA's ``peak_bytes_in_use`` is a process-lifetime high-water
             mark; exact per-unit isolation requires subprocess execution.
+        warmup_cache_hits: Persistent compilation cache hits during warm-up.
+        warmup_cache_misses: Persistent compilation cache misses during warm-up.
+        warmup_compile_time_saved_seconds: Summed ``compile_time_saved_sec``
+            reported during warm-up.
+        warmup_cache_retrieval_seconds: Summed ``cache_retrieval_time_sec``
+            reported during warm-up.
+        warmup_compile_cache_state: Ground-truth cache state during warm-up
+            (``"cold" | "warm_hit" | "mixed" | "unknown"``).
+        n_wall_effective: Effective number of untraced wall samples executed
+            (``0`` when manually constructed without wall measurement).
+        inner_repeats: Consecutive inner invocations batched per timed sample.
+        n_wall_mode: Wall timing mode (``"fixed"``, ``"adaptive_single"``, or
+            ``"adaptive_batched"``).
     """
 
     n_steady: int
@@ -102,6 +116,14 @@ class UnitProbeResult:
     wall_mad_seconds: float = 0.0
     wall_iqr_seconds: float = 0.0
     peak_vram_bytes: int | None = None
+    warmup_cache_hits: int = 0
+    warmup_cache_misses: int = 0
+    warmup_compile_time_saved_seconds: float = 0.0
+    warmup_cache_retrieval_seconds: float = 0.0
+    warmup_compile_cache_state: str = "unknown"
+    n_wall_effective: int = 0
+    inner_repeats: int = 1
+    n_wall_mode: str = "fixed"
 
     def executions_per_element(self, cardinality: int) -> float:
         """Executions per unit divided by the scale-axis cardinality.
@@ -123,8 +145,12 @@ class UnitProbeResult:
         Keys: ``n_executions``, ``n_compilations`` (steady compiles per unit),
         ``n_jit_traces``, ``total_step_seconds`` (untraced median wall),
         ``compile_seconds`` (warm-up compile seconds), ``device_seconds``,
-        ``host_seconds``, ``wall_mad_seconds``, ``wall_iqr_seconds``, and
-        ``peak_vram_bytes`` (omitted when ``peak_vram_bytes`` is ``None``).
+        ``host_seconds``, ``wall_mad_seconds``, ``wall_iqr_seconds``,
+        ``compile_cache_hits``, ``compile_cache_misses``,
+        ``compile_time_saved_seconds``, ``cache_retrieval_seconds``,
+        ``peak_vram_bytes`` (omitted when ``peak_vram_bytes`` is ``None``),
+        and ``n_wall_effective`` / ``inner_repeats`` (emitted when
+        ``n_wall_effective > 0`` or ``n_wall_mode != "fixed"``).
         """
         metrics: dict[str, float] = {
             "n_executions": float(self.executions_per_unit),
@@ -136,9 +162,16 @@ class UnitProbeResult:
             "host_seconds": float(self.host_seconds_per_unit),
             "wall_mad_seconds": float(self.wall_mad_seconds),
             "wall_iqr_seconds": float(self.wall_iqr_seconds),
+            "compile_cache_hits": float(self.warmup_cache_hits),
+            "compile_cache_misses": float(self.warmup_cache_misses),
+            "compile_time_saved_seconds": float(self.warmup_compile_time_saved_seconds),
+            "cache_retrieval_seconds": float(self.warmup_cache_retrieval_seconds),
         }
         if self.peak_vram_bytes is not None:
             metrics["peak_vram_bytes"] = float(self.peak_vram_bytes)
+        if self.n_wall_effective > 0 or self.n_wall_mode != "fixed":
+            metrics["n_wall_effective"] = float(self.n_wall_effective)
+            metrics["inner_repeats"] = float(self.inner_repeats)
         return metrics
 
 
@@ -230,6 +263,145 @@ def _capture_peak_vram_bytes(
     return max(peaks) if peaks else None
 
 
+def _validate_probe_bounds(
+    *,
+    n_steady: int,
+    n_wall: int,
+    min_wall_window_seconds: float,
+    max_n_wall: int,
+    inner_repeats: int | None,
+    batched_threshold_seconds: float,
+    max_inner_repeats: int,
+) -> None:
+    """Validate ``probe_unit`` repetition and adaptive-wall bounds."""
+    if isinstance(n_steady, bool) or n_steady < 1:
+        raise ValueError(f"n_steady must be >= 1, got {n_steady}")
+    if isinstance(n_wall, bool) or n_wall < 1:
+        raise ValueError(f"n_wall must be >= 1, got {n_wall}")
+    if (
+        isinstance(min_wall_window_seconds, bool)
+        or not math.isfinite(min_wall_window_seconds)
+        or min_wall_window_seconds <= 0.0
+    ):
+        raise ValueError(
+            f"min_wall_window_seconds must be finite and > 0.0, got {min_wall_window_seconds!r}"
+        )
+    if isinstance(max_n_wall, bool) or max_n_wall < n_wall:
+        raise ValueError(f"max_n_wall ({max_n_wall}) must be >= n_wall ({n_wall})")
+    if isinstance(max_inner_repeats, bool) or max_inner_repeats < 1:
+        raise ValueError(f"max_inner_repeats must be >= 1, got {max_inner_repeats}")
+    if (
+        isinstance(batched_threshold_seconds, bool)
+        or not math.isfinite(batched_threshold_seconds)
+        or batched_threshold_seconds < 0.0
+    ):
+        raise ValueError(
+            "batched_threshold_seconds must be finite and >= 0.0, "
+            f"got {batched_threshold_seconds!r}"
+        )
+    if inner_repeats is not None and (
+        isinstance(inner_repeats, bool) or inner_repeats < 1 or inner_repeats > max_inner_repeats
+    ):
+        raise ValueError(f"inner_repeats must be in [1, {max_inner_repeats}], got {inner_repeats}")
+
+
+def _time_batched_samples(
+    fn: Callable[..., Any],
+    args: tuple[Any, ...],
+    call_kwargs: dict[str, Any],
+    *,
+    n_samples: int,
+    k_inner: int,
+    jax_mod: Any,
+) -> tuple[list[float], Any]:
+    """Time ``n_samples`` outer batches of ``k_inner`` calls, syncing on the last output."""
+    walls: list[float] = []
+    last_out: Any = None
+    for _ in range(n_samples):
+        t0 = time.perf_counter()
+        out: Any = None
+        for _ in range(k_inner):
+            out = fn(*args, **call_kwargs)
+        last_out = jax_mod.block_until_ready(out)
+        walls.append((time.perf_counter() - t0) / k_inner)
+    return walls, last_out
+
+
+def _resolve_adaptive_plan(
+    pilot_median: float,
+    *,
+    n_wall: int,
+    min_wall_window_seconds: float,
+    max_n_wall: int,
+    inner_repeats: int | None,
+    batched_threshold_seconds: float,
+    max_inner_repeats: int,
+) -> tuple[int, int, str]:
+    """Select ``(n_wall_effective, inner_repeats, n_wall_mode)`` from a pilot median."""
+    if pilot_median * n_wall >= min_wall_window_seconds:
+        if inner_repeats is not None and inner_repeats > 1:
+            return n_wall, inner_repeats, "adaptive_batched"
+        return n_wall, 1, "adaptive_single"
+
+    if inner_repeats is None and pilot_median < batched_threshold_seconds:
+        k_inner = min(
+            max_inner_repeats,
+            max(1, math.ceil(batched_threshold_seconds / max(pilot_median, 1e-9))),
+        )
+    else:
+        k_inner = max(1, inner_repeats or 1)
+    n_wall_mode = "adaptive_batched" if k_inner > 1 else "adaptive_single"
+    effective_n_wall = min(
+        max_n_wall,
+        max(n_wall, math.ceil(min_wall_window_seconds / max(pilot_median * k_inner, 1e-9))),
+    )
+    return effective_n_wall, k_inner, n_wall_mode
+
+
+def _measure_wall_timings(
+    fn: Callable[..., Any],
+    args: tuple[Any, ...],
+    call_kwargs: dict[str, Any],
+    *,
+    n_wall: int,
+    adaptive_wall: bool,
+    min_wall_window_seconds: float,
+    max_n_wall: int,
+    inner_repeats: int | None,
+    batched_threshold_seconds: float,
+    max_inner_repeats: int,
+    jax_mod: Any,
+) -> tuple[list[float], Any, int, int, str]:
+    """Measure untraced wall timings with optional adaptive scaling and inner batching."""
+    if not adaptive_wall:
+        k_inner = 1 if inner_repeats is None else inner_repeats
+        mode = "adaptive_batched" if k_inner > 1 else "fixed"
+        walls, last_out = _time_batched_samples(
+            fn, args, call_kwargs, n_samples=n_wall, k_inner=k_inner, jax_mod=jax_mod
+        )
+        return walls, last_out, n_wall, k_inner, mode
+
+    pilot_walls, pilot_last_out = _time_batched_samples(
+        fn, args, call_kwargs, n_samples=n_wall, k_inner=1, jax_mod=jax_mod
+    )
+    pilot_median = float(statistics.median(pilot_walls))
+    effective_n_wall, k_inner, mode = _resolve_adaptive_plan(
+        pilot_median,
+        n_wall=n_wall,
+        min_wall_window_seconds=min_wall_window_seconds,
+        max_n_wall=max_n_wall,
+        inner_repeats=inner_repeats,
+        batched_threshold_seconds=batched_threshold_seconds,
+        max_inner_repeats=max_inner_repeats,
+    )
+    if k_inner == 1 and effective_n_wall == n_wall:
+        return pilot_walls, pilot_last_out, effective_n_wall, k_inner, mode
+    walls, last_out = _time_batched_samples(
+        fn, args, call_kwargs, n_samples=effective_n_wall, k_inner=k_inner, jax_mod=jax_mod
+    )
+    return walls, last_out, effective_n_wall, k_inner, mode
+
+
 def probe_unit(
     fn: Callable[..., Any],
     args: tuple[Any, ...],
@@ -238,6 +410,12 @@ def probe_unit(
     n_steady: int = 3,
     n_wall: int = 5,
     trace_dir: str | Path | None = None,
+    adaptive_wall: bool = False,
+    min_wall_window_seconds: float = 0.05,
+    max_n_wall: int = 200,
+    inner_repeats: int | None = None,
+    batched_threshold_seconds: float = 5e-5,
+    max_inner_repeats: int = 64,
 ) -> UnitProbeResult:
     """Run ``fn(*args, **kwargs)`` as a unit and measure it.
 
@@ -247,21 +425,37 @@ def probe_unit(
         args: Positional arguments for one call.
         kwargs: Keyword arguments for one call.
         n_steady: Traced steady calls (at least 1).
-        n_wall: Untraced timed calls for the wall median (at least 1).
+        n_wall: Untraced timed calls for the wall median (at least 1), or
+            pilot sample count when ``adaptive_wall=True``.
         trace_dir: Parent directory for the trace. A fresh subdirectory is
             created inside it, so earlier captures are never re-read. Default:
             a temporary directory removed on return.
+        adaptive_wall: If ``True``, scale ``n_wall`` up to ``max_n_wall`` to
+            meet ``min_wall_window_seconds`` and optionally batch sub-threshold
+            micro-kernels via ``inner_repeats``.
+        min_wall_window_seconds: Minimum target wall measurement window in
+            seconds when ``adaptive_wall=True``.
+        max_n_wall: Maximum outer wall samples when ``adaptive_wall=True``.
+        inner_repeats: Optional explicit inner batch factor (``1 <= k <= max_inner_repeats``).
+        batched_threshold_seconds: Auto-batching pilot-median threshold in
+            seconds when ``adaptive_wall=True`` and ``inner_repeats is None``.
+        max_inner_repeats: Maximum inner batch factor.
 
     Returns:
         A :class:`UnitProbeResult`.
 
     Raises:
-        ValueError: ``n_steady`` or ``n_wall`` is below 1.
+        ValueError: Invalid repetition count, window bound, or inner-repeat bound.
     """
-    if n_steady < 1:
-        raise ValueError(f"n_steady must be >= 1, got {n_steady}")
-    if n_wall < 1:
-        raise ValueError(f"n_wall must be >= 1, got {n_wall}")
+    _validate_probe_bounds(
+        n_steady=n_steady,
+        n_wall=n_wall,
+        min_wall_window_seconds=min_wall_window_seconds,
+        max_n_wall=max_n_wall,
+        inner_repeats=inner_repeats,
+        batched_threshold_seconds=batched_threshold_seconds,
+        max_inner_repeats=max_inner_repeats,
+    )
 
     import jax
 
@@ -273,12 +467,19 @@ def probe_unit(
     with count_backend_compiles() as warmup:
         call()
 
-    walls: list[float] = []
-    last_out: Any = None
-    for _ in range(n_wall):
-        t0 = time.perf_counter()
-        last_out = call()
-        walls.append(time.perf_counter() - t0)
+    walls, last_out, n_wall_effective, k_inner, n_wall_mode = _measure_wall_timings(
+        fn,
+        args,
+        call_kwargs,
+        n_wall=n_wall,
+        adaptive_wall=adaptive_wall,
+        min_wall_window_seconds=min_wall_window_seconds,
+        max_n_wall=max_n_wall,
+        inner_repeats=inner_repeats,
+        batched_threshold_seconds=batched_threshold_seconds,
+        max_inner_repeats=max_inner_repeats,
+        jax_mod=jax,
+    )
     wall_median, wall_mad, wall_iqr = _compute_wall_stats(walls)
     peak_vram_bytes = _capture_peak_vram_bytes(last_out, args, call_kwargs, jax)
 
@@ -325,4 +526,12 @@ def probe_unit(
         wall_mad_seconds=wall_mad,
         wall_iqr_seconds=wall_iqr,
         peak_vram_bytes=peak_vram_bytes,
+        warmup_cache_hits=warmup.cache_hits,
+        warmup_cache_misses=warmup.cache_misses,
+        warmup_compile_time_saved_seconds=warmup.compile_time_saved_seconds,
+        warmup_cache_retrieval_seconds=warmup.cache_retrieval_seconds,
+        warmup_compile_cache_state=warmup.compile_cache_state,
+        n_wall_effective=n_wall_effective,
+        inner_repeats=k_inner,
+        n_wall_mode=n_wall_mode,
     )

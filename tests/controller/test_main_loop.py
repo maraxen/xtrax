@@ -3149,3 +3149,99 @@ class TestInfoBarrier3077:
             "no OneCandidatePassResult -- partial or otherwise -- may be constructed "
             "when build_sanctioned_envelope_fn raises"
         )
+
+
+class TestCompileCacheStateThreading:
+    def test_warm_hit_compile_cache_state_fails_closed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from xtrax.loop.compile_time_clock import CompileTimeClockError
+
+        def warm_timing_fn(
+            _candidate_path: Path, _callable_name: str, *, concrete_inputs: list[Any]
+        ) -> TwoPhaseTiming:
+            return TwoPhaseTiming(
+                compile_time_seconds=0.01,
+                runtime_seconds=0.5,
+                result=None,
+                compile_cache_state="warm_hit",
+                backend_compile_count=1,
+                cache_hits=1,
+            )
+
+        observed_cache_states: list[str] = []
+        orig_assert = main_loop_module.assert_no_compile_time_regression
+
+        def spy_assert(*args: Any, **kwargs: Any) -> None:
+            observed_cache_states.append(kwargs.get("compile_cache_state", ""))
+            orig_assert(*args, **kwargs)
+
+        monkeypatch.setattr(main_loop_module, "assert_no_compile_time_regression", spy_assert)
+        adapter = BathosCampaignAdapter(transport=_RecordingTransport(_run_envelope()), token="t")
+
+        with pytest.raises(CompileTimeClockError, match="warm_hit"):
+            run_one_candidate_pass(
+                _mock_dispatch_backend(),
+                adapter,
+                campaign_id="camp-1",
+                campaign_mode="exploration",
+                candidate_static_fn=_passing_candidate_static_fn,
+                stats_battery_kwargs={},
+                stats_battery_fn=lambda **kw: _passing_stats_verdict(),
+                seed_trial_counts_fn=lambda db, script_sha256, hypothesis_clause_id="": (
+                    _passing_seed_counts()
+                ),
+                output_paths=["artifact.json"],
+                **_new_step_kwargs(
+                    measure_two_phase_timing_fn=warm_timing_fn,
+                    compile_time_history=[1.0, 1.0],
+                ),
+            )
+
+        assert observed_cache_states == ["warm_hit"]
+
+    def test_cold_compile_cache_state_passes_with_history(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def cold_timing_fn(
+            _candidate_path: Path, _callable_name: str, *, concrete_inputs: list[Any]
+        ) -> TwoPhaseTiming:
+            return TwoPhaseTiming(
+                compile_time_seconds=1.5,
+                runtime_seconds=0.5,
+                result=None,
+                compile_cache_state="cold",
+                backend_compile_count=1,
+                cache_hits=0,
+            )
+
+        observed_cache_states: list[str] = []
+        orig_assert = main_loop_module.assert_no_compile_time_regression
+
+        def spy_assert(*args: Any, **kwargs: Any) -> None:
+            observed_cache_states.append(kwargs.get("compile_cache_state", ""))
+            orig_assert(*args, **kwargs)
+
+        monkeypatch.setattr(main_loop_module, "assert_no_compile_time_regression", spy_assert)
+        adapter = BathosCampaignAdapter(transport=_RecordingTransport(_run_envelope()), token="t")
+
+        res = run_one_candidate_pass(
+            _mock_dispatch_backend(),
+            adapter,
+            campaign_id="camp-1",
+            campaign_mode="exploration",
+            candidate_static_fn=_passing_candidate_static_fn,
+            stats_battery_kwargs={},
+            stats_battery_fn=lambda **kw: _passing_stats_verdict(),
+            seed_trial_counts_fn=lambda db, script_sha256, hypothesis_clause_id="": (
+                _passing_seed_counts()
+            ),
+            output_paths=["artifact.json"],
+            **_new_step_kwargs(
+                measure_two_phase_timing_fn=cold_timing_fn,
+                compile_time_history=[1.0, 1.0],
+            ),
+        )
+
+        assert res.accepted is True
+        assert observed_cache_states == ["cold"]

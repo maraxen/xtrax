@@ -46,6 +46,7 @@ from typing import Any
 import jax
 
 from xtrax.loop.schema_gate import resolve_candidate_callable
+from xtrax.profiling.compile_count import count_backend_compiles
 
 
 class CompileTimeClockError(Exception):
@@ -67,6 +68,9 @@ class TwoPhaseTiming:
     compile_time_seconds: float
     runtime_seconds: float
     result: Any
+    compile_cache_state: str = "unknown"
+    backend_compile_count: int = 0
+    cache_hits: int = 0
 
 
 def measure_two_phase_timing(
@@ -97,10 +101,11 @@ def measure_two_phase_timing(
     fn = resolve_candidate_callable(candidate_path, callable_name)
     jitted = jax.jit(fn)
 
-    first_start = time.perf_counter()
-    first_result = jitted(*concrete_inputs)
-    jax.block_until_ready(first_result)
-    first_call_seconds = time.perf_counter() - first_start
+    with count_backend_compiles() as first_cc:
+        first_start = time.perf_counter()
+        first_result = jitted(*concrete_inputs)
+        jax.block_until_ready(first_result)
+        first_call_seconds = time.perf_counter() - first_start
 
     second_start = time.perf_counter()
     second_result = jitted(*concrete_inputs)
@@ -113,6 +118,9 @@ def measure_two_phase_timing(
         compile_time_seconds=compile_time_seconds,
         runtime_seconds=second_call_seconds,
         result=second_result,
+        compile_cache_state=first_cc.compile_cache_state,
+        backend_compile_count=first_cc.count,
+        cache_hits=first_cc.cache_hits,
     )
 
 
@@ -133,6 +141,7 @@ def assert_no_compile_time_regression(
     *,
     compile_time_history: Sequence[float],
     k_threshold: float = 3.0,
+    compile_cache_state: str = "unknown",
 ) -> None:
     """The composed AC-27 regression gate: flag loud if `compile_time_seconds` exceeds
     `k_threshold * rolling_median(compile_time_history)`.
@@ -142,6 +151,10 @@ def assert_no_compile_time_regression(
         compile_time_history: the caller-maintained rolling window of prior compile times --
             this module never computes or stores this history itself.
         k_threshold: default 3.0, per AC-27's own text ("K=3").
+        compile_cache_state: persistent-cache state from `TwoPhaseTiming.compile_cache_state`
+            (`"cold" | "warm_hit" | "mixed" | "unknown"`). Fails closed with
+            `CompileTimeClockError` on `"warm_hit"` so persistent cache hits never launder
+            compile-time regressions.
 
     A no-op (does not raise) if `compile_time_history` is empty -- nothing to regress against yet
     -- or if its median is `<= 0` -- a multiplicative threshold against a ~zero baseline is
@@ -150,9 +163,16 @@ def assert_no_compile_time_regression(
     genuinely nonzero measurement.
 
     Raises:
+        CompileTimeClockError: `compile_cache_state == "warm_hit"`.
         CompileTimeRegressionError: `compile_time_seconds > k_threshold * median`, naming both
             the actual and threshold values.
     """
+    if compile_cache_state == "warm_hit":
+        msg = (
+            "cannot verify compile-time regression on a 'warm_hit' persistent-cache "
+            "measurement (compile time may be masked by cache retrieval)"
+        )
+        raise CompileTimeClockError(msg)
     if not compile_time_history:
         return
     median = rolling_median(compile_time_history)
