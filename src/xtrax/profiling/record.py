@@ -304,7 +304,7 @@ def _parse_manifest_entry(relpath: object, entry: object) -> tuple[str, str, str
     ):
         return None
     mode, blob_hex = entry
-    if mode not in ("100644", "100755", "120000", "160000"):
+    if not isinstance(mode, str) or mode not in ("100644", "100755", "120000", "160000"):
         return None
     if not isinstance(blob_hex, str) or not _HEX40_RE.fullmatch(blob_hex):
         return None
