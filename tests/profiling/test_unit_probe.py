@@ -6,6 +6,7 @@ detection, the accounting invariants of the device/host split, validation,
 and import hygiene (no jax at module scope).
 """
 
+import json
 import math
 import subprocess
 import sys
@@ -182,9 +183,15 @@ def _check_invariants(result: UnitProbeResult) -> None:
         "host_seconds",
         "wall_mad_seconds",
         "wall_iqr_seconds",
+        "compile_cache_hits",
+        "compile_cache_misses",
+        "compile_time_saved_seconds",
+        "cache_retrieval_seconds",
     }
     if result.peak_vram_bytes is not None:
         expected_keys.add("peak_vram_bytes")
+    if result.n_wall_effective > 0 or result.n_wall_mode != "fixed":
+        expected_keys.update({"n_wall_effective", "inner_repeats"})
     assert set(metrics) == expected_keys
     for value in metrics.values():
         assert isinstance(value, float)
@@ -266,6 +273,21 @@ def test_dispatch_counts_field_matches_per_unit_and_defaults_empty():
     assert bare.wall_mad_seconds == 0.0
     assert bare.wall_iqr_seconds == 0.0
     assert bare.peak_vram_bytes is None
+    assert bare.warmup_cache_hits == 0
+    assert bare.warmup_cache_misses == 0
+    assert bare.warmup_compile_time_saved_seconds == 0.0
+    assert bare.warmup_cache_retrieval_seconds == 0.0
+    assert bare.warmup_compile_cache_state == "unknown"
+    assert bare.n_wall_effective == 0
+    assert bare.inner_repeats == 1
+    assert bare.n_wall_mode == "fixed"
+    bare_metrics = bare.as_metrics()
+    assert "n_wall_effective" not in bare_metrics
+    assert "inner_repeats" not in bare_metrics
+    assert bare_metrics["compile_cache_hits"] == 0.0
+    assert bare_metrics["compile_cache_misses"] == 0.0
+    assert bare_metrics["compile_time_saved_seconds"] == 0.0
+    assert bare_metrics["cache_retrieval_seconds"] == 0.0
 
 
 def test_wall_dispersion_stats_and_iqr_threshold():
@@ -406,4 +428,242 @@ def test_devices_and_peak_vram_edge_cases_and_trace_dir(tmp_path, monkeypatch):
         trace_dir=tmp_path,
     )
     assert res.n_steady == 1
+    assert res.n_wall_effective == 1
+    assert res.inner_repeats == 1
+    assert res.n_wall_mode == "fixed"
     assert any(p.name.startswith("unit_probe_") for p in tmp_path.iterdir())
+
+
+# --- probe_unit: adaptive wall & inner_repeats (FR-3 + FR-6) ------------------
+
+
+def test_adaptive_wall_validation_bounds():
+    with pytest.raises(ValueError, match="min_wall_window_seconds"):
+        probe_unit(lambda x: x, (1.0,), min_wall_window_seconds=0.0)
+    with pytest.raises(ValueError, match="min_wall_window_seconds"):
+        probe_unit(lambda x: x, (1.0,), min_wall_window_seconds=float("nan"))
+    with pytest.raises(ValueError, match="min_wall_window_seconds"):
+        probe_unit(lambda x: x, (1.0,), min_wall_window_seconds=-0.1)
+    with pytest.raises(ValueError, match="max_n_wall"):
+        probe_unit(lambda x: x, (1.0,), n_wall=5, max_n_wall=4)
+    with pytest.raises(ValueError, match="max_inner_repeats"):
+        probe_unit(lambda x: x, (1.0,), max_inner_repeats=0)
+    with pytest.raises(ValueError, match="batched_threshold_seconds"):
+        probe_unit(lambda x: x, (1.0,), batched_threshold_seconds=-1e-5)
+    with pytest.raises(ValueError, match="inner_repeats"):
+        probe_unit(lambda x: x, (1.0,), inner_repeats=0)
+    with pytest.raises(ValueError, match="inner_repeats"):
+        probe_unit(lambda x: x, (1.0,), inner_repeats=10, max_inner_repeats=8)
+
+
+def test_adaptive_wall_single_scales_n_wall_without_batching(monkeypatch):
+    import jax
+    import jax.numpy as jnp
+
+    import xtrax.profiling.unit_probe as mod
+
+    # Pilot median = 1 ms >= 50 us threshold, 3 * 1 ms = 3 ms < 20 ms -> scale to 20.
+    clock = iter([i * 0.001 for i in range(100)])
+    monkeypatch.setattr(mod.time, "perf_counter", lambda: next(clock))
+
+    unit = jax.jit(lambda x: x + 1.0)
+    res = probe_unit(
+        unit,
+        (jnp.ones((4,)),),
+        n_steady=1,
+        n_wall=3,
+        adaptive_wall=True,
+        min_wall_window_seconds=0.02,
+        max_n_wall=50,
+        batched_threshold_seconds=5e-5,
+    )
+    assert res.n_wall_effective == 20
+    assert res.inner_repeats == 1
+    assert res.n_wall_mode == "adaptive_single"
+    metrics = res.as_metrics()
+    assert metrics["n_wall_effective"] == 20.0
+    assert metrics["inner_repeats"] == 1.0
+
+
+def test_adaptive_wall_batched_sub_50us_calls_block_once_per_batch(monkeypatch):
+    import jax
+    import jax.numpy as jnp
+
+    import xtrax.profiling.unit_probe as mod
+
+    # Each perf_counter() pair advances by:
+    # - pilot (3 samples): 10 us each (t_p = 1e-5 < 5e-5 -> k_inner = ceil(5e-5/1e-5) = 5)
+    # - batched (effective_n_wall = min(12, ceil(0.05 / (1e-5 * 5))) = 12): 50 us per batch
+    #   so per-unit elapsed = 50 us / 5 = 10 us.
+    ticks = [
+        0.0, 1e-5, 0.0, 1e-5, 0.0, 1e-5,  # 3 pilot samples
+        *[v for _ in range(12) for v in (0.0, 5e-5)],  # 12 batched samples
+        0.0, 0.001,  # steady traced window
+    ]
+    tick_iter = iter(ticks)
+    monkeypatch.setattr(mod.time, "perf_counter", lambda: next(tick_iter))
+
+    fn_calls = 0
+    block_calls = 0
+    real_block = jax.block_until_ready
+
+    def _counting_block(val):
+        nonlocal block_calls
+        block_calls += 1
+        return real_block(val)
+
+    monkeypatch.setattr(jax, "block_until_ready", _counting_block)
+
+    jitted = jax.jit(lambda x: x + 1.0)
+
+    def counted_fn(x):
+        nonlocal fn_calls
+        fn_calls += 1
+        return jitted(x)
+
+    res = probe_unit(
+        counted_fn,
+        (jnp.ones((4,)),),
+        n_steady=1,
+        n_wall=3,
+        adaptive_wall=True,
+        min_wall_window_seconds=0.05,
+        max_n_wall=12,
+        batched_threshold_seconds=5e-5,
+        max_inner_repeats=16,
+    )
+    assert res.n_wall_mode == "adaptive_batched"
+    assert res.inner_repeats == 5
+    assert res.n_wall_effective == 12
+    assert res.wall_seconds_per_unit == pytest.approx(1e-5)
+    # Warmup (1) + pilot (3) + 12*5 batched + steady (1) = 65 fn calls
+    assert fn_calls == 1 + 3 + 12 * 5 + 1
+    # Block calls: warmup (1) + pilot (3) + 12 batch syncs + steady (1) = 17
+    assert block_calls == 1 + 3 + 12 + 1
+    _check_invariants(res)
+
+
+def test_adaptive_wall_reuses_pilot_when_window_already_met(monkeypatch):
+    import jax
+    import jax.numpy as jnp
+
+    import xtrax.profiling.unit_probe as mod
+
+    ticks = [0.0, 0.02, 0.0, 0.02, 0.0, 0.02, 0.0, 0.02]  # 3 pilot @ 20 ms -> 60 ms >= 50 ms
+    tick_iter = iter(ticks)
+    monkeypatch.setattr(mod.time, "perf_counter", lambda: next(tick_iter))
+
+    fn_calls = 0
+    jitted = jax.jit(lambda x: x + 1.0)
+
+    def counted_fn(x):
+        nonlocal fn_calls
+        fn_calls += 1
+        return jitted(x)
+
+    res = probe_unit(
+        counted_fn,
+        (jnp.ones((4,)),),
+        n_steady=1,
+        n_wall=3,
+        adaptive_wall=True,
+        min_wall_window_seconds=0.05,
+    )
+    assert res.n_wall_mode == "adaptive_single"
+    assert res.n_wall_effective == 3
+    assert res.inner_repeats == 1
+    assert res.wall_seconds_per_unit == pytest.approx(0.02)
+    # Warmup (1) + pilot reused (3) + steady (1) = 5
+    assert fn_calls == 5
+
+
+def test_explicit_inner_repeats_without_adaptive_wall(monkeypatch):
+    import jax
+    import jax.numpy as jnp
+
+    import xtrax.profiling.unit_probe as mod
+
+    ticks = [0.0, 4e-4, 0.0, 4e-4, 0.0, 0.001]
+    tick_iter = iter(ticks)
+    monkeypatch.setattr(mod.time, "perf_counter", lambda: next(tick_iter))
+
+    res = probe_unit(
+        jax.jit(lambda x: x + 1.0),
+        (jnp.ones((4,)),),
+        n_steady=1,
+        n_wall=2,
+        inner_repeats=4,
+    )
+    assert res.n_wall_mode == "adaptive_batched"
+    assert res.inner_repeats == 4
+    assert res.n_wall_effective == 2
+    assert res.wall_seconds_per_unit == pytest.approx(1e-4)
+
+
+def test_probe_unit_propagates_persistent_cache_warmup_metrics(tmp_path):
+    script = """
+import json
+import sys
+from pathlib import Path
+import jax
+import jax.numpy as jnp
+from xtrax.profiling.unit_probe import probe_unit
+
+tmp_root = Path(sys.argv[1])
+cache_dir = tmp_root / "jax_cache"
+jax.config.update("jax_enable_compilation_cache", True)
+jax.config.update("jax_compilation_cache_dir", str(cache_dir))
+jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
+jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
+
+x = jnp.ones((8,), dtype=jnp.float32)
+cold_res = probe_unit(
+    jax.jit(lambda a: a * 5.0 - 1.0),
+    (x,),
+    n_steady=1,
+    n_wall=1,
+    trace_dir=tmp_root / "t1",
+)
+
+jax.clear_caches()
+
+warm_res = probe_unit(
+    jax.jit(lambda a: a * 5.0 - 1.0),
+    (x,),
+    n_steady=1,
+    n_wall=1,
+    trace_dir=tmp_root / "t2",
+)
+print(json.dumps({
+    "cold": {
+        "state": cold_res.warmup_compile_cache_state,
+        "misses": cold_res.warmup_cache_misses,
+        "hits": cold_res.warmup_cache_hits,
+    },
+    "warm": {
+        "state": warm_res.warmup_compile_cache_state,
+        "misses": warm_res.warmup_cache_misses,
+        "hits": warm_res.warmup_cache_hits,
+        "metrics": warm_res.as_metrics(),
+    },
+}))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert data["cold"]["state"] == "cold"
+    assert data["cold"]["misses"] >= 1
+    assert data["cold"]["hits"] == 0
+
+    assert data["warm"]["state"] == "warm_hit"
+    assert data["warm"]["hits"] >= 1
+    assert data["warm"]["misses"] == 0
+    metrics = data["warm"]["metrics"]
+    assert metrics["compile_cache_hits"] == float(data["warm"]["hits"])
+    assert metrics["compile_cache_misses"] == 0.0
+    assert math.isfinite(metrics["compile_time_saved_seconds"])
+    assert math.isfinite(metrics["cache_retrieval_seconds"])
