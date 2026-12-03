@@ -1184,6 +1184,7 @@ def run_one_candidate_pass(
         timing.compile_time_seconds,
         compile_time_history=compile_time_history,
         k_threshold=k_threshold,
+        compile_cache_state=timing.compile_cache_state,
     )
 
     # 5. Composed result.

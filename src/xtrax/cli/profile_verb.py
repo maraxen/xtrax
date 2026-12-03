@@ -54,10 +54,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn
 
+from xtrax import jax_cache
 from xtrax.cli.errors import CLIError
 from xtrax.cli.loader import load_fn
 from xtrax.cli.profile_dir import resolve_profile_dir
 from xtrax.cli.shapes import parse_shapes
+from xtrax.jax_cache import JaxCacheConfigError, JaxCacheDirError
 from xtrax.profiling.claims import (
     ClaimClass,
     ClaimValidityError,
@@ -66,13 +68,16 @@ from xtrax.profiling.claims import (
 )
 from xtrax.profiling.compare import (
     DeltaVerdict,
+    InvariantClass,
     ParityContract,
+    RequiredInvariants,
     VerdictStatus,
     compare_probe_pair,
     update_baseline_pointer,
 )
 from xtrax.profiling.emitters import emit_probe_record
 from xtrax.profiling.fit import FitCheck, fit_precheck
+from xtrax.profiling.kernel_probe import compute_capability_to_sm
 from xtrax.profiling.loop_scaling import extent_scaling_report
 from xtrax.profiling.record import ProbeRecord, capture_device_kind
 from xtrax.profiling.rules import EXEC_PER_ELEMENT_FLAG, THRESHOLD_STATUS, steady_state_flags
@@ -122,6 +127,14 @@ _EXEMPT_DIFF_CONFIG_KEYS = frozenset(
         "export_guardrail_status",
         "vjp_parity_status",
         "parity_nonfinite_metrics",
+        "compile_cache_state",
+        "ptx_mode",
+        "n_wall_mode",
+        "inner_repeats",
+        "structural_status",
+        "dynamical_invariant_status",
+        "invariant_classes",
+        "sm_arch",
     }
 )
 
@@ -183,6 +196,18 @@ class ProfileArgs:
         telemetry_log_dir: Explicit telemetry JSONL log directory override.
         higher_is_better: Treat higher ``--primary-metric`` values as improvements
             in ``--compare`` mode.
+        invariant_classes: Comma-separated :class:`InvariantClass` gates to enforce
+            in ``--compare`` mode.
+        exploratory: Cap absent/unmeasured invariant witnesses at ``ADVISORY_ONLY``
+            in ``--compare`` mode without waiving regressions or explicit failures.
+        max_dynamical_drift: Optional ceiling on ``dynamical_drift_max`` in
+            ``--compare`` mode.
+        adaptive_wall: Scale ``n_wall`` up to meet ``min_wall_window_seconds`` and
+            optionally batch sub-50 us micro-kernels in ``--fn`` mode.
+        min_wall_window_seconds: Minimum target wall window in seconds when
+            ``--adaptive-wall`` is set in ``--fn`` mode.
+        inner_repeats: Optional explicit inner batch factor per timed sample in
+            ``--fn`` mode.
     """
 
     fn: str | None = None
@@ -219,6 +244,12 @@ class ProfileArgs:
     telemetry_summary: bool = False
     telemetry_log_dir: str | None = None
     higher_is_better: bool = False
+    invariant_classes: str | None = None
+    exploratory: bool = False
+    max_dynamical_drift: float | None = None
+    adaptive_wall: bool = False
+    min_wall_window_seconds: float = 0.05
+    inner_repeats: int | None = None
 
 
 @dataclass
@@ -273,9 +304,17 @@ def _validate_cross_mode_flags(args: ProfileArgs, mode: str) -> None:
         args.target_extent,
         args.out,
     )
-    if mode != "fn" and any(v is not None for v in measure_only):
+    fn_timing_used = any(
+        (
+            args.adaptive_wall,
+            args.min_wall_window_seconds != 0.05,
+            args.inner_repeats is not None,
+        )
+    )
+    if mode != "fn" and (any(v is not None for v in measure_only) or fn_timing_used):
         _not_measured(
-            "--shapes/--inputs/--extent-axis/--scale/--n-units/--target-extent/--out "
+            "--shapes/--inputs/--extent-axis/--scale/--n-units/--target-extent/--out/"
+            "--adaptive-wall/--min-wall-window-seconds/--inner-repeats "
             "are only valid with --fn",
             mode=mode,
             reason_code="invalid_flag",
@@ -302,6 +341,9 @@ def _validate_cross_mode_flags(args: ProfileArgs, mode: str) -> None:
             args.from_triage_probe is not None,
             args.triage_category is not None,
             args.higher_is_better,
+            args.invariant_classes is not None,
+            args.exploratory,
+            args.max_dynamical_drift is not None,
         )
     )
     if mode != "compare" and compare_used:
@@ -321,8 +363,21 @@ def _validate_cross_mode_flags(args: ProfileArgs, mode: str) -> None:
         )
 
 
+def _configure_cache() -> None:
+    """Configure persistent JAX/Triton compilation caches before importing JAX."""
+    try:
+        jax_cache.configure()
+    except (JaxCacheConfigError, JaxCacheDirError) as exc:
+        _not_measured(
+            f"JAX/Triton cache configuration failed: {exc}",
+            mode="profile",
+            reason_code="cache_config_error",
+        )
+
+
 def _execute_profile_mode(args: ProfileArgs) -> int:
     """Run the validated profile mode inside a telemetry session and return exit code."""
+    _configure_cache()
     mode = _active_mode_name(args)
     _validate_cross_mode_flags(args, mode)
     if mode == "check":
@@ -467,6 +522,57 @@ def _resolve_triage_feedback_target(args: ProfileArgs) -> tuple[str, str] | None
     return subject_key, norm_cat
 
 
+def _parse_invariant_classes(raw: str) -> tuple[InvariantClass, ...]:
+    """Parse comma-separated :class:`InvariantClass` tokens for ``--compare``."""
+    tokens = [tok.strip().lower() for tok in raw.split(",")]
+    if not tokens or any(tok == "" for tok in tokens):
+        _not_measured(
+            "--invariant-classes must be a non-empty comma-separated list of classes, "
+            f"got {raw!r}",
+            mode="compare",
+            reason_code="invalid_flag",
+        )
+    parsed: list[InvariantClass] = []
+    for tok in tokens:
+        try:
+            parsed.append(InvariantClass(tok))
+        except ValueError:
+            valid = ", ".join(c.value for c in InvariantClass)
+            _not_measured(
+                f"unknown invariant class {tok!r}; expected one of {valid}",
+                mode="compare",
+                reason_code="invalid_flag",
+            )
+    return tuple(dict.fromkeys(parsed))
+
+
+def _build_compare_invariants(args: ProfileArgs) -> RequiredInvariants | None:
+    """Build :class:`RequiredInvariants` from ``--compare`` invariant flags."""
+    if (
+        args.invariant_classes is None
+        and not args.exploratory
+        and args.max_dynamical_drift is None
+    ):
+        return None
+    classes = (
+        _parse_invariant_classes(args.invariant_classes)
+        if args.invariant_classes is not None
+        else ()
+    )
+    try:
+        return RequiredInvariants(
+            classes=classes,
+            exploratory=args.exploratory,
+            max_dynamical_drift=args.max_dynamical_drift,
+        )
+    except ClaimValidityError as exc:
+        _not_measured(
+            f"invalid invariant contract flags: {exc}",
+            mode="compare",
+            reason_code="invalid_flag",
+        )
+
+
 def _build_compare_parity(args: ProfileArgs) -> ParityContract | None:
     if not args.require_parity:
         if any(
@@ -495,6 +601,8 @@ def _build_compare_parity(args: ProfileArgs) -> ParityContract | None:
                 if args.min_work_retention_ratio is None
                 else args.min_work_retention_ratio
             ),
+            exploratory=args.exploratory,
+            max_dynamical_drift=args.max_dynamical_drift,
         )
     except ClaimValidityError as exc:
         _not_measured(f"invalid parity contract flags: {exc}", mode="compare")
@@ -582,6 +690,7 @@ def _run_compare_mode(args: ProfileArgs) -> int:
 
     hold_fixed_config = _resolve_compare_hold_fixed(args, baseline, candidate)
     parity = _build_compare_parity(args)
+    required_invariants = _build_compare_invariants(args)
     primary_metric = _resolve_compare_primary_metric(args)
     try:
         verdict = compare_probe_pair(
@@ -594,6 +703,7 @@ def _run_compare_mode(args: ProfileArgs) -> int:
             require_parity=args.require_parity,
             min_speedup=args.min_speedup if args.min_speedup is not None else 1.03,
             allow_dirty=args.allow_dirty,
+            required_invariants=required_invariants,
         )
     except ClaimValidityError as exc:
         _not_measured(f"invalid --compare configuration: {exc}", mode="compare")
@@ -915,7 +1025,16 @@ def _measure(args: ProfileArgs) -> _Measurement:
         target_fit = fit_precheck(fn, target_args, target_kwargs)
 
     try:
-        result = probe_unit(fn, call_args, kwargs, n_steady=args.n_steady, n_wall=args.n_wall)
+        result = probe_unit(
+            fn,
+            call_args,
+            kwargs,
+            n_steady=args.n_steady,
+            n_wall=args.n_wall,
+            adaptive_wall=args.adaptive_wall,
+            min_wall_window_seconds=args.min_wall_window_seconds,
+            inner_repeats=args.inner_repeats,
+        )
     except Exception as exc:  # noqa: BLE001 - user callable failures are exit 2, not crashes
         raise _NotMeasured(f"fn or probe failed: {type(exc).__name__}: {exc}") from exc
 
@@ -939,6 +1058,7 @@ def _measure(args: ProfileArgs) -> _Measurement:
     if args.target_extent is not None:
         metrics["target_extent"] = float(args.target_extent)
     config = _config(args)
+    _stamp_measurement_config(config, result, jax)
 
     extrapolation_lines = _extrapolation_lines(
         args, cardinality, result, platform, metrics, config, target_fit
@@ -1057,6 +1177,37 @@ def _extrapolation_lines(
             f"{per_unit * args.n_units:.3f}"
         )
     return lines
+
+
+def _capture_sm_arch(jax_mod: Any) -> str | None:
+    """Best-effort ``sm_<cc>`` string from active GPU devices."""
+    try:
+        devices = jax_mod.devices()
+    except Exception:
+        return None
+    for dev in devices:
+        if getattr(dev, "platform", None) == "gpu":
+            cc = getattr(dev, "compute_capability", None)
+            if cc is not None and str(cc).strip():
+                try:
+                    return compute_capability_to_sm(str(cc))
+                except ValueError:
+                    return None
+    return None
+
+
+def _stamp_measurement_config(
+    config: dict[str, str],
+    result: UnitProbeResult,
+    jax_mod: Any,
+) -> None:
+    """Stamp cache-state, wall-mode, inner-repeat, and SM-arch tags onto ``config``."""
+    config["compile_cache_state"] = result.warmup_compile_cache_state
+    config["n_wall_mode"] = result.n_wall_mode
+    config["inner_repeats"] = str(result.inner_repeats)
+    sm_arch = _capture_sm_arch(jax_mod)
+    if sm_arch is not None:
+        config["sm_arch"] = sm_arch
 
 
 def _config(args: ProfileArgs) -> dict[str, str]:

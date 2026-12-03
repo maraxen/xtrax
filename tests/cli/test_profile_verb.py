@@ -1215,3 +1215,345 @@ def test_triage_and_telemetry_summary_edge_errors(capsys, tmp_path):
         telemetry_summary=True,
     )
     assert code_none == 2
+
+
+# --- Track C: cache wiring, adaptive wall, invariant taxonomy flags ---------
+
+
+def test_profile_args_end_appended_fields_and_tyro_flags():
+    import dataclasses
+
+    import tyro
+
+    from xtrax.cli.profile_verb import ProfileArgs
+
+    names = [f.name for f in dataclasses.fields(ProfileArgs)]
+    assert names[-7:] == [
+        "higher_is_better",
+        "invariant_classes",
+        "exploratory",
+        "max_dynamical_drift",
+        "adaptive_wall",
+        "min_wall_window_seconds",
+        "inner_repeats",
+    ]
+
+    parsed = tyro.cli(
+        ProfileArgs,
+        args=[
+            "--compare",
+            "a.json",
+            "b.json",
+            "--invariant-classes",
+            "structural,pointwise_numerical",
+            "--exploratory",
+            "--max-dynamical-drift",
+            "0.01",
+        ],
+    )
+    assert parsed.invariant_classes == "structural,pointwise_numerical"
+    assert parsed.exploratory is True
+    assert parsed.max_dynamical_drift == pytest.approx(0.01)
+
+    parsed_fn = tyro.cli(
+        ProfileArgs,
+        args=[
+            "--fn",
+            VMAP,
+            "--shapes",
+            SHAPES,
+            "--extent-axis",
+            "x",
+            "--adaptive-wall",
+            "--min-wall-window-seconds",
+            "0.02",
+            "--inner-repeats",
+            "4",
+        ],
+    )
+    assert parsed_fn.adaptive_wall is True
+    assert parsed_fn.min_wall_window_seconds == pytest.approx(0.02)
+    assert parsed_fn.inner_repeats == 4
+
+
+def test_profile_configures_cache_before_jax_and_maps_errors_to_exit_2(
+    capsys, monkeypatch, tmp_path
+):
+    from xtrax import jax_cache
+    from xtrax.cli import profile_verb
+    from xtrax.jax_cache import JaxCacheDirError
+    from xtrax.telemetry.profiling_events import read_telemetry_events
+
+    log_dir = tmp_path / "telemetry"
+
+    # Error path 1: JaxCacheConfigError via invalid $XTRAX_JAX_CACHE
+    monkeypatch.setenv("XTRAX_JAX_CACHE", "bogus_policy")
+    code_cfg, out_cfg, err_cfg = _run(capsys, fn=VMAP, telemetry_log_dir=str(log_dir))
+    assert code_cfg == 2
+    assert "could not measure" in out_cfg.lower()
+    assert "cache configuration failed" in err_cfg.lower()
+
+    events = read_telemetry_events(log_dir)
+    nm_events = [ev for ev in events if ev["name"] == "xtrax.profile.not_measured"]
+    assert nm_events and nm_events[-1]["fields"]["reason_code"] == "cache_config_error"
+
+    # Error path 2: JaxCacheDirError from jax_cache.configure()
+    monkeypatch.delenv("XTRAX_JAX_CACHE", raising=False)
+
+    def _raise_dir_err():
+        raise JaxCacheDirError("unwritable cache dir")
+
+    monkeypatch.setattr(profile_verb.jax_cache, "configure", _raise_dir_err)
+    code_dir, out_dir, err_dir = _run(capsys, fn=VMAP, telemetry_log_dir=str(log_dir))
+    assert code_dir == 2
+    assert "could not measure" in out_dir.lower()
+    assert "unwritable cache dir" in err_dir
+
+    events_after = read_telemetry_events(log_dir)
+    nm_after = [ev for ev in events_after if ev["name"] == "xtrax.profile.not_measured"]
+    assert nm_after[-1]["fields"]["reason_code"] == "cache_config_error"
+
+    # Ordering check: jax_cache.configure() is called inside _execute_profile_mode before _measure
+    call_order: list[str] = []
+    monkeypatch.setattr(
+        profile_verb.jax_cache,
+        "configure",
+        lambda: call_order.append("configure") or jax_cache.resolve(),
+    )
+    orig_run_measure = profile_verb._run_measure_mode
+
+    def _spy_measure(args):
+        call_order.append("measure")
+        return orig_run_measure(args)
+
+    monkeypatch.setattr(profile_verb, "_run_measure_mode", _spy_measure)
+    code_ok, _, _ = _run(capsys, fn=VMAP)
+    assert code_ok == 0
+    assert call_order == ["configure", "measure"]
+
+
+def test_profile_measure_threads_adaptive_wall_and_stamps_config(
+    capsys, monkeypatch, tmp_path
+):
+    from types import SimpleNamespace
+
+    from xtrax.cli import profile_verb
+    from xtrax.profiling.unit_probe import UnitProbeResult
+
+    captured_kwargs: list[dict] = []
+
+    def _fake_probe_unit(fn, args, kwargs=None, **opts):
+        captured_kwargs.append(opts)
+        return UnitProbeResult(
+            n_steady=2,
+            warmup_compile_count=1,
+            warmup_compile_seconds=0.05,
+            steady_compile_count=0,
+            executions_per_unit=1.0,
+            jit_traces_per_unit=1.0,
+            wall_seconds_per_unit=0.001,
+            traced_seconds_per_unit=0.002,
+            device_seconds_per_unit=0.001,
+            host_seconds_per_unit=0.001,
+            warmup_compile_cache_state="cold",
+            n_wall_effective=12,
+            inner_repeats=4,
+            n_wall_mode="adaptive_batched",
+        )
+
+    monkeypatch.setattr(profile_verb, "probe_unit", _fake_probe_unit)
+    out_dir = tmp_path / "records"
+    code, _, _ = _run(
+        capsys,
+        fn=VMAP,
+        out=str(out_dir),
+        adaptive_wall=True,
+        min_wall_window_seconds=0.02,
+        inner_repeats=4,
+    )
+    assert code == 0
+    assert captured_kwargs == [
+        {
+            "n_steady": 2,
+            "n_wall": 2,
+            "adaptive_wall": True,
+            "min_wall_window_seconds": 0.02,
+            "inner_repeats": 4,
+        }
+    ]
+    (rec_path,) = sorted(out_dir.glob("*.json"))
+    rec = ProbeRecord.read(rec_path)
+    assert rec.config["compile_cache_state"] == "cold"
+    assert rec.config["n_wall_mode"] == "adaptive_batched"
+    assert rec.config["inner_repeats"] == "4"
+    assert rec.metrics["n_wall_effective"] == pytest.approx(12.0)
+    assert rec.metrics["inner_repeats"] == pytest.approx(4.0)
+
+    # Verify _capture_sm_arch converts GPU compute capability to sm_<cc>
+    fake_jax = SimpleNamespace(
+        devices=lambda: [SimpleNamespace(platform="gpu", compute_capability="8.9")]
+    )
+    assert profile_verb._capture_sm_arch(fake_jax) == "sm_89"
+
+
+def test_cross_mode_scoping_for_invariant_and_adaptive_flags(capsys, tmp_path):
+    p = tmp_path / "r.json"
+    _write_full_record(p, git_sha="a" * 40)
+
+    for bad_compare_kw in (
+        {"invariant_classes": "structural"},
+        {"exploratory": True},
+        {"max_dynamical_drift": 1e-3},
+    ):
+        code, _, err = _run(capsys, fn=VMAP, **bad_compare_kw)
+        assert code == 2
+        assert "--compare" in err
+
+    for bad_fn_kw in (
+        {"adaptive_wall": True},
+        {"min_wall_window_seconds": 0.1},
+        {"inner_repeats": 4},
+    ):
+        code, _, err = _run(
+            capsys,
+            fn=None,
+            shapes=None,
+            extent_axis=None,
+            compare=(str(p), str(p)),
+            **bad_fn_kw,
+        )
+        assert code == 2
+        assert "--fn" in err
+
+
+def test_compare_invariant_classes_exploratory_drift_and_exempt_keys(capsys, tmp_path):
+    p_base = tmp_path / "base.json"
+    p_cand_nostruct = tmp_path / "cand_nostruct.json"
+    p_cand_ok = tmp_path / "cand_ok.json"
+    p_cand_bad_drift = tmp_path / "cand_bad_drift.json"
+
+    _write_full_record(
+        p_base,
+        git_sha="a" * 40,
+        total_step_seconds=1.0,
+        config_extra={
+            "compile_cache_state": "cold",
+            "ptx_mode": "cache_first",
+            "n_wall_mode": "fixed",
+            "inner_repeats": "1",
+            "sm_arch": "sm_89",
+        },
+    )
+    _write_full_record(
+        p_cand_nostruct,
+        git_sha="b" * 40,
+        total_step_seconds=0.5,
+        config_extra={
+            "compile_cache_state": "cold",
+            "ptx_mode": "force",
+            "n_wall_mode": "adaptive_single",
+            "inner_repeats": "1",
+            "sm_arch": "sm_90",
+        },
+    )
+    _write_full_record(
+        p_cand_ok,
+        git_sha="c" * 40,
+        total_step_seconds=0.5,
+        config_extra={
+            "compile_cache_state": "cold",
+            "structural_status": "pass",
+            "dynamical_invariant_status": "pass",
+            "invariant_classes": "structural,dynamical_amortized",
+        },
+        metrics_extra={"dynamical_drift_max": 5e-4},
+    )
+    _write_full_record(
+        p_cand_bad_drift,
+        git_sha="d" * 40,
+        total_step_seconds=0.5,
+        config_extra={
+            "compile_cache_state": "cold",
+            "structural_status": "pass",
+            "dynamical_invariant_status": "pass",
+        },
+        metrics_extra={"dynamical_drift_max": 5e-2},
+    )
+
+    # Exempt diff keys allow baseline vs cand_nostruct when structural is not required
+    code_exempt, out_exempt, _ = _run(
+        capsys,
+        fn=None,
+        shapes=None,
+        extent_axis=None,
+        compare=(str(p_base), str(p_cand_nostruct)),
+    )
+    assert code_exempt == 0
+    assert "status | keep" in out_exempt
+
+    # Requiring structural fails closed (exit 2) when structural_status is absent
+    code_unverif, out_unverif, _ = _run(
+        capsys,
+        fn=None,
+        shapes=None,
+        extent_axis=None,
+        compare=(str(p_base), str(p_cand_nostruct)),
+        invariant_classes="structural,pointwise_numerical",
+    )
+    assert code_unverif == 2
+    assert "reject_unverifiable" in out_unverif
+
+    # --exploratory caps absent structural witness at advisory_only (exit 1)
+    code_exp, out_exp, _ = _run(
+        capsys,
+        fn=None,
+        shapes=None,
+        extent_axis=None,
+        compare=(str(p_base), str(p_cand_nostruct)),
+        invariant_classes="structural,pointwise_numerical",
+        exploratory=True,
+    )
+    assert code_exp == 1
+    assert "advisory_only" in out_exp
+
+    # Passing structural + dynamical witnesses within max_dynamical_drift -> exit 0
+    code_dyn_ok, out_dyn_ok, _ = _run(
+        capsys,
+        fn=None,
+        shapes=None,
+        extent_axis=None,
+        compare=(str(p_base), str(p_cand_ok)),
+        invariant_classes="structural,pointwise_numerical,dynamical_amortized",
+        max_dynamical_drift=1e-3,
+    )
+    assert code_dyn_ok == 0
+    assert "status | keep" in out_dyn_ok
+
+    # Exceeding max_dynamical_drift rejects parity (exit 1)
+    code_dyn_bad, out_dyn_bad, _ = _run(
+        capsys,
+        fn=None,
+        shapes=None,
+        extent_axis=None,
+        compare=(str(p_base), str(p_cand_bad_drift)),
+        invariant_classes="structural,dynamical_amortized",
+        max_dynamical_drift=1e-3,
+    )
+    assert code_dyn_bad == 1
+    assert "reject_parity" in out_dyn_bad
+
+    # Invalid invariant class or negative max_dynamical_drift -> exit 2
+    for bad_kw in (
+        {"invariant_classes": ""},
+        {"invariant_classes": "bogus_class"},
+        {"max_dynamical_drift": -0.1},
+    ):
+        code_bad, _, _ = _run(
+            capsys,
+            fn=None,
+            shapes=None,
+            extent_axis=None,
+            compare=(str(p_base), str(p_cand_ok)),
+            **bad_kw,
+        )
+        assert code_bad == 2
