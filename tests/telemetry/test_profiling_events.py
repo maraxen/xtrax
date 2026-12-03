@@ -899,9 +899,7 @@ def test_shadow_register_spill_v020_version_isolation_and_mode_state_dir(
         emit_triage_shadow_verdicts(
             prod, [_sample_finding(BottleneckCategory.REGISTER_SPILL_PRESSURE)]
         )
-        emit_triage_shadow_verdicts(
-            prod, [], feature_version="__isolation_audit__"
-        )
+        emit_triage_shadow_verdicts(prod, [], feature_version="__isolation_audit__")
 
     default_emit = state["verdicts"][:4]
     by_feat = {v["feature"]: v["feature_version"] for v in default_emit}

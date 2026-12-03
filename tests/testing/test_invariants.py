@@ -93,8 +93,7 @@ def test_build_structural_probe_payload_positive_and_negative_controls():
         raw_backend_config="{}",
     )
     assert (
-        build_structural_probe_payload(bad_grid)["config_statuses"]["structural_status"]
-        == "fail"
+        build_structural_probe_payload(bad_grid)["config_statuses"]["structural_status"] == "fail"
     )
     assert (
         build_structural_probe_payload(None, kernel_ran=False)["config_statuses"][
@@ -109,9 +108,7 @@ def test_build_structural_probe_payload_positive_and_negative_controls():
         == "fail"
     )
     assert (
-        build_structural_probe_payload(None, ptx_spills=1)["config_statuses"][
-            "structural_status"
-        ]
+        build_structural_probe_payload(None, ptx_spills=1)["config_statuses"]["structural_status"]
         == "fail"
     )
 
@@ -214,9 +211,10 @@ def test_verify_dynamical_drift_negative_controls_and_nonfinite_fail_closed():
     )
     assert res_drift.ok is False
     assert res_drift.max_drift > 1e-3
-    assert build_dynamical_probe_payload(res_drift)["config_statuses"][
-        "dynamical_invariant_status"
-    ] == "fail"
+    assert (
+        build_dynamical_probe_payload(res_drift)["config_statuses"]["dynamical_invariant_status"]
+        == "fail"
+    )
 
     # 2) Conservation drift violated on non-rebuild step
     res_cons = verify_dynamical_drift(
@@ -268,6 +266,4 @@ def test_verify_dynamical_drift_validation_errors():
             lambda s, _: s, lambda s, _: s, 1.0, n_steps=2, max_conserved_drift=1e-3
         )
     with pytest.raises(ValueError, match="step_inputs"):
-        verify_dynamical_drift(
-            lambda s, _: s, lambda s, _: s, 1.0, n_steps=4, step_inputs=[0, 1]
-        )
+        verify_dynamical_drift(lambda s, _: s, lambda s, _: s, 1.0, n_steps=4, step_inputs=[0, 1])

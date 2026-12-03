@@ -66,9 +66,7 @@ def _import_bathos_schema() -> Any:
     try:
         import bathos.parity.schema as bathos_schema
     except ImportError as exc:
-        raise ImportError(
-            "Install xtrax[controller] to map invariants onto bathos.parity"
-        ) from exc
+        raise ImportError("Install xtrax[controller] to map invariants onto bathos.parity") from exc
     return bathos_schema
 
 
@@ -145,9 +143,7 @@ def map_invariant_to_bathos_spec(
         declaration_block = "use"
         supplementary_check = False
         parity_kinds = (
-            ("approximate",)
-            if prong == "approximation"
-            else ("within_tolerance", "approximate")
+            ("approximate",) if prong == "approximation" else ("within_tolerance", "approximate")
         )
 
     valid_kinds = set(bathos_schema.PARITY_KINDS_ORDER)
@@ -323,9 +319,7 @@ def export_probe_cell_evidence(
     compared_calls = [*ours_records, *ref_records]
     input_sha256 = {
         "ours": _extract_input_digests(ours_records, args, call_kwargs, bathos_compared_call),
-        "reference": _extract_input_digests(
-            ref_records, args, call_kwargs, bathos_compared_call
-        ),
+        "reference": _extract_input_digests(ref_records, args, call_kwargs, bathos_compared_call),
     }
 
     merged_witnesses = dict(witnesses or {})

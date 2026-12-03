@@ -163,9 +163,7 @@ def test_inspect_persistent_triton_cache_metadata_dir_keyed_and_fail_closed(tmp_
 
     # Negative controls: empty executed_kernels, invalid CC, arch mismatch, substring-only match
     assert (
-        _inspect_persistent_triton_cache(
-            cache_dir, executed_kernels=(), compute_capability="8.9"
-        )
+        _inspect_persistent_triton_cache(cache_dir, executed_kernels=(), compute_capability="8.9")
         is None
     )
     assert (

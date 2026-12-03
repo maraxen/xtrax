@@ -128,9 +128,7 @@ class TestRegressionGate:
 
 
 class TestCompileCacheStatePropagation:
-    def test_two_phase_timing_defaults_and_cold_compile_fields(
-        self, candidate_path: Path
-    ) -> None:
+    def test_two_phase_timing_defaults_and_cold_compile_fields(self, candidate_path: Path) -> None:
         defaulted = TwoPhaseTiming(compile_time_seconds=0.1, runtime_seconds=0.01, result=None)
         assert defaulted.compile_cache_state == "unknown"
         assert defaulted.backend_compile_count == 0

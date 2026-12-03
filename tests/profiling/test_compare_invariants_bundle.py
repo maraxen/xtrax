@@ -392,9 +392,7 @@ class TestCompileTimeGuardAndBasisParity:
             with pytest.raises(ClaimValidityError):
                 compare_probe_pair(base, cand, hold_fixed_config=(), **kw)
         with pytest.raises((ClaimValidityError, TypeError)):
-            compare_probe_pair(
-                base, cand, hold_fixed_config=(), compile_time_history=[True]
-            )
+            compare_probe_pair(base, cand, hold_fixed_config=(), compile_time_history=[True])
 
     def test_cache_laundering_mismatch_and_warm_budget_refusal(self) -> None:
         cold_base = _rec(git_sha=SHA_A, config={"compile_cache_state": "cold"})

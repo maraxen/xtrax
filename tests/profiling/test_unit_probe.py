@@ -496,9 +496,15 @@ def test_adaptive_wall_batched_sub_50us_calls_block_once_per_batch(monkeypatch):
     # - batched (effective_n_wall = min(12, ceil(0.05 / (1e-5 * 5))) = 12): 50 us per batch
     #   so per-unit elapsed = 50 us / 5 = 10 us.
     ticks = [
-        0.0, 1e-5, 0.0, 1e-5, 0.0, 1e-5,  # 3 pilot samples
+        0.0,
+        1e-5,
+        0.0,
+        1e-5,
+        0.0,
+        1e-5,  # 3 pilot samples
         *[v for _ in range(12) for v in (0.0, 5e-5)],  # 12 batched samples
-        0.0, 0.001,  # steady traced window
+        0.0,
+        0.001,  # steady traced window
     ]
     tick_iter = iter(ticks)
     monkeypatch.setattr(mod.time, "perf_counter", lambda: next(tick_iter))

@@ -218,9 +218,7 @@ def _find_myxcel_sidecar(root: Path) -> tuple[Path, Path] | None:
     return None
 
 
-def _read_sidecar_json(
-    sidecar_path: Path, sidecar_dir: Path, root: Path
-) -> dict[str, Any] | None:
+def _read_sidecar_json(sidecar_path: Path, sidecar_dir: Path, root: Path) -> dict[str, Any] | None:
     """Check containment under ``sidecar_dir``/``MYXCEL_PROVENANCE_ROOT`` and parse JSON."""
     try:
         root_resolved = root.resolve()
@@ -262,8 +260,11 @@ def _load_validated_sidecar(
 
 
 def _is_safe_relpath(relpath: str) -> bool:
-    return bool(relpath) and "\0" not in relpath and not relpath.startswith("/") and all(
-        part not in ("", ".", "..", ".git") for part in relpath.split("/")
+    return (
+        bool(relpath)
+        and "\0" not in relpath
+        and not relpath.startswith("/")
+        and all(part not in ("", ".", "..", ".git") for part in relpath.split("/"))
     )
 
 
@@ -395,9 +396,7 @@ def _matches_single_pattern(sub_rel: str, is_dir: bool, pattern: str) -> bool:
     return any(fnmatch.fnmatch(part, pat) for part in parts)
 
 
-def _is_ignored_relpath(
-    rel_posix: str, is_dir: bool, patterns: list[tuple[str, str]]
-) -> bool:
+def _is_ignored_relpath(rel_posix: str, is_dir: bool, patterns: list[tuple[str, str]]) -> bool:
     """Evaluate ignore rules in order (supporting ``!`` negation)."""
     ignored = False
     for prefix, raw in patterns:
@@ -414,9 +413,7 @@ def _is_ignored_relpath(
     return ignored
 
 
-def _is_extra_file(
-    f_rel: str, patterns: list[tuple[str, str]], known_paths: set[str]
-) -> bool:
+def _is_extra_file(f_rel: str, patterns: list[tuple[str, str]], known_paths: set[str]) -> bool:
     """True when ``f_rel`` is neither manifest-tracked nor ignored."""
     return (
         f_rel != _PROVENANCE_FILENAME

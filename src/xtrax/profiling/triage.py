@@ -448,9 +448,7 @@ def _evaluate_arch_occupancy_cliff(
     if phys_regs is None or not math.isfinite(phys_regs) or phys_regs <= 0.0:
         return False, arch_ev
     block_warps = max(1, (block_threads + 31) // 32)
-    aligned, active_warps = _active_warps_for_regs(
-        arch, int(math.ceil(phys_regs)), block_warps
-    )
+    aligned, active_warps = _active_warps_for_regs(arch, int(math.ceil(phys_regs)), block_warps)
     _, ref_warps = _active_warps_for_regs(arch, 64, block_warps)
     theoretical_occ = active_warps / arch.max_warps_per_sm
     arch_ev["aligned_regs_per_thread"] = float(aligned)
@@ -476,9 +474,7 @@ def _rule_register_spill(
 
     arch = _resolve_arch_for_bundle(prod, diag)
     block_threads = _resolve_block_threads(prod, diag, thresholds.reg_cliff_threads_per_block)
-    cliff_hit, arch_ev = _evaluate_arch_occupancy_cliff(
-        arch, phys_regs, block_threads, thresholds
-    )
+    cliff_hit, arch_ev = _evaluate_arch_occupancy_cliff(arch, phys_regs, block_threads, thresholds)
 
     triggered = any(
         (

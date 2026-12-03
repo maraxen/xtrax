@@ -300,9 +300,7 @@ def _validate_probe_bounds(
             f"got {batched_threshold_seconds!r}"
         )
     if inner_repeats is not None and (inner_repeats < 1 or inner_repeats > max_inner_repeats):
-        raise ValueError(
-            f"inner_repeats must be in [1, {max_inner_repeats}], got {inner_repeats}"
-        )
+        raise ValueError(f"inner_repeats must be in [1, {max_inner_repeats}], got {inner_repeats}")
 
 
 def _time_batched_samples(

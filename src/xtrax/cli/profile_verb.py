@@ -527,8 +527,7 @@ def _parse_invariant_classes(raw: str) -> tuple[InvariantClass, ...]:
     tokens = [tok.strip().lower() for tok in raw.split(",")]
     if not tokens or any(tok == "" for tok in tokens):
         _not_measured(
-            "--invariant-classes must be a non-empty comma-separated list of classes, "
-            f"got {raw!r}",
+            f"--invariant-classes must be a non-empty comma-separated list of classes, got {raw!r}",
             mode="compare",
             reason_code="invalid_flag",
         )
@@ -548,11 +547,7 @@ def _parse_invariant_classes(raw: str) -> tuple[InvariantClass, ...]:
 
 def _build_compare_invariants(args: ProfileArgs) -> RequiredInvariants | None:
     """Build :class:`RequiredInvariants` from ``--compare`` invariant flags."""
-    if (
-        args.invariant_classes is None
-        and not args.exploratory
-        and args.max_dynamical_drift is None
-    ):
+    if args.invariant_classes is None and not args.exploratory and args.max_dynamical_drift is None:
         return None
     classes = (
         _parse_invariant_classes(args.invariant_classes)

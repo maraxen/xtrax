@@ -449,8 +449,7 @@ def _resolve_dir_raw(
     if isinstance(raw, Path):
         if str(raw) in ("", "."):
             raise JaxCacheConfigError(
-                f"{source}: Path('') and Path('.') are ambiguous; "
-                "pass 'none' or an explicit path"
+                f"{source}: Path('') and Path('.') are ambiguous; pass 'none' or an explicit path"
             )
         raw = str(raw)
     if not isinstance(raw, str):

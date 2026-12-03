@@ -1332,9 +1332,7 @@ def test_profile_configures_cache_before_jax_and_maps_errors_to_exit_2(
     assert call_order == ["configure", "measure"]
 
 
-def test_profile_measure_threads_adaptive_wall_and_stamps_config(
-    capsys, monkeypatch, tmp_path
-):
+def test_profile_measure_threads_adaptive_wall_and_stamps_config(capsys, monkeypatch, tmp_path):
     from types import SimpleNamespace
 
     from xtrax.cli import profile_verb

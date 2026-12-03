@@ -1329,9 +1329,7 @@ def _resolve_pass_c_artifacts(
     if eff_ptx_mode == "off":
         return _PassCArtifacts((), 0, "not_applicable", "none", ()), "disabled", False
     pass_b_cache_state = str(
-        pass_b.get("warmup_compile_cache_state")
-        or pass_b.get("compile_cache_state")
-        or "unknown"
+        pass_b.get("warmup_compile_cache_state") or pass_b.get("compile_cache_state") or "unknown"
     )
     if eff_ptx_mode == "cache_first" and persistent_triton_dir is not None:
         cached = _inspect_persistent_triton_cache(

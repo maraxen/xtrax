@@ -558,9 +558,7 @@ def emit_triage_shadow_verdicts(
     if pipeline_mod.get_pipeline() is None:
         return 0
 
-    resolved_versions = (
-        None if feature_version is not None else _resolve_triage_feature_versions()
-    )
+    resolved_versions = None if feature_version is not None else _resolve_triage_feature_versions()
     subject_key = make_triage_subject_key(prod)
     inputs_sha256 = _triage_inputs_digest(prod)
     fired = {f.category.value for f in findings}
@@ -569,11 +567,7 @@ def emit_triage_shadow_verdicts(
         cat_version = (
             feature_version
             if feature_version is not None
-            else (
-                resolved_versions.get(cat, "0.1.0")
-                if resolved_versions is not None
-                else "0.1.0"
-            )
+            else (resolved_versions.get(cat, "0.1.0") if resolved_versions is not None else "0.1.0")
         )
         ok = events_mod.emit_verdict(
             feature=f"xtrax.triage.{cat}",

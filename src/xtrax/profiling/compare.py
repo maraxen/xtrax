@@ -131,8 +131,7 @@ class RequiredInvariants:
             raise ClaimValidityError(f"exploratory must be a bool, got {self.exploratory!r}")
         if not isinstance(self.require_amortized_rebuild, bool):
             raise ClaimValidityError(
-                "require_amortized_rebuild must be a bool, "
-                f"got {self.require_amortized_rebuild!r}"
+                f"require_amortized_rebuild must be a bool, got {self.require_amortized_rebuild!r}"
             )
         _validate_optional_nonneg(self.max_dynamical_drift, "max_dynamical_drift")
         if (
@@ -212,8 +211,7 @@ class ParityContract:
             raise ClaimValidityError(f"exploratory must be a bool, got {self.exploratory!r}")
         if not isinstance(self.require_amortized_rebuild, bool):
             raise ClaimValidityError(
-                "require_amortized_rebuild must be a bool, "
-                f"got {self.require_amortized_rebuild!r}"
+                f"require_amortized_rebuild must be a bool, got {self.require_amortized_rebuild!r}"
             )
         _validate_optional_nonneg(self.max_dynamical_drift, "max_dynamical_drift")
 
@@ -747,9 +745,7 @@ def _resolve_effective_invariants(
             eff_parity.max_dynamical_drift,
             eff_parity.require_amortized_rebuild,
         )
-    classes = tuple(
-        dict.fromkeys((*eff_parity.required_invariants, *required_invariants.classes))
-    )
+    classes = tuple(dict.fromkeys((*eff_parity.required_invariants, *required_invariants.classes)))
     exploratory = eff_parity.exploratory or required_invariants.exploratory
     drifts = [
         d
@@ -1225,9 +1221,7 @@ def _is_unverified_compile_cache(candidate: ProbeRecord, cand_sec: float | None)
         return False
     warmup_cnt = candidate.metrics.get("warmup_compile_count")
     return (
-        cand_sec is None
-        or cand_sec == 0.0
-        or (warmup_cnt is not None and float(warmup_cnt) == 0.0)
+        cand_sec is None or cand_sec == 0.0 or (warmup_cnt is not None and float(warmup_cnt) == 0.0)
     )
 
 
@@ -1659,9 +1653,7 @@ def _run_invariant_and_compile_gates(
 
     class_checks = []
     if InvariantClass.STRUCTURAL in eff_classes:
-        class_checks.append(
-            _check_structural_invariant(candidate, eff_exploratory=eff_exploratory)
-        )
+        class_checks.append(_check_structural_invariant(candidate, eff_exploratory=eff_exploratory))
     if InvariantClass.DYNAMICAL_AMORTIZED in eff_classes:
         class_checks.append(
             _check_dynamical_invariant(
@@ -2184,9 +2176,7 @@ def _resolve_bundle_status(
 ) -> tuple[VerdictStatus, tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     """Apply zero-regression veto priority and bundle win rules."""
     veto_set = frozenset(_BUNDLE_VETO_PRIORITY)
-    vetoing_cells = tuple(
-        c.cell_id for c in cells if cell_verdicts[c.cell_id].status in veto_set
-    )
+    vetoing_cells = tuple(c.cell_id for c in cells if cell_verdicts[c.cell_id].status in veto_set)
     winning_cells = tuple(
         c.cell_id for c in cells if cell_verdicts[c.cell_id].status is VerdictStatus.KEEP
     )

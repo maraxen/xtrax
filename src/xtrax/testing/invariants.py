@@ -164,9 +164,7 @@ def _validate_dynamical_args(
                 f"max_conserved_drift must be finite and >= 0.0, got {max_conserved_drift!r}"
             )
     if step_inputs is not None and len(step_inputs) < n_steps:
-        raise ValueError(
-            f"step_inputs length ({len(step_inputs)}) must be >= n_steps ({n_steps})"
-        )
+        raise ValueError(f"step_inputs length ({len(step_inputs)}) must be >= n_steps ({n_steps})")
 
 
 def _check_invariant_drift(
@@ -229,22 +227,34 @@ def _rollout_dynamical_steps(
         prev_state = state
         state = step_fn(prev_state, step_in)
         if not _all_leaves_finite(state):
-            return 0.0, 0.0, conserved_max, rebuild_steps, _fail_result(
-                conserved_drift_max=conserved_max,
-                n_steps=n_steps,
-                rebuild_steps=rebuild_steps,
-                detail=f"non-finite candidate state at step {step}",
+            return (
+                0.0,
+                0.0,
+                conserved_max,
+                rebuild_steps,
+                _fail_result(
+                    conserved_drift_max=conserved_max,
+                    n_steps=n_steps,
+                    rebuild_steps=rebuild_steps,
+                    detail=f"non-finite candidate state at step {step}",
+                ),
             )
 
         conserved_max, inv_finite = _check_invariant_drift(
             invariant_fn, state, init_inv, conserved_max
         )
         if not inv_finite:
-            return 0.0, 0.0, conserved_max, rebuild_steps, _fail_result(
-                conserved_drift_max=conserved_max,
-                n_steps=n_steps,
-                rebuild_steps=rebuild_steps,
-                detail=f"non-finite conserved invariant at step {step}",
+            return (
+                0.0,
+                0.0,
+                conserved_max,
+                rebuild_steps,
+                _fail_result(
+                    conserved_drift_max=conserved_max,
+                    n_steps=n_steps,
+                    rebuild_steps=rebuild_steps,
+                    detail=f"non-finite conserved invariant at step {step}",
+                ),
             )
 
         if step % rebuild_every == 0 or step == n_steps - 1:
@@ -252,11 +262,17 @@ def _rollout_dynamical_steps(
             rebuild_steps.append(step)
             drift = _relative_l2_drift(state, ref_state)
             if not math.isfinite(drift):
-                return 0.0, 0.0, conserved_max, rebuild_steps, _fail_result(
-                    conserved_drift_max=conserved_max,
-                    n_steps=n_steps,
-                    rebuild_steps=rebuild_steps,
-                    detail=f"non-finite or mismatched reference drift at step {step}",
+                return (
+                    0.0,
+                    0.0,
+                    conserved_max,
+                    rebuild_steps,
+                    _fail_result(
+                        conserved_drift_max=conserved_max,
+                        n_steps=n_steps,
+                        rebuild_steps=rebuild_steps,
+                        detail=f"non-finite or mismatched reference drift at step {step}",
+                    ),
                 )
             max_drift_seen = max(max_drift_seen, drift)
             final_drift = drift
@@ -276,8 +292,10 @@ def _build_dynamical_outcome(
 ) -> DynamicalDriftResult:
     """Evaluate drift thresholds and construct :class:`DynamicalDriftResult`."""
     drift_ok = max_drift_seen <= max_drift
-    conserved_ok = True if max_conserved_drift is None else (
-        conserved_max is not None and conserved_max <= max_conserved_drift
+    conserved_ok = (
+        True
+        if max_conserved_drift is None
+        else (conserved_max is not None and conserved_max <= max_conserved_drift)
     )
     ok = drift_ok and conserved_ok
     reasons: list[str] = []

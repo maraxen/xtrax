@@ -207,8 +207,7 @@ def _has_active_myxcel_provenance(start: Path) -> bool:
         return True
     resolved = start.resolve()
     return any(
-        (parent / ".myxcel_provenance.json").is_file()
-        for parent in (resolved, *resolved.parents)
+        (parent / ".myxcel_provenance.json").is_file() for parent in (resolved, *resolved.parents)
     )
 
 
