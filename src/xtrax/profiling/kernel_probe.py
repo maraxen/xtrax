@@ -20,7 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -116,6 +116,10 @@ _PRECISION_UNANIMITY_FIELDS: tuple[str, ...] = (
 )
 
 _TRANSIENT_DUMP_FLAGS = frozenset({"--xla_dump_to", "--xla_dump_hlo_as_text"})
+_VALID_PTX_MODES = frozenset({"off", "cache_first", "force"})
+_DEFAULT_DIAG_DIR = Path("outputs/profiling/diagnostics")
+_PTX_TARGET_RE = re.compile(r"(?m)^\s*\.target\s+(sm_\d+[a-z]?)\b")
+_TRITON_DISABLED_TOKENS = frozenset({"", "none", "off"})
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -176,6 +180,7 @@ class DualPassProbeResult:
     ptx_spill_source: str = "none"
     ptx_filter_status: str = "not_applicable"
     hlo_attribution_skipped: str | None = None
+    ptx_mode: str = "cache_first"
 
 
 def _find_matching_close(text: str, start: int, open_ch: str, close_ch: str) -> int | None:
@@ -385,6 +390,21 @@ def parse_triton_metadata_dir(cache_dir: str | Path) -> dict[str, TritonKernelMe
         meta = _parse_triton_meta_file(path)
         if meta is not None:
             metas[meta.kernel_name] = meta
+    return metas
+
+
+def _parse_triton_metadata_by_dir(
+    cache_dir: str | Path,
+) -> dict[tuple[Path, str], TritonKernelMeta]:
+    """Read Triton ``.json`` sidecars keyed by ``(parent_dir, kernel_name)``."""
+    root = Path(cache_dir)
+    if not root.is_dir():
+        return {}
+    metas: dict[tuple[Path, str], TritonKernelMeta] = {}
+    for path in sorted(root.rglob("*.json")):
+        meta = _parse_triton_meta_file(path)
+        if meta is not None:
+            metas[(path.parent.resolve(), meta.kernel_name)] = meta
     return metas
 
 
@@ -646,15 +666,170 @@ def _lookup_triton_meta(
     is_triton: bool,
     kernel_name: str,
     triton_metas: dict[str, TritonKernelMeta],
+    metas_by_dir: dict[tuple[Path, str], TritonKernelMeta] | None = None,
 ) -> TritonKernelMeta | None:
-    """Resolve Triton metadata for ``kernel_name``, preferring sibling ``.json``."""
+    """Resolve Triton metadata for ``kernel_name``, preferring sibling/dir-keyed ``.json``."""
     if is_triton:
         sibling = path.with_suffix(".json")
-        if sibling.is_file():
-            meta = _parse_triton_meta_file(sibling)
-            if meta is not None:
-                return meta
+        meta = _parse_triton_meta_file(sibling) if sibling.is_file() else None
+        if meta is not None and meta.kernel_name == kernel_name:
+            return meta
+    if metas_by_dir is not None:
+        dir_meta = metas_by_dir.get((path.parent.resolve(), kernel_name))
+        if dir_meta is not None:
+            return dir_meta
     return triton_metas.get(kernel_name)
+
+
+def _extract_ptx_target_arch(ptx_text: str) -> str | None:
+    """Extract ``.target sm_<cc>`` architecture from PTX text, if declared."""
+    cleaned = _COMMENT_RE.sub("", ptx_text)
+    m = _PTX_TARGET_RE.search(cleaned)
+    return m.group(1) if m else None
+
+
+def _ptx_arch_matches(ptx_arch: str | None, target_arch: str) -> bool:
+    """Return True when ``ptx_arch`` matches ``target_arch`` (allowing ``a`` suffix)."""
+    if ptx_arch is None:
+        return False
+    return ptx_arch == target_arch or ptx_arch == f"{target_arch}a"
+
+
+def _collect_cache_ptx_sources(
+    triton_cache_dir: Path,
+    newly_written_dirs: frozenset[Path],
+) -> list[tuple[Path, bool]]:
+    """Collect candidate Triton ``.ptx`` files from ``newly_written_dirs`` or full cache."""
+    if not newly_written_dirs:
+        return _gather_triton_ptx_files([triton_cache_dir])
+    selected: list[tuple[Path, bool]] = []
+    for directory in sorted(newly_written_dirs):
+        if not directory.is_dir():
+            continue
+        files = sorted(directory.glob("*.ptx"))
+        if files:
+            selected.extend(_select_dir_ptx_files(directory, files))
+    return selected
+
+
+def _match_cache_variants(
+    sources: list[tuple[Path, bool]],
+    target_set: set[str],
+    target_arch: str,
+) -> dict[str, list[tuple[PtxKernelStats, Path, str]]]:
+    """Group exact-name, target-arch-verified PTX entries by ``kernel_name``."""
+    by_kernel: dict[str, list[tuple[PtxKernelStats, Path, str]]] = {}
+    for ptx_path, _ in sources:
+        try:
+            text = ptx_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if not _ptx_arch_matches(_extract_ptx_target_arch(text), target_arch):
+            continue
+        body_by_name = {name: norm for name, _body, norm in _split_entries_with_bodies(text)}
+        for stat in parse_ptx_text(text, ptx_file=str(ptx_path)):
+            if stat.kernel_name not in target_set:
+                continue
+            norm = body_by_name.get(stat.kernel_name, "")
+            digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+            by_kernel.setdefault(stat.kernel_name, []).append((stat, ptx_path, digest))
+    return by_kernel
+
+
+def _select_unambiguous_cache_entries(
+    targets: tuple[str, ...],
+    by_kernel: dict[str, list[tuple[PtxKernelStats, Path, str]]],
+) -> tuple[list[tuple[PtxKernelStats, Path, bool]], int] | None:
+    """Require one unambiguous PTX body digest for every target kernel."""
+    chosen: list[tuple[PtxKernelStats, Path, bool]] = []
+    dedup_count = 0
+    for k_name in targets:
+        candidates = by_kernel.get(k_name, [])
+        distinct_digests = {digest for _, _, digest in candidates}
+        if len(distinct_digests) != 1:
+            return None
+        stat, ptx_path, _ = candidates[0]
+        dedup_count += len(candidates) - 1
+        chosen.append((stat, ptx_path, True))
+    return chosen, dedup_count
+
+
+def _resolve_sibling_triton_meta(path: Path, kernel_name: str) -> TritonKernelMeta | None:
+    """Read sibling ``.json`` sidecar iff it matches ``kernel_name``."""
+    sibling = path.with_suffix(".json")
+    if not sibling.is_file():
+        return None
+    meta = _parse_triton_meta_file(sibling)
+    return meta if (meta is not None and meta.kernel_name == kernel_name) else None
+
+
+def _enrich_cache_entries(
+    chosen: list[tuple[PtxKernelStats, Path, bool]],
+    metas_by_dir: dict[tuple[Path, str], TritonKernelMeta],
+    ptxas_stats: dict[tuple[Path, str], PtxasKernelStats],
+) -> tuple[list[PtxKernelStats], bool, bool]:
+    """Attach ``ptxas`` and directory-scoped Triton metadata onto cached PTX entries."""
+    enriched: list[PtxKernelStats] = []
+    used_ptxas = False
+    used_triton = False
+    for stat, path, _ in chosen:
+        pa = ptxas_stats.get((path, stat.kernel_name))
+        tm = metas_by_dir.get((path.parent.resolve(), stat.kernel_name))
+        if tm is None:
+            tm = _resolve_sibling_triton_meta(path, stat.kernel_name)
+        used_ptxas = used_ptxas or pa is not None
+        used_triton = used_triton or (
+            tm is not None and (tm.n_spills is not None or tm.n_regs is not None)
+        )
+        enriched.append(_enrich_ptx_stat(stat, pa, tm))
+    return enriched, used_ptxas, used_triton
+
+
+def _inspect_persistent_triton_cache(
+    triton_cache_dir: Path,
+    *,
+    executed_kernels: tuple[str, ...],
+    compute_capability: str | None,
+    pass_b_cache_state: str = "unknown",
+    newly_written_dirs: frozenset[Path] = frozenset(),
+) -> tuple[_PassCArtifacts, str] | None:
+    """Safely inspect persistent ``TRITON_CACHE_DIR`` without cross-arch/kernel pollution.
+
+    Returns ``None`` on any missing kernel, arch mismatch, or multi-variant
+    ambiguity so callers fall back to an isolated Pass C cold compile.
+    """
+    del pass_b_cache_state
+    targets = tuple(dict.fromkeys(k for k in executed_kernels if k))
+    if not triton_cache_dir.is_dir() or not targets or not compute_capability:
+        return None
+    try:
+        target_arch = compute_capability_to_sm(compute_capability)
+    except ValueError:
+        return None
+
+    sources = _collect_cache_ptx_sources(triton_cache_dir, newly_written_dirs)
+    if not sources:
+        return None
+    by_kernel = _match_cache_variants(sources, set(targets), target_arch)
+    selected = _select_unambiguous_cache_entries(targets, by_kernel)
+    if selected is None:
+        return None
+    chosen, dedup_count = selected
+
+    metas_by_dir = _parse_triton_metadata_by_dir(triton_cache_dir)
+    ptxas_stats, warnings = _resolve_ptxas_stats(chosen, compute_capability)
+    enriched, used_ptxas, used_triton = _enrich_cache_entries(chosen, metas_by_dir, ptxas_stats)
+    spill_source = "ptxas" if used_ptxas else ("triton_meta" if used_triton else "ptx_only")
+    return (
+        _PassCArtifacts(
+            stats=tuple(enriched),
+            dedup_count=dedup_count,
+            filter_status="matched",
+            spill_source=spill_source,
+            warnings=tuple(warnings),
+        ),
+        "ok_cache_hit",
+    )
 
 
 def collect_pass_c_ptx_stats(
@@ -676,6 +851,9 @@ def collect_pass_c_ptx_stats(
     triton_metas: dict[str, TritonKernelMeta] = {}
     triton_metas.update(parse_triton_metadata_dir(triton_cache_dir))
     triton_metas.update(parse_triton_metadata_dir(triton_dump_dir))
+    metas_by_dir: dict[tuple[Path, str], TritonKernelMeta] = {}
+    metas_by_dir.update(_parse_triton_metadata_by_dir(triton_cache_dir))
+    metas_by_dir.update(_parse_triton_metadata_by_dir(triton_dump_dir))
     ptxas_stats, warnings = _resolve_ptxas_stats(filtered, compute_capability)
 
     enriched: list[PtxKernelStats] = []
@@ -688,6 +866,7 @@ def collect_pass_c_ptx_stats(
             is_triton=is_triton,
             kernel_name=stat.kernel_name,
             triton_metas=triton_metas,
+            metas_by_dir=metas_by_dir,
         )
         used_ptxas = used_ptxas or pa is not None
         used_triton = used_triton or (
@@ -720,6 +899,9 @@ def _worker_cmd(
     n_wall: int,
     known_labels: frozenset[str],
     result_json: Path,
+    adaptive_wall: bool = False,
+    min_wall_window_seconds: float = 0.05,
+    inner_repeats: int | None = None,
 ) -> list[str]:
     """Build command-line arguments for launching ``xtrax.profiling._diag_worker``."""
     cmd = [
@@ -737,6 +919,12 @@ def _worker_cmd(
         "--result-json",
         str(result_json),
     ]
+    if adaptive_wall:
+        cmd.append("--adaptive-wall")
+    if adaptive_wall or min_wall_window_seconds != 0.05:
+        cmd.extend(["--min-wall-window-seconds", str(min_wall_window_seconds)])
+    if inner_repeats is not None:
+        cmd.extend(["--inner-repeats", str(inner_repeats)])
     if inputs_spec is not None:
         cmd.extend(["--inputs", inputs_spec])
     if scale is not None:
@@ -764,6 +952,51 @@ def _run_worker_subprocess(
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def _stamp_sm_arch(cfg: dict[str, str], payload: Mapping[str, Any]) -> None:
+    """Stamp ``sm_arch`` onto ``cfg`` when available from payload or compute capability."""
+    sm_arch = payload.get("sm_arch")
+    if not (isinstance(sm_arch, str) and sm_arch):
+        cc = payload.get("compute_capability")
+        if isinstance(cc, str) and cc.strip():
+            try:
+                sm_arch = compute_capability_to_sm(cc)
+            except ValueError:
+                sm_arch = None
+    if isinstance(sm_arch, str) and sm_arch:
+        cfg.setdefault("sm_arch", sm_arch)
+
+
+def _stamp_worker_runtime_config(cfg: dict[str, str], payload: Mapping[str, Any]) -> None:
+    """Propagate cache-state, wall-mode, inner-repeat, and arch tags from worker payload."""
+    cache_state = payload.get("compile_cache_state") or payload.get("warmup_compile_cache_state")
+    if isinstance(cache_state, str) and cache_state:
+        cfg.setdefault("compile_cache_state", cache_state)
+    wall_mode = payload.get("n_wall_mode")
+    if isinstance(wall_mode, str) and wall_mode:
+        cfg.setdefault("n_wall_mode", wall_mode)
+    inner_repeats = payload.get("inner_repeats")
+    if inner_repeats is not None and not isinstance(inner_repeats, bool):
+        cfg.setdefault("inner_repeats", str(inner_repeats))
+    _stamp_sm_arch(cfg, payload)
+
+
+def _device_sm_arch_from_jax(jax_mod: Any) -> str | None:
+    """Best-effort ``sm_<cc>`` string from an imported ``jax`` module."""
+    try:
+        devices = jax_mod.devices()
+    except Exception:
+        return None
+    for dev in devices:
+        if getattr(dev, "platform", None) == "gpu":
+            cc = getattr(dev, "compute_capability", None)
+            if cc is not None and str(cc).strip():
+                try:
+                    return compute_capability_to_sm(str(cc))
+                except ValueError:
+                    return None
+    return None
+
+
 def _run_pass_a(
     fn: Callable[..., Any],
     args: tuple[Any, ...],
@@ -782,6 +1015,9 @@ def _run_pass_a(
     base_config: dict[str, str],
     isolate_passes: bool,
     repo_root: Path | None,
+    adaptive_wall: bool = False,
+    min_wall_window_seconds: float = 0.05,
+    inner_repeats: int | None = None,
 ) -> tuple[ProbeRecord, str | None]:
     """Execute Pass A (``cmdbuf=on``) and emit immutable production ``ProbeRecord``."""
     base_xla = os.environ.get("XLA_FLAGS", "")
@@ -802,11 +1038,16 @@ def _run_pass_a(
                 n_wall=n_wall,
                 known_labels=frozenset(),
                 result_json=res_path,
+                adaptive_wall=adaptive_wall,
+                min_wall_window_seconds=min_wall_window_seconds,
+                inner_repeats=inner_repeats,
             )
             rc, _out, err = _run_worker_subprocess(cmd, env=env)
             if rc != 0 or not res_path.is_file():
                 raise RuntimeError(f"Pass A isolated worker failed (exit {rc}): {err.strip()}")
             payload = json.loads(res_path.read_text(encoding="utf-8"))
+        prod_cfg = dict(base_config)
+        _stamp_worker_runtime_config(prod_cfg, payload)
         prod_record = emit_probe_record(
             path=prod_path,
             probe_id=probe_id,
@@ -814,7 +1055,7 @@ def _run_pass_a(
             n_atoms=n_atoms,
             platform=payload["platform"],
             metrics=payload["metrics"],
-            config=base_config,
+            config=prod_cfg,
             git_sha=payload.get("git_sha"),
             repo_root=repo_root,
             x64_enabled=payload.get("x64_enabled"),
@@ -827,8 +1068,24 @@ def _run_pass_a(
 
     import jax
 
-    result = probe_unit(fn, args, kwargs, n_steady=n_steady, n_wall=n_wall)
+    result = probe_unit(
+        fn,
+        args,
+        kwargs,
+        n_steady=n_steady,
+        n_wall=n_wall,
+        adaptive_wall=adaptive_wall,
+        min_wall_window_seconds=min_wall_window_seconds,
+        inner_repeats=inner_repeats,
+    )
     prod_metrics: dict[str, float | int | str] = dict(result.as_metrics())
+    prod_cfg = dict(base_config)
+    prod_cfg.setdefault("compile_cache_state", result.warmup_compile_cache_state)
+    prod_cfg.setdefault("n_wall_mode", result.n_wall_mode)
+    prod_cfg.setdefault("inner_repeats", str(result.inner_repeats))
+    sm_arch = _device_sm_arch_from_jax(jax)
+    if sm_arch is not None:
+        prod_cfg.setdefault("sm_arch", sm_arch)
     prod_record = emit_probe_record(
         path=prod_path,
         probe_id=probe_id,
@@ -836,7 +1093,7 @@ def _run_pass_a(
         n_atoms=n_atoms,
         platform=jax.default_backend(),
         metrics=prod_metrics,
-        config=base_config,
+        config=prod_cfg,
         repo_root=repo_root,
     )
     return prod_record, None
@@ -871,6 +1128,7 @@ def _run_pass_c_in_temp(
         d.mkdir(parents=True, exist_ok=True)
     pass_c_json = tmp_root / "pass_c.json"
     pass_c_env = dict(sub_env)
+    pass_c_env["TRITON_ALWAYS_COMPILE"] = "1"
     pass_c_env["TRITON_CACHE_DIR"] = str(t_cache)
     pass_c_env["TRITON_KERNEL_DUMP"] = "1"
     pass_c_env["TRITON_DUMP_DIR"] = str(t_dump)
@@ -909,8 +1167,92 @@ def _run_pass_c_in_temp(
         executed_kernels=tuple(pass_b.get("executed_triton_kernels", ())),
         compute_capability=pass_c_cc,
     )
-    status = "ok" if artifacts.stats else "skipped:no_ptx_emitted"
+    status = "ok_isolated_compile" if artifacts.stats else "skipped:no_ptx_emitted"
     return artifacts, status
+
+
+def _resolve_persistent_triton_cache_dir(env: Mapping[str, str]) -> Path | None:
+    """Resolve persistent ``TRITON_CACHE_DIR`` or ``XTRAX_TRITON_CACHE_DIR`` from ``env``."""
+    for key in ("TRITON_CACHE_DIR", "XTRAX_TRITON_CACHE_DIR"):
+        raw = env.get(key, "").strip()
+        if raw and raw.lower() not in _TRITON_DISABLED_TOKENS:
+            return Path(os.path.expanduser(raw))
+    return None
+
+
+def _dir_cache_fingerprint(directory: Path) -> tuple[int, tuple[tuple[str, int], ...]] | None:
+    """Capture directory mtime and Triton artifact file mtimes for snapshot diffing."""
+    try:
+        dir_mtime = directory.stat().st_mtime_ns
+        entries = tuple(
+            (p.name, p.stat().st_mtime_ns)
+            for p in sorted(directory.iterdir())
+            if p.is_file() and p.suffix in {".ptx", ".json", ".cubin"}
+        )
+    except OSError:
+        return None
+    return dir_mtime, entries
+
+
+def _snapshot_triton_cache_dirs(
+    cache_dir: Path,
+) -> dict[Path, tuple[int, tuple[tuple[str, int], ...]]]:
+    """Record pre-Pass-B directory mtimes/entries under ``cache_dir``."""
+    if not cache_dir.is_dir():
+        return {}
+    snap: dict[Path, tuple[int, tuple[tuple[str, int], ...]]] = {}
+    for root, _, _ in os.walk(cache_dir):
+        resolved = Path(root).resolve()
+        fp = _dir_cache_fingerprint(resolved)
+        if fp is not None:
+            snap[resolved] = fp
+    return snap
+
+
+def _diff_triton_cache_dirs(
+    cache_dir: Path,
+    before: dict[Path, tuple[int, tuple[tuple[str, int], ...]]],
+) -> frozenset[Path]:
+    """Return resolved directories containing ``.ptx`` files created/updated during Pass B."""
+    if not cache_dir.is_dir():
+        return frozenset()
+    changed: set[Path] = set()
+    for root, _, files in os.walk(cache_dir):
+        if not any(f.endswith(".ptx") for f in files):
+            continue
+        resolved = Path(root).resolve()
+        fp = _dir_cache_fingerprint(resolved)
+        if fp is not None and before.get(resolved) != fp:
+            changed.add(resolved)
+    return frozenset(changed)
+
+
+def _has_active_myxcel_provenance(repo_root: Path | None) -> bool:
+    """Return True when ``MYXCEL_PROVENANCE_ROOT`` or ``.myxcel_provenance.json`` is active."""
+    if os.environ.get("MYXCEL_PROVENANCE_ROOT", "").strip():
+        return True
+    if os.environ.get("MYXCEL_PROVENANCE_FILE", "").strip():
+        return True
+    for base in (repo_root, Path.cwd()):
+        if base is None:
+            continue
+        cur = base.resolve()
+        for candidate in (cur, *cur.parents):
+            if (candidate / ".myxcel_provenance.json").is_file():
+                return True
+            if (candidate / ".git").exists():
+                break
+    return False
+
+
+def _resolve_diag_dir(diag_dir: str | Path, repo_root: Path | None) -> Path:
+    """Route default ``diag_dir`` outside active ``myxcel`` provenance worktrees."""
+    diag_path = Path(diag_dir)
+    if diag_path != _DEFAULT_DIAG_DIR or not _has_active_myxcel_provenance(repo_root):
+        return diag_path
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(os.path.expanduser(xdg_state)) if xdg_state else (Path.home() / ".cache")
+    return base / "xtrax" / "profiling" / "diagnostics"
 
 
 def _resolve_dual_pass_preskip(
@@ -935,6 +1277,8 @@ def _assemble_diag_record_inputs(
     *,
     config: dict[str, str] | None = None,
     n_steady: int = 3,
+    ptx_mode: str = "cache_first",
+    triton_cache_hit_on_jax_miss: bool = False,
 ) -> tuple[
     dict[str, float | int | str],
     dict[str, str],
@@ -947,21 +1291,156 @@ def _assemble_diag_record_inputs(
     if ptx_artifacts.stats:
         diag_metrics.update(summarize_ptx_metrics(list(ptx_artifacts.stats)))
     diag_cfg = dict(config or {})
+    _stamp_worker_runtime_config(diag_cfg, pass_b)
     diag_cfg.update(
         {
             "diagnostic_mode": "cmdbuf_off",
             "paired_prod_probe_id": prod_record.probe_id,
             "diag_n_steady": str(n_steady),
+            "ptx_mode": ptx_mode,
             "ptx_capture_status": ptx_status,
             "ptx_spill_source": ptx_artifacts.spill_source,
             "ptx_dedup_count": str(ptx_artifacts.dedup_count),
             "ptx_filter_status": ptx_artifacts.filter_status,
         }
     )
+    if triton_cache_hit_on_jax_miss:
+        diag_cfg["triton_cache_hit_on_jax_miss"] = "true"
     hlo_skipped = pass_b.get("hlo_attribution_skipped")
     if hlo_skipped:
         diag_cfg["hlo_attribution_skipped"] = str(hlo_skipped)
     return diag_metrics, diag_cfg, scopes, hlo_skipped
+
+
+def _resolve_pass_c_artifacts(
+    *,
+    eff_ptx_mode: str,
+    persistent_triton_dir: Path | None,
+    newly_written_dirs: frozenset[Path],
+    tmp_root: Path,
+    sub_env: dict[str, str],
+    fn_spec: str,
+    inputs_spec: str | None,
+    scale: int | None,
+    shapes: str | None,
+    pass_b: dict[str, Any],
+) -> tuple[_PassCArtifacts, str, bool]:
+    """Select persistent cache hit or isolated Pass C fallback per ``eff_ptx_mode``."""
+    if eff_ptx_mode == "off":
+        return _PassCArtifacts((), 0, "not_applicable", "none", ()), "disabled", False
+    pass_b_cache_state = str(
+        pass_b.get("warmup_compile_cache_state")
+        or pass_b.get("compile_cache_state")
+        or "unknown"
+    )
+    if eff_ptx_mode == "cache_first" and persistent_triton_dir is not None:
+        cached = _inspect_persistent_triton_cache(
+            persistent_triton_dir,
+            executed_kernels=tuple(pass_b.get("executed_triton_kernels", ())),
+            compute_capability=pass_b.get("compute_capability"),
+            pass_b_cache_state=pass_b_cache_state,
+            newly_written_dirs=newly_written_dirs,
+        )
+        if cached is not None:
+            artifacts, status = cached
+            jax_miss_triton_hit = pass_b_cache_state == "cold" and not newly_written_dirs
+            return artifacts, status, jax_miss_triton_hit
+    artifacts, status = _run_pass_c_in_temp(
+        tmp_root=tmp_root,
+        sub_env=sub_env,
+        fn_spec=fn_spec,
+        inputs_spec=inputs_spec,
+        scale=scale,
+        shapes=shapes,
+        pass_b=pass_b,
+    )
+    return artifacts, status, False
+
+
+def _build_prod_base_config(
+    config: dict[str, str] | None,
+    extent_axis: str | None,
+    pre_skip: str | None,
+) -> dict[str, str]:
+    """Construct immutable Pass A config dictionary before record emission."""
+    prod_cfg = dict(config or {})
+    prod_cfg["diagnostic_mode"] = "none"
+    prod_cfg.setdefault("step_time_basis", "batch")
+    if extent_axis is not None:
+        prod_cfg.setdefault("extent_axis", extent_axis)
+    if pre_skip is not None:
+        prod_cfg["diag_skipped_reason"] = pre_skip
+    return prod_cfg
+
+
+def _run_pass_b_and_c(
+    *,
+    sub_env: dict[str, str],
+    eff_ptx_mode: str,
+    fn_spec: str,
+    inputs_spec: str | None,
+    scale: int | None,
+    shapes: str | None,
+    n_steady: int,
+    n_wall: int,
+    known_labels: frozenset[str],
+    adaptive_wall: bool,
+    min_wall_window_seconds: float,
+    inner_repeats: int | None,
+) -> tuple[dict[str, Any] | None, int, _PassCArtifacts, str, bool]:
+    """Run Pass B subprocess and Pass C (cache-first or isolated temp) inside a temp dir."""
+    persistent_triton_dir = _resolve_persistent_triton_cache_dir(sub_env)
+    use_cache_snap = eff_ptx_mode == "cache_first" and persistent_triton_dir is not None
+    pre_snap = (
+        _snapshot_triton_cache_dirs(persistent_triton_dir)
+        if (use_cache_snap and persistent_triton_dir is not None)
+        else {}
+    )
+    with tempfile.TemporaryDirectory(prefix="xtrax_diag_") as tmp_root_str:
+        tmp_root = Path(tmp_root_str)
+        pass_b_json = tmp_root / "pass_b.json"
+        pass_b_env = dict(sub_env)
+        pass_b_env["XLA_FLAGS"] = merge_xla_flags(
+            os.environ.get("XLA_FLAGS", ""),
+            {"--xla_gpu_enable_command_buffer": ""},
+        )
+        cmd_b = _worker_cmd(
+            mode="diag",
+            fn_spec=fn_spec,
+            inputs_spec=inputs_spec,
+            scale=scale,
+            shapes=shapes,
+            n_steady=n_steady,
+            n_wall=n_wall,
+            known_labels=known_labels,
+            result_json=pass_b_json,
+            adaptive_wall=adaptive_wall,
+            min_wall_window_seconds=min_wall_window_seconds,
+            inner_repeats=inner_repeats,
+        )
+        rc_b, _out_b, _err_b = _run_worker_subprocess(cmd_b, env=pass_b_env)
+        if rc_b != 0 or not pass_b_json.is_file():
+            empty = _PassCArtifacts((), 0, "not_applicable", "none", ())
+            return None, rc_b, empty, "disabled", False
+        pass_b = json.loads(pass_b_json.read_text(encoding="utf-8"))
+        newly_written = (
+            _diff_triton_cache_dirs(persistent_triton_dir, pre_snap)
+            if (use_cache_snap and persistent_triton_dir is not None)
+            else frozenset()
+        )
+        ptx_artifacts, ptx_status, triton_hit_on_jax_miss = _resolve_pass_c_artifacts(
+            eff_ptx_mode=eff_ptx_mode,
+            persistent_triton_dir=persistent_triton_dir,
+            newly_written_dirs=newly_written,
+            tmp_root=tmp_root,
+            sub_env=sub_env,
+            fn_spec=fn_spec,
+            inputs_spec=inputs_spec,
+            scale=scale,
+            shapes=shapes,
+            pass_b=pass_b,
+        )
+        return pass_b, rc_b, ptx_artifacts, ptx_status, triton_hit_on_jax_miss
 
 
 def probe_kernel_dual_pass(
@@ -985,6 +1464,10 @@ def probe_kernel_dual_pass(
     config: dict[str, str] | None = None,
     run_diag: bool = True,
     capture_ptx: bool = True,
+    ptx_mode: str = "cache_first",
+    adaptive_wall: bool = False,
+    min_wall_window_seconds: float = 0.05,
+    inner_repeats: int | None = None,
     isolate_passes: bool = True,
     repo_root: Path | None = None,
 ) -> DualPassProbeResult:
@@ -994,16 +1477,13 @@ def probe_kernel_dual_pass(
     resolved prior to Pass A emission when Pass B cannot run. Subprocess passes
     exit cleanly to release 100% GPU VRAM between Pass A, Pass B, and Pass C.
     """
+    if ptx_mode not in _VALID_PTX_MODES:
+        raise ValueError(f"ptx_mode must be one of {sorted(_VALID_PTX_MODES)}, got {ptx_mode!r}")
+    eff_ptx_mode = "off" if not capture_ptx else ptx_mode
+
     call_kwargs = dict(kwargs or {})
     pre_skip = _resolve_dual_pass_preskip(run_diag, fn_spec, inputs_spec, shapes)
-
-    prod_cfg = dict(config or {})
-    prod_cfg["diagnostic_mode"] = "none"
-    prod_cfg.setdefault("step_time_basis", "batch")
-    if extent_axis is not None:
-        prod_cfg.setdefault("extent_axis", extent_axis)
-    if pre_skip is not None:
-        prod_cfg["diag_skipped_reason"] = pre_skip
+    prod_cfg = _build_prod_base_config(config, extent_axis, pre_skip)
 
     with tempfile.TemporaryDirectory(prefix="xtrax_prod_fallback_") as tmp_prod:
         eff_prod_path = Path(prod_path) if prod_path is not None else Path(tmp_prod) / "prod.json"
@@ -1024,6 +1504,9 @@ def probe_kernel_dual_pass(
             base_config=prod_cfg,
             isolate_passes=isolate_passes,
             repo_root=repo_root,
+            adaptive_wall=adaptive_wall,
+            min_wall_window_seconds=min_wall_window_seconds,
+            inner_repeats=inner_repeats,
         )
         written_prod = eff_prod_path if prod_path is not None else None
 
@@ -1037,57 +1520,38 @@ def probe_kernel_dual_pass(
             ptx_capture_status="disabled",
             ptx_spill_source="none",
             ptx_filter_status="not_applicable",
+            ptx_mode=eff_ptx_mode,
         )
 
     assert fn_spec is not None
     sub_env = dict(os.environ)
     _apply_parent_gpu_preallocate(sub_env, isolate_passes=isolate_passes)
-
-    with tempfile.TemporaryDirectory(prefix="xtrax_diag_") as tmp_root_str:
-        tmp_root = Path(tmp_root_str)
-        pass_b_json = tmp_root / "pass_b.json"
-        pass_b_env = dict(sub_env)
-        pass_b_env["XLA_FLAGS"] = merge_xla_flags(
-            os.environ.get("XLA_FLAGS", ""),
-            {"--xla_gpu_enable_command_buffer": ""},
+    pass_b, rc_b, ptx_artifacts, ptx_status, triton_hit_on_jax_miss = _run_pass_b_and_c(
+        sub_env=sub_env,
+        eff_ptx_mode=eff_ptx_mode,
+        fn_spec=fn_spec,
+        inputs_spec=inputs_spec,
+        scale=scale,
+        shapes=shapes,
+        n_steady=n_steady,
+        n_wall=n_wall,
+        known_labels=known_labels,
+        adaptive_wall=adaptive_wall,
+        min_wall_window_seconds=min_wall_window_seconds,
+        inner_repeats=inner_repeats,
+    )
+    if pass_b is None:
+        return DualPassProbeResult(
+            prod_record=prod_record,
+            diag_record=None,
+            prod_record_path=written_prod,
+            diag_record_path=None,
+            diag_skipped_reason=f"diag_subprocess_failed:exit_{rc_b}",
+            ptx_capture_status="skipped:diag_failed",
+            ptx_spill_source="none",
+            ptx_filter_status="not_applicable",
+            ptx_mode=eff_ptx_mode,
         )
-        cmd_b = _worker_cmd(
-            mode="diag",
-            fn_spec=fn_spec,
-            inputs_spec=inputs_spec,
-            scale=scale,
-            shapes=shapes,
-            n_steady=n_steady,
-            n_wall=n_wall,
-            known_labels=known_labels,
-            result_json=pass_b_json,
-        )
-        rc_b, _out_b, _err_b = _run_worker_subprocess(cmd_b, env=pass_b_env)
-        if rc_b != 0 or not pass_b_json.is_file():
-            return DualPassProbeResult(
-                prod_record=prod_record,
-                diag_record=None,
-                prod_record_path=written_prod,
-                diag_record_path=None,
-                diag_skipped_reason=f"diag_subprocess_failed:exit_{rc_b}",
-                ptx_capture_status="skipped:diag_failed",
-                ptx_spill_source="none",
-                ptx_filter_status="not_applicable",
-            )
-        pass_b = json.loads(pass_b_json.read_text(encoding="utf-8"))
-
-        ptx_artifacts = _PassCArtifacts((), 0, "not_applicable", "none", ())
-        ptx_status = "disabled"
-        if capture_ptx:
-            ptx_artifacts, ptx_status = _run_pass_c_in_temp(
-                tmp_root=tmp_root,
-                sub_env=sub_env,
-                fn_spec=fn_spec,
-                inputs_spec=inputs_spec,
-                scale=scale,
-                shapes=shapes,
-                pass_b=pass_b,
-            )
 
     diag_metrics, diag_cfg, scopes, hlo_skipped = _assemble_diag_record_inputs(
         pass_b,
@@ -1096,9 +1560,12 @@ def probe_kernel_dual_pass(
         ptx_status,
         config=config,
         n_steady=n_steady,
+        ptx_mode=eff_ptx_mode,
+        triton_cache_hit_on_jax_miss=triton_hit_on_jax_miss,
     )
+    eff_diag_dir = _resolve_diag_dir(diag_dir, repo_root)
     safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", prod_record.probe_id).strip("_") or "probe"
-    diag_out = Path(diag_dir) / f"{safe_id}.diag.json"
+    diag_out = eff_diag_dir / f"{safe_id}.diag.json"
     diag_record = emit_probe_record(
         path=diag_out,
         probe_id=f"{prod_record.probe_id}:diag",
@@ -1133,6 +1600,7 @@ def probe_kernel_dual_pass(
         ptx_spill_source=ptx_artifacts.spill_source,
         ptx_filter_status=ptx_artifacts.filter_status,
         hlo_attribution_skipped=hlo_skipped,
+        ptx_mode=eff_ptx_mode,
     )
 
 

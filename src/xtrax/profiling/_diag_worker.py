@@ -9,6 +9,7 @@ importable callable and writes structured raw telemetry atomically to
 import argparse
 import importlib
 import json
+import math
 import os
 import re
 import sys
@@ -17,6 +18,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from xtrax.profiling.compile_count import count_backend_compiles
+from xtrax.profiling.kernel_probe import compute_capability_to_sm
 from xtrax.profiling.record import (
     capture_device_kind,
     capture_git_sha,
@@ -160,8 +163,19 @@ def _device_compute_capability(jax_mod: Any) -> str | None:
     return None
 
 
+def _resolve_sm_arch(cc: str | None) -> str | None:
+    """Convert compute capability string into ``sm_<cc>``, or ``None`` if unavailable."""
+    if cc is None:
+        return None
+    try:
+        return compute_capability_to_sm(cc)
+    except ValueError:
+        return None
+
+
 def _collect_provenance(jax_mod: Any) -> dict[str, Any]:
     """Capture subprocess JAX/git/XLA provenance fields."""
+    cc = _device_compute_capability(jax_mod)
     return {
         "platform": jax_mod.default_backend(),
         "x64_enabled": capture_x64_enabled(),
@@ -170,7 +184,8 @@ def _collect_provenance(jax_mod: Any) -> dict[str, Any]:
         "jaxlib_version": capture_jaxlib_version(),
         "xla_flags": capture_xla_flags(),
         "git_sha": capture_git_sha(),
-        "compute_capability": _device_compute_capability(jax_mod),
+        "compute_capability": cc,
+        "sm_arch": _resolve_sm_arch(cc),
     }
 
 
@@ -270,13 +285,44 @@ def _run_prod_mode(args: argparse.Namespace) -> dict[str, Any]:
         scale=args.scale,
         shapes=args.shapes,
     )
-    result = probe_unit(fn, call_args, call_kwargs, n_steady=args.n_steady, n_wall=args.n_wall)
+    result = probe_unit(
+        fn,
+        call_args,
+        call_kwargs,
+        n_steady=args.n_steady,
+        n_wall=args.n_wall,
+        adaptive_wall=args.adaptive_wall,
+        min_wall_window_seconds=args.min_wall_window_seconds,
+        inner_repeats=args.inner_repeats,
+    )
     prov = _collect_provenance(jax)
+    cfg: dict[str, str] = {
+        "compile_cache_state": result.warmup_compile_cache_state,
+        "n_wall_mode": result.n_wall_mode,
+        "inner_repeats": str(result.inner_repeats),
+    }
+    if prov["sm_arch"] is not None:
+        cfg["sm_arch"] = str(prov["sm_arch"])
     return {
         "mode": "prod",
         **prov,
+        "warmup_compile_cache_state": result.warmup_compile_cache_state,
+        "compile_cache_state": result.warmup_compile_cache_state,
+        "n_wall_mode": result.n_wall_mode,
+        "inner_repeats": result.inner_repeats,
+        "config": cfg,
         "metrics": result.as_metrics(),
     }
+
+
+def _resolve_diag_wall_config(args: argparse.Namespace) -> tuple[int, str]:
+    """Resolve ``(inner_repeats, n_wall_mode)`` metadata from CLI flags."""
+    eff_inner = 1 if args.inner_repeats is None else int(args.inner_repeats)
+    if eff_inner > 1:
+        return eff_inner, "adaptive_batched"
+    if args.adaptive_wall:
+        return eff_inner, "adaptive_single"
+    return eff_inner, "fixed"
 
 
 def _run_diag_mode(args: argparse.Namespace) -> dict[str, Any]:
@@ -290,7 +336,8 @@ def _run_diag_mode(args: argparse.Namespace) -> dict[str, Any]:
     )
     known_labels = frozenset(json.loads(args.known_labels_json))
 
-    jax.block_until_ready(fn(*call_args, **call_kwargs))
+    with count_backend_compiles() as warmup:
+        jax.block_until_ready(fn(*call_args, **call_kwargs))
     hlo_text, hlo_skipped = _resolve_pass_b_hlo_text(fn, call_args, call_kwargs, jax)
 
     trace_kwargs: dict[str, Any] = {"create_perfetto_trace": True}
@@ -315,10 +362,23 @@ def _run_diag_mode(args: argparse.Namespace) -> dict[str, Any]:
     traced_per_unit = traced_window / args.n_steady
     host_per_unit = max(traced_per_unit - device_per_unit, 0.0)
     prov = _collect_provenance(jax)
+    eff_inner, n_wall_mode = _resolve_diag_wall_config(args)
+    diag_cfg: dict[str, str] = {
+        "compile_cache_state": warmup.compile_cache_state,
+        "n_wall_mode": n_wall_mode,
+        "inner_repeats": str(eff_inner),
+    }
+    if prov["sm_arch"] is not None:
+        diag_cfg["sm_arch"] = str(prov["sm_arch"])
 
     return {
         "mode": "diag",
         **prov,
+        "warmup_compile_cache_state": warmup.compile_cache_state,
+        "compile_cache_state": warmup.compile_cache_state,
+        "n_wall_mode": n_wall_mode,
+        "inner_repeats": eff_inner,
+        "config": diag_cfg,
         "hlo_attribution_skipped": hlo_skipped,
         "executed_triton_kernels": triton_kernels,
         "scopes": scopes,
@@ -330,6 +390,10 @@ def _run_diag_mode(args: argparse.Namespace) -> dict[str, Any]:
             "total_step_seconds": float(traced_per_unit),
             "device_seconds": float(device_per_unit),
             "host_seconds": float(host_per_unit),
+            "compile_cache_hits": float(warmup.cache_hits),
+            "compile_cache_misses": float(warmup.cache_misses),
+            "compile_time_saved_seconds": float(warmup.compile_time_saved_seconds),
+            "cache_retrieval_seconds": float(warmup.cache_retrieval_seconds),
         },
     }
 
@@ -344,7 +408,13 @@ def _run_ptx_mode(args: argparse.Namespace) -> dict[str, Any]:
         shapes=args.shapes,
     )
     jax.block_until_ready(fn(*call_args, **call_kwargs))
-    return {"mode": "ptx", "ok": True, "compute_capability": _device_compute_capability(jax)}
+    cc = _device_compute_capability(jax)
+    return {
+        "mode": "ptx",
+        "ok": True,
+        "compute_capability": cc,
+        "sm_arch": _resolve_sm_arch(cc),
+    }
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -365,11 +435,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--shapes", default=None)
     parser.add_argument("--n-steady", type=int, default=3)
     parser.add_argument("--n-wall", type=int, default=5)
+    parser.add_argument("--adaptive-wall", action="store_true", default=False)
+    parser.add_argument("--min-wall-window-seconds", type=float, default=0.05)
+    parser.add_argument("--inner-repeats", type=int, default=None)
     parser.add_argument("--known-labels-json", default="[]")
     parser.add_argument("--result-json", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.n_steady < 1 or args.n_wall < 1:
         parser.error("--n-steady and --n-wall must be >= 1")
+    if not math.isfinite(args.min_wall_window_seconds) or args.min_wall_window_seconds <= 0.0:
+        parser.error("--min-wall-window-seconds must be finite and > 0.0")
+    if args.inner_repeats is not None and args.inner_repeats < 1:
+        parser.error("--inner-repeats must be >= 1")
 
     if args.mode == "prod":
         payload = _run_prod_mode(args)

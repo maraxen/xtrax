@@ -1,5 +1,8 @@
 """Tests for the compile-time two-phase clock (T2-19, #2181, AC-27, fork 3, ORTH-4)."""
 
+import json
+import subprocess
+import sys
 from pathlib import Path
 
 import jax.numpy as jnp
@@ -8,6 +11,7 @@ import pytest
 from xtrax.loop.compile_time_clock import (
     CompileTimeClockError,
     CompileTimeRegressionError,
+    TwoPhaseTiming,
     assert_no_compile_time_regression,
     measure_two_phase_timing,
     rolling_median,
@@ -100,3 +104,101 @@ class TestRegressionGate:
             assert_no_compile_time_regression(
                 1.5, compile_time_history=[1.0, 1.0, 1.0], k_threshold=1.0
             )
+
+    def test_warm_hit_compile_cache_state_fails_closed(self) -> None:
+        with pytest.raises(CompileTimeClockError, match="warm_hit"):
+            assert_no_compile_time_regression(
+                0.01,
+                compile_time_history=[],
+                compile_cache_state="warm_hit",
+            )
+        with pytest.raises(CompileTimeClockError, match="warm_hit"):
+            assert_no_compile_time_regression(
+                0.01,
+                compile_time_history=[1.0, 1.0],
+                compile_cache_state="warm_hit",
+            )
+        # Cold and mixed states still evaluate the threshold normally
+        assert_no_compile_time_regression(
+            2.0, compile_time_history=[1.0, 1.0], compile_cache_state="cold"
+        )
+        assert_no_compile_time_regression(
+            2.0, compile_time_history=[1.0, 1.0], compile_cache_state="mixed"
+        )
+
+
+class TestCompileCacheStatePropagation:
+    def test_two_phase_timing_defaults_and_cold_compile_fields(
+        self, candidate_path: Path
+    ) -> None:
+        defaulted = TwoPhaseTiming(compile_time_seconds=0.1, runtime_seconds=0.01, result=None)
+        assert defaulted.compile_cache_state == "unknown"
+        assert defaulted.backend_compile_count == 0
+        assert defaulted.cache_hits == 0
+
+        timing = measure_two_phase_timing(
+            candidate_path,
+            "add",
+            concrete_inputs=[jnp.array(2.0), jnp.array(3.0)],
+        )
+        assert timing.compile_cache_state == "cold"
+        assert timing.backend_compile_count >= 1
+        assert timing.cache_hits == 0
+
+    def test_persistent_cache_warm_hit_propagates_and_fails_regression_gate(
+        self, candidate_path: Path, tmp_path: Path
+    ) -> None:
+        script = """
+import json
+import sys
+from pathlib import Path
+import jax
+import jax.numpy as jnp
+from xtrax.loop.compile_time_clock import (
+    CompileTimeClockError,
+    assert_no_compile_time_regression,
+    measure_two_phase_timing,
+)
+
+cand_path = Path(sys.argv[1])
+cache_dir = sys.argv[2]
+jax.config.update("jax_enable_compilation_cache", True)
+jax.config.update("jax_compilation_cache_dir", cache_dir)
+jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
+jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
+
+inputs = [jnp.array(2.0), jnp.array(3.0)]
+cold = measure_two_phase_timing(cand_path, "add", concrete_inputs=inputs)
+jax.clear_caches()
+warm = measure_two_phase_timing(cand_path, "add", concrete_inputs=inputs)
+
+warm_blocked = False
+try:
+    assert_no_compile_time_regression(
+        warm.compile_time_seconds,
+        compile_time_history=[1.0],
+        compile_cache_state=warm.compile_cache_state,
+    )
+except CompileTimeClockError:
+    warm_blocked = True
+
+print(json.dumps({
+    "cold_state": cold.compile_cache_state,
+    "cold_count": cold.backend_compile_count,
+    "warm_state": warm.compile_cache_state,
+    "warm_hits": warm.cache_hits,
+    "warm_blocked": warm_blocked,
+}))
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script, str(candidate_path), str(tmp_path / "jcache")],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        data = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert data["cold_state"] == "cold"
+        assert data["cold_count"] >= 1
+        assert data["warm_state"] == "warm_hit"
+        assert data["warm_hits"] >= 1
+        assert data["warm_blocked"] is True
