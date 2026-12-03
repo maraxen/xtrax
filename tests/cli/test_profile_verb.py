@@ -1279,12 +1279,24 @@ def test_profile_args_end_appended_fields_and_tyro_flags():
 def test_profile_configures_cache_before_jax_and_maps_errors_to_exit_2(
     capsys, monkeypatch, tmp_path
 ):
+    import importlib.util
+
     from xtrax import jax_cache
     from xtrax.cli import profile_verb
     from xtrax.jax_cache import JaxCacheDirError
     from xtrax.telemetry.profiling_events import read_telemetry_events
 
     log_dir = tmp_path / "telemetry"
+    has_cisternal = importlib.util.find_spec("cisternal") is not None
+
+    nm_calls: list[tuple[str, str]] = []
+    orig_emit_nm = profile_verb.emit_not_measured_telemetry
+
+    def _spy_emit_nm(mode: str, reason_code: str, reason: str):
+        nm_calls.append((mode, reason_code))
+        return orig_emit_nm(mode, reason_code, reason)
+
+    monkeypatch.setattr(profile_verb, "emit_not_measured_telemetry", _spy_emit_nm)
 
     # Error path 1: JaxCacheConfigError via invalid $XTRAX_JAX_CACHE
     monkeypatch.setenv("XTRAX_JAX_CACHE", "bogus_policy")
@@ -1292,10 +1304,12 @@ def test_profile_configures_cache_before_jax_and_maps_errors_to_exit_2(
     assert code_cfg == 2
     assert "could not measure" in out_cfg.lower()
     assert "cache configuration failed" in err_cfg.lower()
+    assert nm_calls[-1] == ("profile", "cache_config_error")
 
-    events = read_telemetry_events(log_dir)
-    nm_events = [ev for ev in events if ev["name"] == "xtrax.profile.not_measured"]
-    assert nm_events and nm_events[-1]["fields"]["reason_code"] == "cache_config_error"
+    if has_cisternal:
+        events = read_telemetry_events(log_dir)
+        nm_events = [ev for ev in events if ev["name"] == "xtrax.profile.not_measured"]
+        assert nm_events and nm_events[-1]["fields"]["reason_code"] == "cache_config_error"
 
     # Error path 2: JaxCacheDirError from jax_cache.configure()
     monkeypatch.delenv("XTRAX_JAX_CACHE", raising=False)
@@ -1308,10 +1322,12 @@ def test_profile_configures_cache_before_jax_and_maps_errors_to_exit_2(
     assert code_dir == 2
     assert "could not measure" in out_dir.lower()
     assert "unwritable cache dir" in err_dir
+    assert nm_calls[-1] == ("profile", "cache_config_error")
 
-    events_after = read_telemetry_events(log_dir)
-    nm_after = [ev for ev in events_after if ev["name"] == "xtrax.profile.not_measured"]
-    assert nm_after[-1]["fields"]["reason_code"] == "cache_config_error"
+    if has_cisternal:
+        events_after = read_telemetry_events(log_dir)
+        nm_after = [ev for ev in events_after if ev["name"] == "xtrax.profile.not_measured"]
+        assert nm_after[-1]["fields"]["reason_code"] == "cache_config_error"
 
     # Ordering check: jax_cache.configure() is called inside _execute_profile_mode before _measure
     call_order: list[str] = []

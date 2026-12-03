@@ -415,11 +415,18 @@ def test_probe_kernel_dual_pass_cache_first_vs_force_and_env_preservation(tmp_pa
 
 
 def test_myxcel_provenance_routes_default_diag_dir_outside_worktree(tmp_path, monkeypatch):
+    import os
+
     worktree = tmp_path / "worktree"
     worktree.mkdir()
     (worktree / ".myxcel_provenance.json").write_text('{"schema_version": 2}', encoding="utf-8")
     xdg_state = tmp_path / "xdg_state"
     monkeypatch.setenv("XDG_STATE_HOME", str(xdg_state))
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    pp_parts = [str(SRC_DIR), str(REPO_ROOT)]
+    if existing_pp:
+        pp_parts.append(existing_pp)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(pp_parts))
     monkeypatch.chdir(worktree)
 
     res = probe_kernel_dual_pass(
