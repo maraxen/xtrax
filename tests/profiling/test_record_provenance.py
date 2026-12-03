@@ -317,3 +317,49 @@ def test_stdlib_fallback_fails_closed_on_v1_drift_extras_and_mismatch(
     monkeypatch.setenv("MYXCEL_PROVENANCE_FILE", str(sidecar))
     assert rec._capture_git_sha(other) == "unknown"
     assert rec._capture_git_sha(clean) == sha
+
+
+def test_stdlib_fallback_hardening_symlinks_ignores_and_traversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_prov_env(monkeypatch)
+    _block_cisternal_channels(monkeypatch)
+    sha = "1" * 40
+
+    # 1. Path traversal in declared_dirs fails closed to "unknown" (no ValueError)
+    trav = tmp_path / "trav"
+    sidecar = _build_v2_sidecar(trav, sha=sha, files_content={"src/a.py": b"ok"})
+    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    payload["tree_manifest"]["declared_dirs"] = ["../outside"]
+    sidecar.write_text(json.dumps(payload), encoding="utf-8")
+    assert rec._capture_git_sha(trav) == "unknown"
+
+    # 2. manifest_version=True (bool) fails closed to "unknown"
+    bool_ver = tmp_path / "bool_ver"
+    b_sidecar = _build_v2_sidecar(bool_ver, sha=sha, files_content={"src/a.py": b"ok"})
+    b_payload = json.loads(b_sidecar.read_text(encoding="utf-8"))
+    b_payload["tree_manifest"]["manifest_version"] = True
+    b_sidecar.write_text(json.dumps(b_payload), encoding="utf-8")
+    assert rec._capture_git_sha(bool_ver) == "unknown"
+
+    # 3. Root-anchored /foo*.py must NOT match src/foo_bar.py; src/a/*/build/ matches nested build/
+    gi_dir = tmp_path / "gi"
+    _build_v2_sidecar(gi_dir, sha=sha, files_content={"src/a.py": b"ok"})
+    (gi_dir / ".gitignore").write_text("/foo*.py\nsrc/a/*/build/\n", encoding="utf-8")
+    (gi_dir / "src" / "a").mkdir()
+    (gi_dir / "src" / "a" / "sub").mkdir()
+    (gi_dir / "src" / "a" / "sub" / "build").mkdir()
+    (gi_dir / "src" / "a" / "sub" / "build" / "out.o").write_text("ok", encoding="utf-8")
+    assert rec._capture_git_sha(gi_dir) == sha
+    (gi_dir / "src" / "foo_bar.py").write_text("rogue", encoding="utf-8")
+    assert rec._capture_git_sha(gi_dir) == "unknown"
+
+    # 4. Untracked symlink in declared dir & ancestor depth > 8
+    deep = tmp_path / "deep"
+    _build_v2_sidecar(deep, sha=sha, files_content={"src/a.py": b"ok"})
+    nested = deep / "src" / "d1" / "d2" / "d3" / "d4" / "d5" / "d6" / "d7" / "d8" / "d9"
+    nested.mkdir(parents=True)
+    # Only d1..d9 empty subdirs (no untracked files) -> still verifies past depth 8
+    assert rec._capture_git_sha(nested) == sha
+    (deep / "src" / "rogue_link").symlink_to(tmp_path)
+    assert rec._capture_git_sha(deep) == "unknown"

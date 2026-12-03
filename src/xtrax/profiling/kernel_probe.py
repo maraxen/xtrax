@@ -1130,11 +1130,14 @@ def _run_pass_c_in_temp(
     pass_c_env = dict(sub_env)
     pass_c_env["TRITON_ALWAYS_COMPILE"] = "1"
     pass_c_env["TRITON_CACHE_DIR"] = str(t_cache)
+    pass_c_env["XTRAX_TRITON_CACHE_DIR"] = str(t_cache)
     pass_c_env["TRITON_KERNEL_DUMP"] = "1"
     pass_c_env["TRITON_DUMP_DIR"] = str(t_dump)
     pass_c_env["JAX_COMPILATION_CACHE_DIR"] = str(j_cache)
+    pass_c_env["XTRAX_JAX_CACHE_DIR"] = str(j_cache)
+    pass_c_env["XTRAX_JAX_CACHE"] = "on"
     pass_c_env["XLA_FLAGS"] = merge_xla_flags(
-        os.environ.get("XLA_FLAGS", ""),
+        sub_env.get("XLA_FLAGS", ""),
         {
             "--xla_gpu_enable_command_buffer": "",
             "--xla_dump_to": str(x_dump),
@@ -1399,7 +1402,7 @@ def _run_pass_b_and_c(
         pass_b_json = tmp_root / "pass_b.json"
         pass_b_env = dict(sub_env)
         pass_b_env["XLA_FLAGS"] = merge_xla_flags(
-            os.environ.get("XLA_FLAGS", ""),
+            sub_env.get("XLA_FLAGS", ""),
             {"--xla_gpu_enable_command_buffer": ""},
         )
         cmd_b = _worker_cmd(

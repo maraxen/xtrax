@@ -302,7 +302,8 @@ def export_probe_cell_evidence(
 
     eff_run_id = run_id
     if eff_run_id is None and probe_record is not None:
-        eff_run_id = re.sub(r"[^A-Za-z0-9._-]+", "_", probe_record.probe_id).strip("._")
+        sanitized = re.sub(r"[^A-Za-z0-9._-]+", "_", probe_record.probe_id)
+        eff_run_id = re.sub(r"\.{2,}", "_", sanitized).strip("._")
     if not eff_run_id:
         raise ValueError("run_id is required when probe_record is not provided")
 

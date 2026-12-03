@@ -506,3 +506,40 @@ def test_diag_worker_cli_adaptive_wall_and_cache_state(tmp_path):
     assert diag_payload["inner_repeats"] == 2
     assert "compile_cache_hits" in diag_payload["metrics"]
     assert "compile_cache_misses" in diag_payload["metrics"]
+
+
+def test_run_pass_c_in_temp_overrides_xtrax_cache_env(tmp_path, monkeypatch):
+    import os
+
+    captured_envs = []
+
+    def fake_run(cmd, *, env, **_kw):
+        captured_envs.append(dict(env))
+        return 0, "", ""
+
+    monkeypatch.setattr(kp, "_run_worker_subprocess", fake_run)
+    sub_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "XTRAX_TRITON_CACHE_DIR": "/persistent/triton",
+        "XTRAX_JAX_CACHE_DIR": "/persistent/jax",
+        "XTRAX_JAX_CACHE": "off",
+        "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false",
+    }
+    kp._run_pass_c_in_temp(
+        tmp_root=tmp_path,
+        sub_env=sub_env,
+        fn_spec="m:f",
+        inputs_spec=None,
+        scale=None,
+        shapes=None,
+        pass_b={"compute_capability": "8.9", "executed_triton_kernels": []},
+    )
+    assert len(captured_envs) == 1
+    c_env = captured_envs[0]
+    assert c_env["TRITON_CACHE_DIR"] == str(tmp_path / "triton_cache")
+    assert c_env["XTRAX_TRITON_CACHE_DIR"] == str(tmp_path / "triton_cache")
+    assert c_env["JAX_COMPILATION_CACHE_DIR"] == str(tmp_path / "jax_cache")
+    assert c_env["XTRAX_JAX_CACHE_DIR"] == str(tmp_path / "jax_cache")
+    assert c_env["XTRAX_JAX_CACHE"] == "on"
+    assert "--xla_gpu_enable_triton_gemm=false" in c_env["XLA_FLAGS"]
+    assert "--xla_dump_to=" in c_env["XLA_FLAGS"]

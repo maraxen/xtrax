@@ -274,9 +274,9 @@ def _validate_probe_bounds(
     max_inner_repeats: int,
 ) -> None:
     """Validate ``probe_unit`` repetition and adaptive-wall bounds."""
-    if n_steady < 1:
+    if isinstance(n_steady, bool) or n_steady < 1:
         raise ValueError(f"n_steady must be >= 1, got {n_steady}")
-    if n_wall < 1:
+    if isinstance(n_wall, bool) or n_wall < 1:
         raise ValueError(f"n_wall must be >= 1, got {n_wall}")
     if (
         isinstance(min_wall_window_seconds, bool)
@@ -286,9 +286,9 @@ def _validate_probe_bounds(
         raise ValueError(
             f"min_wall_window_seconds must be finite and > 0.0, got {min_wall_window_seconds!r}"
         )
-    if max_n_wall < n_wall:
+    if isinstance(max_n_wall, bool) or max_n_wall < n_wall:
         raise ValueError(f"max_n_wall ({max_n_wall}) must be >= n_wall ({n_wall})")
-    if max_inner_repeats < 1:
+    if isinstance(max_inner_repeats, bool) or max_inner_repeats < 1:
         raise ValueError(f"max_inner_repeats must be >= 1, got {max_inner_repeats}")
     if (
         isinstance(batched_threshold_seconds, bool)
@@ -299,7 +299,9 @@ def _validate_probe_bounds(
             "batched_threshold_seconds must be finite and >= 0.0, "
             f"got {batched_threshold_seconds!r}"
         )
-    if inner_repeats is not None and (inner_repeats < 1 or inner_repeats > max_inner_repeats):
+    if inner_repeats is not None and (
+        isinstance(inner_repeats, bool) or inner_repeats < 1 or inner_repeats > max_inner_repeats
+    ):
         raise ValueError(f"inner_repeats must be in [1, {max_inner_repeats}], got {inner_repeats}")
 
 

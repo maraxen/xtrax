@@ -204,7 +204,7 @@ def _find_myxcel_sidecar(root: Path) -> tuple[Path, Path] | None:
         path = Path(os.path.expanduser(env_file))
         return (path, path.parent.resolve()) if path.is_file() else None
     cur = root.resolve()
-    for _ in range(8):
+    while True:
         git_path = cur / ".git"
         broken_gitlink = git_path.exists() and _is_dangling_gitlink(git_path)
         if git_path.exists() and not broken_gitlink:
@@ -215,7 +215,22 @@ def _find_myxcel_sidecar(root: Path) -> tuple[Path, Path] | None:
         if broken_gitlink or cur.parent == cur:
             return None
         cur = cur.parent
-    return None
+
+
+def _is_safe_declared_dir(relpath: str) -> bool:
+    if relpath == ".":
+        return True
+    stripped = relpath.rstrip("/")
+    return bool(stripped) and _is_safe_relpath(stripped)
+
+
+def _is_contained_non_symlink(target: Path, sidecar_resolved: Path) -> bool:
+    if os.path.islink(target):
+        return False
+    try:
+        return target.resolve().is_relative_to(sidecar_resolved)
+    except OSError:
+        return False
 
 
 def _read_sidecar_json(sidecar_path: Path, sidecar_dir: Path, root: Path) -> dict[str, Any] | None:
@@ -289,7 +304,7 @@ def _verify_single_manifest_entry(
             return _git_blob_sha1(os.fsencode(os.readlink(target))) == blob_hex
         except OSError:
             return False
-    if os.path.islink(target):
+    if not _is_contained_non_symlink(target, sidecar_dir.resolve()):
         return False
     return _git_file_blob_sha1(target) == blob_hex
 
@@ -378,6 +393,20 @@ def _collect_ignore_patterns(
     return patterns
 
 
+def _fnmatch_segments(path_parts: list[str], pat_parts: list[str]) -> bool:
+    """Match path parts segment-by-segment against pattern parts (supporting ``**``)."""
+    if not pat_parts:
+        return not path_parts
+    head, *rest_pat = pat_parts
+    if head == "**":
+        return _fnmatch_segments(path_parts, rest_pat) or (
+            bool(path_parts) and _fnmatch_segments(path_parts[1:], pat_parts)
+        )
+    if not path_parts:
+        return False
+    return fnmatch.fnmatch(path_parts[0], head) and _fnmatch_segments(path_parts[1:], rest_pat)
+
+
 def _matches_single_pattern(sub_rel: str, is_dir: bool, pattern: str) -> bool:
     """Match a gitignore-style pattern against a scope-relative POSIX path."""
     dir_only = pattern.endswith("/")
@@ -386,13 +415,16 @@ def _matches_single_pattern(sub_rel: str, is_dir: bool, pattern: str) -> bool:
         return False
     parts = sub_rel.split("/")
     check_parts = parts if is_dir else parts[:-1]
+    pat_parts = pat.split("/")
     if dir_only:
         if "/" in pat:
-            prefix = "/".join(check_parts)
-            return prefix == pat or prefix.startswith(pat + "/") or fnmatch.fnmatch(prefix, pat)
+            return any(
+                _fnmatch_segments(check_parts[:k], pat_parts)
+                for k in range(1, len(check_parts) + 1)
+            )
         return any(fnmatch.fnmatch(part, pat) for part in check_parts)
     if "/" in pat or pattern.startswith("/"):
-        return fnmatch.fnmatch(sub_rel, pat)
+        return _fnmatch_segments(parts, pat_parts)
     return any(fnmatch.fnmatch(part, pat) for part in parts)
 
 
@@ -422,24 +454,45 @@ def _is_extra_file(f_rel: str, patterns: list[tuple[str, str]], known_paths: set
     )
 
 
+def _filter_walk_dirnames(
+    sidecar_dir: Path,
+    dirpath: str,
+    dirnames: list[str],
+    patterns: list[tuple[str, str]],
+    known_paths: set[str],
+) -> tuple[list[str], bool]:
+    """Filter ``os.walk`` dirnames and flag any unignored untracked directory symlink."""
+    kept: list[str] = []
+    for dname in dirnames:
+        dpath = Path(dirpath) / dname
+        d_rel = dpath.relative_to(sidecar_dir).as_posix()
+        if dpath.is_symlink():
+            if _is_extra_file(d_rel, patterns, known_paths):
+                return [], True
+            continue
+        if dname not in {".git", "__pycache__"} and not _is_ignored_relpath(d_rel, True, patterns):
+            kept.append(dname)
+    return kept, False
+
+
 def _scan_declared_dir_extras(
     sidecar_dir: Path,
     scan_path: Path,
     patterns: list[tuple[str, str]],
     known_paths: set[str],
 ) -> bool:
-    """Walk one declared directory for unignored untracked files."""
+    """Walk one declared directory for unignored untracked files or symlinks."""
+    if scan_path.is_symlink():
+        return _is_extra_file(scan_path.relative_to(sidecar_dir).as_posix(), patterns, known_paths)
     if not scan_path.is_dir():
         return False
     for dirpath, dirnames, filenames in os.walk(scan_path):
-        dirnames[:] = [
-            dname
-            for dname in dirnames
-            if dname not in {".git", "__pycache__"}
-            and not _is_ignored_relpath(
-                (Path(dirpath) / dname).relative_to(sidecar_dir).as_posix(), True, patterns
-            )
-        ]
+        kept_dirs, found_symlink = _filter_walk_dirnames(
+            sidecar_dir, dirpath, dirnames, patterns, known_paths
+        )
+        if found_symlink:
+            return True
+        dirnames[:] = kept_dirs
         for fname in filenames:
             f_rel = (Path(dirpath) / fname).relative_to(sidecar_dir).as_posix()
             if _is_extra_file(f_rel, patterns, known_paths):
@@ -465,7 +518,7 @@ def _has_untracked_extras(
     if any(cwd_rel == d or cwd_rel.startswith(d + "/") for d in declared_dirs):
         return False
     return any(
-        entry.is_file(follow_symlinks=False)
+        (entry.is_file(follow_symlinks=False) or entry.is_symlink())
         and _is_extra_file(
             Path(entry.path).relative_to(sidecar_dir).as_posix(), patterns, known_paths
         )
@@ -489,8 +542,10 @@ def _capture_myxcel_provenance_stdlib(root: Path) -> str:
     manifest = data.get("tree_manifest")
     if not isinstance(manifest, dict):
         return "unknown"
+    manifest_ver = manifest.get("manifest_version")
     if (
-        manifest.get("manifest_version") != 1
+        isinstance(manifest_ver, bool)
+        or manifest_ver != 1
         or manifest.get("hash_algo") != "git-blob-sha1-nofilter"
         or manifest.get("commit") != sha
         or manifest.get("skipped")
@@ -501,6 +556,8 @@ def _capture_myxcel_provenance_stdlib(root: Path) -> str:
     if not isinstance(declared_dirs, list) or not isinstance(extra_excludes, list):
         return "unknown"
     if not all(isinstance(x, str) for x in (*declared_dirs, *extra_excludes)):
+        return "unknown"
+    if not all(_is_safe_declared_dir(d) for d in declared_dirs):
         return "unknown"
     parsed_files = _verify_manifest_files(
         sidecar_dir, manifest.get("files"), manifest.get("tree_id")

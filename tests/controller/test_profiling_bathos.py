@@ -373,3 +373,27 @@ def test_bathos_parity_live_integration(tmp_path):
     assert loaded[0]["ours_bundle_sha256"] == exported["ours_bundle_sha256"]
     assert loaded[0]["reference_bundle_sha256"] == exported["reference_bundle_sha256"]
     assert {c["side"] for c in loaded[0]["compared_calls"]} == {"ours", "reference"}
+
+    # Internal '..' in probe_id must sanitize cleanly for ParityStore
+    exported_dots = export_probe_cell_evidence(
+        store,
+        lambda v: v * 2.0,
+        lambda v: v + v,
+        record_id="xtrax-kernel-rec-dots",
+        cell_id="cell-sm89-f32",
+        probe_record=ProbeRecord(
+            probe_id="kernel..v2",
+            stage=1,
+            n_atoms=2,
+            platform="cpu",
+            device_kind="cpu",
+            x64_enabled=False,
+            jax_version="0.11.1",
+            jaxlib_version="0.11.1",
+            xla_flags="",
+            git_sha=sha,
+        ),
+        args=(ref,),
+    )
+    assert ".." not in exported_dots["run_id"]
+    assert exported_dots["run_id"] == "kernel_v2"

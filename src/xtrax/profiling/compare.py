@@ -711,17 +711,37 @@ def _check_non_degen_and_export(
     return None
 
 
+def _normalize_compile_cache_state(raw: object) -> str:
+    """Normalize ``compile_cache_state`` strings into canonical lowercase tokens."""
+    if raw is None:
+        return "unknown"
+    text = str(raw).strip().lower()
+    return text if text else "unknown"
+
+
 def _check_compile_cache_match(
     baseline: ProbeRecord,
     candidate: ProbeRecord,
     *,
     enforce_compile_cache_match: bool,
 ) -> str | None:
-    """Reject cross-cache-state laundering between baseline and candidate records."""
+    """Reject cross-cache-state laundering and unrecognized tokens between records."""
     if not enforce_compile_cache_match:
         return None
-    b_state = baseline.config.get("compile_cache_state")
-    c_state = candidate.config.get("compile_cache_state")
+    raw_b = baseline.config.get("compile_cache_state")
+    raw_c = candidate.config.get("compile_cache_state")
+    if raw_b is None and raw_c is None:
+        return None
+    known_states = ("cold", "warm_hit", "mixed", "unknown")
+    b_state = _normalize_compile_cache_state(raw_b) if raw_b is not None else None
+    c_state = _normalize_compile_cache_state(raw_c) if raw_c is not None else None
+    if (b_state is not None and b_state not in known_states) or (
+        c_state is not None and c_state not in known_states
+    ):
+        return (
+            "compile_cache_state_unrecognized_laundering_risk: "
+            f"baseline={raw_b!r}, candidate={raw_c!r}"
+        )
     if b_state is None or c_state is None:
         return None
     stratified = ("cold", "warm_hit", "mixed")
@@ -1213,9 +1233,9 @@ def _check_compile_blowup(
 
 
 def _is_unverified_compile_cache(candidate: ProbeRecord, cand_sec: float | None) -> bool:
-    """Return ``True`` when cache state is warm_hit or unknown with zero compile evidence."""
-    cand_state = candidate.config.get("compile_cache_state", "unknown")
-    if cand_state == "warm_hit":
+    """Return ``True`` when cache state is warm_hit, unrecognized, or unknown with zero compiles."""
+    cand_state = _normalize_compile_cache_state(candidate.config.get("compile_cache_state"))
+    if cand_state == "warm_hit" or cand_state not in ("cold", "mixed", "unknown"):
         return True
     if cand_state != "unknown":
         return False
@@ -1234,7 +1254,7 @@ def _evaluate_compile_budget(
     eff_exploratory: bool,
 ) -> tuple[VerdictStatus | None, bool, list[str]]:
     """Enforce active compile-time ceilings while blocking warm-cache laundering."""
-    if max_compile_seconds is None and not compile_time_history:
+    if max_compile_seconds is None and compile_time_history is None:
         return None, False, []
     cand_sec = _extract_cand_compile_seconds(candidate)
     if _is_unverified_compile_cache(candidate, cand_sec):
@@ -1500,6 +1520,30 @@ def _has_missing_vram_metrics(
     return b_has != c_has
 
 
+def _check_candidate_exploratory_dispatch(
+    candidate: ProbeRecord,
+    *,
+    max_compile_increase: float,
+) -> tuple[VerdictStatus, str] | None:
+    """Ensure exploratory mode never waives active steady-state candidate recompiles."""
+    if "n_compilations" in candidate.metrics:
+        cand_comp = float(candidate.metrics["n_compilations"])
+        if cand_comp < 0.0:
+            return (
+                VerdictStatus.REJECT_UNVERIFIABLE,
+                "candidate missing valid n_compilations >= 0.0",
+            )
+        if cand_comp > max_compile_increase:
+            return (
+                VerdictStatus.REJECT_DISPATCH,
+                f"candidate n_compilations={cand_comp:.4g} > "
+                f"max_compile_increase={max_compile_increase:.4g}",
+            )
+    if "n_executions" in candidate.metrics and float(candidate.metrics["n_executions"]) <= 0.0:
+        return VerdictStatus.REJECT_UNVERIFIABLE, "candidate missing valid n_executions > 0.0"
+    return None
+
+
 def _run_resource_gates(
     baseline: ProbeRecord,
     candidate: ProbeRecord,
@@ -1515,6 +1559,21 @@ def _run_resource_gates(
     """Enforce dispatch, compile, and VRAM budget gates before performance comparison."""
     advisory = False
     if eff_exploratory and _has_missing_dispatch_metrics(baseline, candidate):
+        cand_err = _check_candidate_exploratory_dispatch(
+            candidate, max_compile_increase=max_compile_increase
+        )
+        if cand_err is not None:
+            return (
+                _make_verdict(
+                    cand_err[0],
+                    baseline,
+                    candidate,
+                    primary_metric,
+                    [*reasons, cand_err[1]],
+                    metric_deltas,
+                ),
+                advisory,
+            )
         reasons.append("dispatch_metrics_absent_advisory")
         advisory = True
     else:
@@ -2145,11 +2204,26 @@ def _extract_pareto_objectives(
     return obj
 
 
+def _check_bundle_candidate_sha_unanimity(cells: Sequence[CellComparisonSpec]) -> str | None:
+    """Ensure all cells with concrete candidate git SHAs refer to the same base commit."""
+    commits = sorted(
+        {
+            c.candidate.git_sha.split("-", 1)[0]
+            for c in cells
+            if c.candidate.git_sha and c.candidate.git_sha != "unknown"
+        }
+    )
+    if len(commits) > 1:
+        return f"bundle_candidate_git_sha_mismatch: commits={commits}"
+    return None
+
+
 def _resolve_bundle_veto(
     cells: Sequence[CellComparisonSpec],
     cell_verdicts: dict[str, DeltaVerdict],
     vetoing_cells: tuple[str, ...],
     max_min_cells: int,
+    extra_unverifiable: str | None = None,
 ) -> tuple[VerdictStatus, tuple[str, ...], tuple[str, ...]]:
     """Select highest-priority blocking status and diagnostic reasons for vetoed bundles."""
     veto_statuses = {cell_verdicts[cid].status for cid in vetoing_cells}
@@ -2157,8 +2231,11 @@ def _resolve_bundle_veto(
     if len(cells) < max_min_cells:
         veto_statuses.add(VerdictStatus.REJECT_UNVERIFIABLE)
         reasons.append(f"bundle has {len(cells)} cell(s) < min_bundle_cells={max_min_cells}")
-        if not vetoing_cells:
-            vetoing_cells = tuple(c.cell_id for c in cells)
+    if extra_unverifiable is not None:
+        veto_statuses.add(VerdictStatus.REJECT_UNVERIFIABLE)
+        reasons.append(extra_unverifiable)
+    if (len(cells) < max_min_cells or extra_unverifiable is not None) and not vetoing_cells:
+        vetoing_cells = tuple(c.cell_id for c in cells)
     chosen = next(st for st in _BUNDLE_VETO_PRIORITY if st in veto_statuses)
     for cid in vetoing_cells:
         cv = cell_verdicts[cid]
@@ -2180,9 +2257,10 @@ def _resolve_bundle_status(
     winning_cells = tuple(
         c.cell_id for c in cells if cell_verdicts[c.cell_id].status is VerdictStatus.KEEP
     )
-    if vetoing_cells or len(cells) < max_min_cells:
+    sha_mismatch = _check_bundle_candidate_sha_unanimity(cells)
+    if vetoing_cells or len(cells) < max_min_cells or sha_mismatch is not None:
         chosen, eff_vetoes, reasons = _resolve_bundle_veto(
-            cells, cell_verdicts, vetoing_cells, max_min_cells
+            cells, cell_verdicts, vetoing_cells, max_min_cells, sha_mismatch
         )
         return chosen, eff_vetoes, winning_cells, reasons
 

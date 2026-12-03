@@ -707,3 +707,62 @@ class TestBundleParetoVeto:
         )
         assert adv_bundle.status is VerdictStatus.ADVISORY_ONLY
         assert adv_bundle.promotable is False
+
+    def test_exploratory_dispatch_laundering_and_bundle_sha_mismatch(self) -> None:
+        # 1. Exploratory never waives active candidate steady-recompiles without baseline metrics
+        bare_base = _bare_rec(git_sha=SHA_A)
+        cand_recompile = _rec(
+            git_sha=SHA_B,
+            metrics={"total_step_seconds": 0.5, "n_compilations": 2.0, "n_executions": 5.0},
+        )
+        disp_v = compare_probe_pair(
+            bare_base,
+            cand_recompile,
+            hold_fixed_config=(),
+            parity=ParityContract(exploratory=True),
+        )
+        assert disp_v.status is VerdictStatus.REJECT_DISPATCH
+
+        # 2. Non-canonical compile_cache_state fails closed on match & active budget
+        base_cold = _rec(git_sha=SHA_A, config={"compile_cache_state": "cold"})
+        cand_upper_warm = _rec(
+            git_sha=SHA_B,
+            metrics={"total_step_seconds": 0.5, "compile_seconds": 0.01},
+            config={"compile_cache_state": "WARM_HIT"},
+        )
+        assert (
+            compare_probe_pair(base_cold, cand_upper_warm, hold_fixed_config=()).status
+            is VerdictStatus.REJECT_UNVERIFIABLE
+        )
+        assert (
+            compare_probe_pair(
+                base_cold,
+                cand_upper_warm,
+                hold_fixed_config=(),
+                enforce_compile_cache_match=False,
+                compile_time_history=[],
+            ).status
+            is VerdictStatus.REJECT_UNVERIFIABLE
+        )
+
+        # 3. Cross-cell candidate SHA mismatch in bundle -> REJECT_UNVERIFIABLE
+        b1 = _rec(probe_id="c1", device_kind="h200", git_sha=SHA_A)
+        c1 = _rec(
+            probe_id="c1", device_kind="h200", git_sha=SHA_B, metrics={"total_step_seconds": 0.5}
+        )
+        b2 = _rec(probe_id="c2", device_kind="l40s", git_sha=SHA_A)
+        c2 = _rec(
+            probe_id="c2",
+            device_kind="l40s",
+            git_sha="c" * 40,
+            metrics={"total_step_seconds": 0.5},
+        )
+        mixed_bundle = compare_probe_bundle(
+            [
+                CellComparisonSpec(cell_id="c1", baseline=b1, candidate=c1),
+                CellComparisonSpec(cell_id="c2", baseline=b2, candidate=c2),
+            ]
+        )
+        assert mixed_bundle.status is VerdictStatus.REJECT_UNVERIFIABLE
+        assert mixed_bundle.promotable is False
+        assert any("bundle_candidate_git_sha_mismatch" in r for r in mixed_bundle.reasons)

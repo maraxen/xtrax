@@ -673,3 +673,15 @@ print(json.dumps({
     assert metrics["compile_cache_misses"] == 0.0
     assert math.isfinite(metrics["compile_time_saved_seconds"])
     assert math.isfinite(metrics["cache_retrieval_seconds"])
+
+
+def test_probe_unit_rejects_bool_integer_bounds():
+    for bad in (
+        {"n_steady": True},
+        {"n_wall": True},
+        {"max_n_wall": False},
+        {"max_inner_repeats": False},
+        {"inner_repeats": True},
+    ):
+        with pytest.raises(ValueError):
+            probe_unit(lambda x: x, (1.0,), **bad)
