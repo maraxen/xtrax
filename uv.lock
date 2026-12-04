@@ -163,7 +163,7 @@ wheels = [
 
 [[package]]
 name = "bathos"
-version = "0.13.0a7"
+version = "0.19.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cisternal" },
@@ -171,16 +171,18 @@ dependencies = [
     { name = "duckdb" },
     { name = "fastmcp", version = "4.0.11", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.15'" },
     { name = "fastmcp", version = "4.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.15'" },
+    { name = "numpy" },
     { name = "pyarrow" },
     { name = "pydantic" },
     { name = "pytz" },
     { name = "rich" },
     { name = "toml" },
     { name = "tomlkit" },
+    { name = "zstandard" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/4e/cd/8a167ff025dce4ae6b454f10b8b23090b3682b58788197b569c125135a7a/bathos-0.13.0a7.tar.gz", hash = "sha256:10cf9e0bf746b52b06f426cb9e0b0db93ba1e00bf318686ee5dabb7dff2de45c", size = 2427293, upload-time = "2026-10-23T16:30:30.916Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/21/e2/e309b158a95736bed8ab53ab4dab25a91af1201b9014078db2bc08be3141/bathos-0.19.0.tar.gz", hash = "sha256:912c004eee43ee37391860fca285750ae20b3ed1bfb8f35dba063d2b1fd19b1d", size = 4974136, upload-time = "2026-12-04T16:56:29.18Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8d/b6/25816ae68288225e4ae998f6617d3a313c875b2c5591f29b44353036456e/bathos-0.13.0a7-py3-none-any.whl", hash = "sha256:0e6d7da7a6db413c16332cbcfd4a59357bb7ef72f1d9ae2ad14c273d501e6264", size = 816768, upload-time = "2026-10-23T16:30:29.395Z" },
+    { url = "https://files.pythonhosted.org/packages/8c/4d/24400b1de7ac3ba48e3b4f920a0138f2ba292d9f784271fabdd96fcdefb7/bathos-0.19.0-py3-none-any.whl", hash = "sha256:b1f807c7bcbbce5feb77320ad5d25ed507eca20ea8edcb39e8b82094bb06f6e8", size = 1986962, upload-time = "2026-12-04T16:56:27.281Z" },
 ]
 
 [[package]]
@@ -4468,7 +4470,7 @@ requires-dist = [
     { name = "absl-py", marker = "extra == 'data'", specifier = ">=2.0.0" },
     { name = "altair", marker = "extra == 'eda-all'", specifier = ">=5.0.0" },
     { name = "altair", marker = "extra == 'eda-viz'", specifier = ">=5.0.0" },
-    { name = "bathos", marker = "extra == 'controller'", specifier = ">=0.13.0a7,<0.14" },
+    { name = "bathos", marker = "extra == 'controller'", specifier = ">=0.19.0,<0.20" },
     { name = "beartype", marker = "extra == 'all'", specifier = ">=0.18.0" },
     { name = "beartype", marker = "extra == 'dev'", specifier = ">=0.18.0" },
     { name = "chex", marker = "extra == 'all'", specifier = ">=0.1.86" },
