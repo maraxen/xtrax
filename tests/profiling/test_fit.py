@@ -2,9 +2,17 @@
 
 import jax
 import jax.numpy as jnp
+import pytest
 
 import xtrax.profiling.fit as fit_mod
-from xtrax.profiling.fit import FitCheck, fit_precheck
+from xtrax.profiling import MemoryCeilingReport as ExportedMemoryCeilingReport
+from xtrax.profiling import probe_aot_memory_ceiling as exported_probe_aot_memory_ceiling
+from xtrax.profiling.fit import (
+    FitCheck,
+    MemoryCeilingReport,
+    fit_precheck,
+    probe_aot_memory_ceiling,
+)
 
 
 def _tanh(x):
@@ -112,3 +120,238 @@ def test_memory_analysis_sums_argument_output_and_temp():
             return _Analysis()
 
     assert fit_mod._required_bytes(_Compiled()) == (60, "")
+
+
+def test_probe_aot_memory_ceiling_exports_match():
+    assert ExportedMemoryCeilingReport is MemoryCeilingReport
+    assert exported_probe_aot_memory_ceiling is probe_aot_memory_ceiling
+
+
+def test_probe_aot_memory_ceiling_passes_at_l_max_without_allocating():
+    huge = jax.ShapeDtypeStruct((2**20, 2**10), jnp.float32)  # 4 GiB abstract tensor
+    report = probe_aot_memory_ceiling(
+        _tanh,
+        (huge,),
+        vram_bytes=2**40,
+        ceiling_fraction=0.85,
+        l_max=2048,
+    )
+    assert isinstance(report, MemoryCeilingReport)
+    assert report.status == "pass"
+    assert report.passed is True
+    assert report.l_max == 2048
+    assert report.device_vram_bytes == 2**40
+    assert report.ceiling_fraction == pytest.approx(0.85)
+    assert report.ceiling_bytes == int(2**40 * 0.85)
+    assert report.estimated_peak_bytes is not None
+    assert report.estimated_peak_bytes >= 2**20 * 2**10 * 4
+    assert report.argument_bytes is not None
+    assert report.output_bytes is not None
+    assert report.temp_bytes is not None
+    assert report.alias_bytes is not None
+    assert report.generated_code_bytes is not None
+    assert report.utilization_fraction is not None
+    assert 0.0 < report.utilization_fraction <= 0.85
+    assert "l_max=2048" in report.reason
+
+
+def test_probe_aot_memory_ceiling_exceeds_ceiling_fails_closed():
+    report = probe_aot_memory_ceiling(
+        _tanh,
+        (jax.ShapeDtypeStruct((64, 128), jnp.float32),),
+        vram_bytes=1024,
+        ceiling_fraction=0.85,
+    )
+    assert report.status == "exceeds_ceiling"
+    assert report.passed is False
+    assert report.ceiling_bytes == 870
+    assert report.estimated_peak_bytes is not None
+    assert report.estimated_peak_bytes > report.ceiling_bytes
+    assert report.utilization_fraction is not None
+    assert report.utilization_fraction > 0.85
+
+
+def test_probe_aot_memory_ceiling_unknown_limit_skips_compile():
+    traced = []
+
+    def records_trace(x):
+        traced.append(1)
+        return x
+
+    class _CpuDevice:
+        platform = "cpu"
+
+        def memory_stats(self):
+            return None
+
+    report = probe_aot_memory_ceiling(
+        records_trace,
+        (jax.ShapeDtypeStruct((4,), jnp.float32),),
+        device=_CpuDevice(),
+    )
+    assert traced == []
+    assert report.status == "unknown_limit"
+    assert report.passed is False
+    assert report.device_vram_bytes is None
+    assert report.ceiling_bytes is None
+    assert report.estimated_peak_bytes is None
+    assert "compile skipped" in report.reason
+
+
+def test_probe_aot_memory_ceiling_prefers_gpu_device_when_device_omitted(monkeypatch):
+    class _GpuDevice:
+        platform = "gpu"
+
+        def memory_stats(self):
+            return {"bytes_limit": 24 * 1024**3}
+
+    class _CpuDevice:
+        platform = "cpu"
+
+        def memory_stats(self):
+            return None
+
+    def _fake_devices(backend=None):
+        if backend == "gpu":
+            return [_GpuDevice()]
+        return [_CpuDevice()]
+
+    monkeypatch.setattr(jax, "devices", _fake_devices)
+    report = probe_aot_memory_ceiling(
+        _tanh,
+        (jax.ShapeDtypeStruct((32, 32), jnp.float32),),
+    )
+    assert report.status == "pass"
+    assert report.passed is True
+    assert report.device_vram_bytes == 24 * 1024**3
+
+
+def test_probe_aot_memory_ceiling_compile_failed_is_fail_closed():
+    def not_jittable(x):
+        return float(x)
+
+    report = probe_aot_memory_ceiling(
+        not_jittable,
+        (jax.ShapeDtypeStruct((4,), jnp.float32),),
+        vram_bytes=2**30,
+    )
+    assert report.status == "compile_failed"
+    assert report.passed is False
+    assert report.device_vram_bytes == 2**30
+    assert report.ceiling_bytes == int(2**30 * 0.85)
+    assert report.estimated_peak_bytes is None
+    assert "compile failed" in report.reason.lower()
+
+
+def test_probe_aot_memory_ceiling_memory_analysis_peak_and_fallback(monkeypatch):
+    class _PeakAnalysis:
+        argument_size_in_bytes = 100
+        output_size_in_bytes = 100
+        temp_size_in_bytes = 100
+        alias_size_in_bytes = 20
+        generated_code_size_in_bytes = 16
+        peak_memory_in_bytes = 210
+
+    class _FallbackAnalysis:
+        argument_size_in_bytes = 100
+        output_size_in_bytes = 100
+        temp_size_in_bytes = 80
+        alias_size_in_bytes = 30
+        generated_code_size_in_bytes = 8
+        peak_memory_in_bytes = 0
+
+    class _MissingAnalysis:
+        argument_size_in_bytes = 100
+        peak_memory_in_bytes = None
+
+    class _FakeCompiled:
+        def __init__(self, analysis_obj):
+            self._analysis = analysis_obj
+
+        def memory_analysis(self):
+            return self._analysis
+
+    class _FakeLowered:
+        def __init__(self, analysis_obj):
+            self._analysis = analysis_obj
+
+        def compile(self):
+            return _FakeCompiled(self._analysis)
+
+    class _FakeJit:
+        def __init__(self, analysis_obj):
+            self._analysis = analysis_obj
+
+        def lower(self, *args, **kwargs):
+            return _FakeLowered(self._analysis)
+
+    monkeypatch.setattr(jax, "jit", lambda fn: _FakeJit(_PeakAnalysis()))
+    peak_report = probe_aot_memory_ceiling(
+        _tanh, (jax.ShapeDtypeStruct((4,), jnp.float32),), vram_bytes=1000
+    )
+    assert peak_report.status == "pass"
+    assert peak_report.estimated_peak_bytes == 210
+    assert peak_report.generated_code_bytes == 16
+
+    monkeypatch.setattr(jax, "jit", lambda fn: _FakeJit(_FallbackAnalysis()))
+    fb_report = probe_aot_memory_ceiling(
+        _tanh, (jax.ShapeDtypeStruct((4,), jnp.float32),), vram_bytes=1000
+    )
+    assert fb_report.status == "pass"
+    assert fb_report.estimated_peak_bytes == 250  # 100 + 100 + 80 - 30
+
+    monkeypatch.setattr(jax, "jit", lambda fn: _FakeJit(_MissingAnalysis()))
+    missing_report = probe_aot_memory_ceiling(
+        _tanh, (jax.ShapeDtypeStruct((4,), jnp.float32),), vram_bytes=1000
+    )
+    assert missing_report.status == "analysis_unavailable"
+    assert missing_report.passed is False
+    assert missing_report.argument_bytes == 100
+    assert missing_report.estimated_peak_bytes is None
+
+    monkeypatch.setattr(jax, "jit", lambda fn: _FakeJit(None))
+    none_report = probe_aot_memory_ceiling(
+        _tanh, (jax.ShapeDtypeStruct((4,), jnp.float32),), vram_bytes=1000
+    )
+    assert none_report.status == "analysis_unavailable"
+    assert none_report.passed is False
+
+
+def test_probe_aot_memory_ceiling_abstract_kwargs_and_bounds():
+    def _add(*, a, b):
+        return a + b
+
+    report = probe_aot_memory_ceiling(
+        _add,
+        (),
+        abstract_kwargs={
+            "a": jax.ShapeDtypeStruct((8, 8), jnp.float32),
+            "b": jax.ShapeDtypeStruct((8, 8), jnp.float32),
+        },
+        vram_bytes=10**9,
+    )
+    assert report.passed is True
+
+    arg = (jax.ShapeDtypeStruct((4,), jnp.float32),)
+    for bad_fraction in (0.0, -0.5, 1.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="ceiling_fraction"):
+            probe_aot_memory_ceiling(_tanh, arg, vram_bytes=1024, ceiling_fraction=bad_fraction)
+    for bad_vram in (0, -100):
+        with pytest.raises(ValueError, match="vram_bytes"):
+            probe_aot_memory_ceiling(_tanh, arg, vram_bytes=bad_vram)
+    for bad_l_max in (0, -1):
+        with pytest.raises(ValueError, match="l_max"):
+            probe_aot_memory_ceiling(_tanh, arg, vram_bytes=1024, l_max=bad_l_max)
+
+    # Under pytest's jaxtyping/beartype hook, bool/float args fail typecheck
+    # (TypeCheckError subclasses TypeError); without the hook, ValueError fires.
+    with pytest.raises((ValueError, TypeError)):
+        probe_aot_memory_ceiling(_tanh, arg, vram_bytes=1024, ceiling_fraction=True)  # type: ignore[arg-type]
+    with pytest.raises((ValueError, TypeError)):
+        probe_aot_memory_ceiling(_tanh, arg, vram_bytes=True)
+    with pytest.raises((ValueError, TypeError)):
+        probe_aot_memory_ceiling(_tanh, arg, vram_bytes=1.5)  # type: ignore[arg-type]
+    with pytest.raises((ValueError, TypeError)):
+        probe_aot_memory_ceiling(_tanh, arg, vram_bytes=1024, l_max=True)
+    with pytest.raises((ValueError, TypeError)):
+        probe_aot_memory_ceiling(_tanh, arg, vram_bytes=1024, l_max=2.5)  # type: ignore[arg-type]
