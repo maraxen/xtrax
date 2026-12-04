@@ -68,6 +68,15 @@ class ChunkedMap:
 
     batch_size: int
 
+    def __post_init__(self) -> None:
+        if isinstance(self.batch_size, bool) or not isinstance(self.batch_size, int):
+            raise TypeError(
+                "ChunkedMap.batch_size must be a positive int, "
+                f"got {type(self.batch_size).__name__}"
+            )
+        if self.batch_size <= 0:
+            raise ValueError(f"ChunkedMap.batch_size must be a positive int, got {self.batch_size}")
+
 
 @dataclass(frozen=True)
 class Scan:

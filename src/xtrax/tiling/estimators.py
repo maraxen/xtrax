@@ -25,6 +25,7 @@ by the plan's live tile counts.
 Spec: .praxia/docs/specs/260706_joint-budget-batch-planner.md
 """
 
+import math
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -106,7 +107,45 @@ def lowered_memory_estimate(fn: Callable[..., Any], *abstract_args: Any) -> int:
             "backend returned no usable memory_analysis() for this computation; "
             "provide a hand-written MemoryBudget.estimate instead."
         )
-    return int(sum(size for size in sizes if size is not None))
+    total = int(sum(size for size in sizes if size is not None))
+    if total <= 0:
+        has_positive_arg = any(
+            getattr(leaf, "shape", None) is not None and math.prod(leaf.shape) > 0
+            for leaf in jax.tree_util.tree_leaves(abstract_args)
+        )
+        if has_positive_arg:
+            raise RuntimeError(
+                "backend reported 0 bytes for computation with non-empty inputs; "
+                "provide a hand-written MemoryBudget.estimate instead."
+            )
+    return total
+
+
+def _validate_theoretical_inputs(
+    bytes_per_element: int | float,
+    dtype_bytes: int,
+    activation_multiplier: int | float,
+) -> None:
+    """Validate scalar parameters for ``estimate_memory_theoretical``."""
+    if isinstance(bytes_per_element, bool) or not isinstance(bytes_per_element, (int, float)):
+        raise TypeError(
+            f"bytes_per_element must be a real number, got {type(bytes_per_element).__name__}"
+        )
+    if bytes_per_element < 0:
+        raise ValueError(f"bytes_per_element must be >= 0, got {bytes_per_element}")
+    if isinstance(dtype_bytes, bool) or not isinstance(dtype_bytes, int):
+        raise TypeError(f"dtype_bytes must be an int, got {type(dtype_bytes).__name__}")
+    if dtype_bytes <= 0:
+        raise ValueError(f"dtype_bytes must be positive, got {dtype_bytes}")
+    if isinstance(activation_multiplier, bool) or not isinstance(
+        activation_multiplier, (int, float)
+    ):
+        raise TypeError(
+            "activation_multiplier must be a real number, "
+            f"got {type(activation_multiplier).__name__}"
+        )
+    if activation_multiplier < 0:
+        raise ValueError(f"activation_multiplier must be >= 0, got {activation_multiplier}")
 
 
 def estimate_memory_theoretical(
@@ -154,25 +193,7 @@ def estimate_memory_theoretical(
             ``dtype_bytes`` is not positive, or if ``activation_multiplier``
             is negative.
     """
-    if isinstance(bytes_per_element, bool) or not isinstance(bytes_per_element, (int, float)):
-        raise TypeError(
-            f"bytes_per_element must be a real number, got {type(bytes_per_element).__name__}"
-        )
-    if bytes_per_element < 0:
-        raise ValueError(f"bytes_per_element must be >= 0, got {bytes_per_element}")
-    if isinstance(dtype_bytes, bool) or not isinstance(dtype_bytes, int):
-        raise TypeError(f"dtype_bytes must be an int, got {type(dtype_bytes).__name__}")
-    if dtype_bytes <= 0:
-        raise ValueError(f"dtype_bytes must be positive, got {dtype_bytes}")
-    if isinstance(activation_multiplier, bool) or not isinstance(
-        activation_multiplier, (int, float)
-    ):
-        raise TypeError(
-            "activation_multiplier must be a real number, "
-            f"got {type(activation_multiplier).__name__}"
-        )
-    if activation_multiplier < 0:
-        raise ValueError(f"activation_multiplier must be >= 0, got {activation_multiplier}")
+    _validate_theoretical_inputs(bytes_per_element, dtype_bytes, activation_multiplier)
 
     product = 1
     for name, extent in extents.items():
@@ -181,4 +202,6 @@ def estimate_memory_theoretical(
         if extent < 0:
             raise ValueError(f"extent for {name!r} must be >= 0, got {extent}")
         product *= extent
+    if product > 0 and bytes_per_element > 0 and activation_multiplier > 0:
+        return max(1, int(product * bytes_per_element * dtype_bytes * activation_multiplier))
     return int(product * bytes_per_element * dtype_bytes * activation_multiplier)

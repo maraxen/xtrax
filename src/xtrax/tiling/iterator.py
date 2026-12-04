@@ -132,6 +132,15 @@ class ChunkedMapIterator(Struct):
 
     tile: int = field(static=True)
 
+    def __check_init__(self) -> None:
+        """Validate that tile is a positive non-bool integer."""
+        if isinstance(self.tile, bool) or not isinstance(self.tile, int):
+            raise TypeError(
+                f"ChunkedMapIterator.tile must be a positive int, got {type(self.tile).__name__}"
+            )
+        if self.tile <= 0:
+            raise ValueError(f"ChunkedMapIterator.tile must be a positive int, got {self.tile}")
+
     def __call__(
         self,
         fn: Any,

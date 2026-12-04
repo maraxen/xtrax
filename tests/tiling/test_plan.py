@@ -799,3 +799,31 @@ class TestVaryingInputs:
         with pytest.raises(ValueError, match="unknown axis 'batch'") as exc:
             declare_varying_inputs((), {"batch": ("x",)}, input_names=())
         assert "(none)" in str(exc.value)
+
+
+class TestAxisSpecSizingAndPlanAxisNonZero:
+    """AxisSpec sizing validation, unsized sentinel, and plan_axis non-zero pricing."""
+
+    def test_axis_spec_is_unsized_and_rejects_negative_or_bool(self) -> None:
+        assert AxisSpec(name="b", cardinality=8, default_batch_size=0).is_unsized is True
+        assert AxisSpec(name="b", cardinality=8, default_batch_size=4).is_unsized is False
+
+        with pytest.raises(ValueError, match="default_batch_size"):
+            AxisSpec(name="b", cardinality=8, default_batch_size=-1)
+        with pytest.raises(ValueError, match="cardinality"):
+            AxisSpec(name="b", cardinality=-1, default_batch_size=4)
+        with pytest.raises(TypeError, match="default_batch_size"):
+            AxisSpec(name="b", cardinality=8, default_batch_size=False)
+
+    def test_unsized_axis_plans_vmap_and_never_raises_zero_division(self) -> None:
+        spec = AxisSpec(name="b", cardinality=16, default_batch_size=0)
+        decision = BatchPlanner().plan([spec]).decisions[0]
+        assert isinstance(decision.strategy, Vmap)
+        assert decision.batch_size == 16
+
+    def test_plan_axis_positive_estimate_never_prices_live_tile_at_zero(self) -> None:
+        from xtrax.tiling.plan import plan_axis
+
+        spec = AxisSpec(name="b", cardinality=4, default_batch_size=2)
+        strategy = plan_axis(spec, estimate=1, budget=4)
+        assert isinstance(strategy, Vmap)

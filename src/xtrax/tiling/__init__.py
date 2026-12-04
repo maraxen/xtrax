@@ -53,6 +53,15 @@ from xtrax.tiling.estimators import (
     lowered_memory_estimate,
 )
 from xtrax.tiling.grid import make_2d_grid_specs
+from xtrax.tiling.op_memory import (
+    OpMemoryEstimator,
+    PallasGridMemorySpec,
+    estimate_pallas_grid_memory,
+    get_op_memory_estimator,
+    register_op_memory_estimator,
+    resolve_op_memory_bytes,
+    unregister_op_memory_estimator,
+)
 from xtrax.tiling.plan import (
     AxisDecision,
     AxisSpec,
@@ -117,6 +126,13 @@ __all__ = [
     "lowered_memory_estimate",
     "make_2d_grid_specs",
     "estimate_memory_theoretical",
+    "OpMemoryEstimator",
+    "PallasGridMemorySpec",
+    "estimate_pallas_grid_memory",
+    "get_op_memory_estimator",
+    "register_op_memory_estimator",
+    "resolve_op_memory_bytes",
+    "unregister_op_memory_estimator",
     "plan_axis",
     "VmapIterator",
     "ChunkedMapIterator",
