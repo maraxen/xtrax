@@ -36,6 +36,11 @@ from xtrax.testing.lanes import (
     teacher_forced_lane,
 )
 from xtrax.testing.randomness import InjectedSource, order_from_randn
+from xtrax.testing.resume_harness import (
+    PerturbedResumeResult,
+    assert_topology_mismatch_rejected,
+    verify_perturbed_reinit_resume,
+)
 from xtrax.testing.triton_lowering import (
     TritonLoweringError,
     TritonLoweringResult,
@@ -50,6 +55,7 @@ __all__ = [
     "KnobCoverage",
     "NegativeControl",
     "NegativeControlError",
+    "PerturbedResumeResult",
     "Scorer",
     "SelfParityError",
     "StepDistribution",
@@ -59,6 +65,7 @@ __all__ = [
     "TritonLoweringResult",
     "align_logits",
     "assert_distinct_callables",
+    "assert_topology_mismatch_rejected",
     "build_dynamical_probe_payload",
     "build_structural_probe_payload",
     "collapsed_sampler_lane",
@@ -70,5 +77,6 @@ __all__ = [
     "require_negative_control",
     "teacher_forced_lane",
     "verify_dynamical_drift",
+    "verify_perturbed_reinit_resume",
     "verify_triton_lowering",
 ]

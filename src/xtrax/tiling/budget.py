@@ -14,6 +14,7 @@ fit raises BudgetInfeasibleError.
 Spec: .praxia/docs/specs/260706_joint-budget-batch-planner.md
 """
 
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -32,25 +33,40 @@ class BudgetInfeasibleError(Exception):
     """
 
 
-def _default_budget_estimator(decisions: Sequence["AxisDecision"]) -> int:
-    """Default memory estimator summing per-axis memory usage scaled by sparsity."""
+def _estimate_decision_bytes(
+    decision: "AxisDecision",
+    decisions: Sequence["AxisDecision"],
+) -> int:
+    """Estimate memory contribution in bytes for one axis decision."""
+    from xtrax.tiling.op_memory import resolve_op_memory_bytes
     from xtrax.tiling.strategy import ChunkedMap
 
-    total = 0
-    for d in decisions:
-        spec = d.spec
-        element_bytes = spec.element_input_bytes or 1
-        effective_density: float = 1.0
-        sp = getattr(spec, "sparsity", None)
-        if sp is not None:
-            effective_density = float(sp.density) if hasattr(sp, "density") else float(sp)
+    spec = decision.spec
+    hook = getattr(spec, "op_memory_hook", None)
+    if hook is not None:
+        op_bytes = resolve_op_memory_bytes(hook, spec, decisions)
+        if op_bytes is not None:
+            return op_bytes
 
-        if isinstance(d.strategy, ChunkedMap):
-            batch_count = d.strategy.batch_size
-        else:
-            batch_count = spec.cardinality
-        total += int(batch_count * element_bytes * effective_density)
-    return total
+    element_bytes = spec.element_input_bytes or 1
+    sp = getattr(spec, "sparsity", None)
+    effective_density = (
+        1.0 if sp is None else (float(sp.density) if hasattr(sp, "density") else float(sp))
+    )
+    batch_count = (
+        decision.strategy.batch_size
+        if isinstance(decision.strategy, ChunkedMap)
+        else spec.cardinality
+    )
+    raw = batch_count * element_bytes * effective_density
+    if isinstance(decision.strategy, ChunkedMap) or batch_count > 0:
+        return max(1, math.ceil(raw))
+    return 0
+
+
+def _default_budget_estimator(decisions: Sequence["AxisDecision"]) -> int:
+    """Default memory estimator summing per-axis memory usage scaled by sparsity."""
+    return sum(_estimate_decision_bytes(d, decisions) for d in decisions)
 
 
 @dataclass(frozen=True)

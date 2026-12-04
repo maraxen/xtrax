@@ -228,6 +228,10 @@ class Op:
         context is used instead, and a bound op whose selection differs from the
         compile's gets a warning on its plan row.
 
+    memory_estimate : Callable[..., int] or None
+        Optional per-op memory estimator callable (e.g. Pallas grid/block
+        memory hook) consumed by ``xtrax.tiling`` planning.
+
     Notes
     -----
     An op is immutable and hashed by identity. :meth:`with_context` returns a new
@@ -242,6 +246,7 @@ class Op:
         vjp_kernels: Mapping[str, VjpKernel],
         name: str,
         context: Context | None = None,
+        memory_estimate: Callable[..., int] | None = None,
     ) -> None:
         """Store the pair and the per-backend implementations.
 
@@ -257,17 +262,24 @@ class Op:
             Name used in errors.
         context : Context or None
             Context to select against. ``None`` is the default ``Context()``.
+        memory_estimate : Callable[..., int] or None
+            Optional per-op memory estimator callable.
 
         Returns
         -------
         None
         """
+        if memory_estimate is not None and not callable(memory_estimate):
+            raise TypeError(
+                f"Op memory_estimate must be callable or None, got {type(memory_estimate).__name__}"
+            )
         self.reference = reference
         self.kernels = dict(kernels)
         self.vjp_kernels = dict(vjp_kernels)
         self.name = name
         self.context = Context() if context is None else context
         self.bound = context is not None
+        self.memory_estimate = memory_estimate
         self._built: dict[tuple[str, str], Callable[..., Any]] = {}
         # updated=(): copying reference.__dict__ would overwrite these fields when the
         # reference is itself an Op.
@@ -311,7 +323,14 @@ class Op:
             An op with the same reference, kernels, vjp kernels and name,
             bound to ``ctx``.
         """
-        return Op(self.reference, self.kernels, self.vjp_kernels, self.name, ctx)
+        return Op(
+            self.reference,
+            self.kernels,
+            self.vjp_kernels,
+            self.name,
+            ctx,
+            memory_estimate=self.memory_estimate,
+        )
 
     def select(self, ctx: Context | None = None) -> OpSelection:
         """Apply the selection rules to ``ctx``.
@@ -658,6 +677,7 @@ def op(
     vjp_kernels: Mapping[str, VjpKernel] | None = None,
     name: str | None = None,
     context: Context | None = None,
+    memory_estimate: Callable[..., int] | None = None,
 ) -> Op:
     """Pair a plain-JAX reference with per-backend kernels.
 
@@ -689,6 +709,9 @@ def op(
         Convenience for ``op(...).with_context(context)``. ``None`` leaves the op
         unbound, so it selects against the default ``Context()`` and runs the
         reference.
+    memory_estimate : Callable[..., int] or None
+        Optional per-op memory estimator callable (e.g. Pallas grid/block
+        memory hook) stored on the returned ``Op``.
 
     Returns
     -------
@@ -696,4 +719,11 @@ def op(
         Callable with the reference's signature.
     """
     label = name if name is not None else getattr(reference, "__name__", "op")
-    return Op(reference, kernels or {}, vjp_kernels or {}, label, context)
+    return Op(
+        reference,
+        kernels or {},
+        vjp_kernels or {},
+        label,
+        context,
+        memory_estimate=memory_estimate,
+    )

@@ -12,6 +12,7 @@ from xtrax.checkpoint.orbax import (
     load_checkpoint,
     save_checkpoint,
 )
+from xtrax.checkpoint.topology import TOPOLOGY_SIDECAR_NAME, CheckpointTopologyError
 from xtrax.training.types import ResumableState
 
 
@@ -259,3 +260,120 @@ def test_checkpoint_written_by_legacy_item_handlers_api_still_loads(
     assert int(loaded.step) == int(dummy_state.step)
     assert jnp.array_equal(loaded.model.weights, dummy_state.model.weights)
     assert jnp.array_equal(loaded.key, dummy_state.key)
+
+
+def test_save_checkpoint_persists_topology_sidecar_at_chunk_zero(tmp_checkpoint_dir, dummy_state):
+    manager = get_checkpoint_manager(tmp_checkpoint_dir)
+    topo = {"masks": [True, False, True], "bucket_shapes": {"seq": 16}}
+    save_checkpoint(
+        manager,
+        dummy_state,
+        step=0,
+        topology_metadata=topo,
+        persist_topology=True,
+        chunk_index=0,
+    )
+    sidecar = tmp_checkpoint_dir / TOPOLOGY_SIDECAR_NAME
+    assert sidecar.exists()
+
+    loaded = load_checkpoint(
+        manager,
+        dummy_state,
+        step=0,
+        expected_topology=topo,
+        require_topology=True,
+    )
+    assert int(loaded.step) == int(dummy_state.step)
+
+
+def test_save_checkpoint_chunk_gt_zero_validates_against_chunk_zero(
+    tmp_checkpoint_dir, dummy_state
+):
+    manager = get_checkpoint_manager(tmp_checkpoint_dir)
+    topo = {"active_regions": [0, 2], "bucket_shapes": [16, 32]}
+    save_checkpoint(
+        manager,
+        dummy_state,
+        step=0,
+        topology_metadata=topo,
+        persist_topology=True,
+        chunk_index=0,
+    )
+    save_checkpoint(
+        manager,
+        dummy_state,
+        step=1,
+        topology_metadata=topo,
+        persist_topology=True,
+        chunk_index=1,
+    )
+
+    with pytest.raises(CheckpointTopologyError) as exc_info:
+        save_checkpoint(
+            manager,
+            dummy_state,
+            step=2,
+            topology_metadata={"active_regions": [0, 3], "bucket_shapes": [16, 32]},
+            persist_topology=True,
+            chunk_index=2,
+        )
+    assert exc_info.value.topology_mismatches
+
+
+def test_save_checkpoint_rejects_invalid_chunk_index(tmp_checkpoint_dir, dummy_state):
+    manager = get_checkpoint_manager(tmp_checkpoint_dir)
+    with pytest.raises(ValueError, match="chunk_index must be >= 0"):
+        save_checkpoint(manager, dummy_state, step=0, persist_topology=True, chunk_index=-1)
+    with pytest.raises(TypeError, match="chunk_index must be an int"):
+        save_checkpoint(manager, dummy_state, step=0, persist_topology=True, chunk_index=True)
+
+
+def test_load_checkpoint_require_topology_rejects_legacy_without_sidecar(
+    tmp_checkpoint_dir, dummy_state
+):
+    manager = get_checkpoint_manager(tmp_checkpoint_dir)
+    save_checkpoint(manager, dummy_state, step=0)
+    assert not (tmp_checkpoint_dir / TOPOLOGY_SIDECAR_NAME).exists()
+
+    loaded = load_checkpoint(manager, dummy_state, step=0, require_topology=False)
+    assert int(loaded.step) == 42
+
+    with pytest.raises(CheckpointTopologyError, match="sidecar missing"):
+        load_checkpoint(manager, dummy_state, step=0, require_topology=True)
+
+
+def test_load_checkpoint_meta_tree_rejects_shape_and_dtype_mismatch_and_skips_scalars(
+    tmp_checkpoint_dir,
+):
+    manager = get_checkpoint_manager(tmp_checkpoint_dir)
+    state = ResumableState(
+        step=jnp.int32(3),
+        key=jnp.ones((2,), dtype=jnp.uint32),
+        model={"w": jnp.ones((3, 2), dtype=jnp.float32), "tag": "alpha", "count": 7},
+        opt_state={},
+    )
+    save_checkpoint(manager, state, step=0)
+
+    loaded = load_checkpoint(manager, state, step=0)
+    assert loaded.model["tag"] == "alpha"
+    assert loaded.model["count"] == 7
+
+    wrong_shape = ResumableState(
+        step=jnp.int32(3),
+        key=jnp.ones((2,), dtype=jnp.uint32),
+        model={"w": jnp.ones((3, 4), dtype=jnp.float32), "tag": "alpha", "count": 7},
+        opt_state={},
+    )
+    with pytest.raises(CheckpointTopologyError) as shape_err:
+        load_checkpoint(manager, wrong_shape, step=0)
+    assert shape_err.value.shape_mismatches
+
+    wrong_dtype = ResumableState(
+        step=jnp.int32(3),
+        key=jnp.ones((2,), dtype=jnp.uint32),
+        model={"w": jnp.ones((3, 2), dtype=jnp.float16), "tag": "alpha", "count": 7},
+        opt_state={},
+    )
+    with pytest.raises(CheckpointTopologyError) as dtype_err:
+        load_checkpoint(manager, wrong_dtype, step=0)
+    assert dtype_err.value.dtype_mismatches

@@ -58,6 +58,78 @@ def _memory_estimator_device_limit() -> int:
         return DEFAULT_DEVICE_MEMORY_BYTES
 
 
+def _validate_non_negative_int(axis_name: str, field_name: str, value: Any) -> None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(
+            f"AxisSpec(name={axis_name!r}): {field_name} must be an int, "
+            f"got {type(value).__name__}."
+        )
+    if value < 0:
+        raise ValueError(f"AxisSpec(name={axis_name!r}): {field_name} must be >= 0, got {value!r}.")
+
+
+def _validate_positive_int(axis_name: str, field_name: str, value: Any) -> None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(
+            f"AxisSpec(name={axis_name!r}): {field_name} must be an int, "
+            f"got {type(value).__name__}."
+        )
+    if value < 1:
+        raise ValueError(f"AxisSpec(name={axis_name!r}): {field_name} must be >= 1, got {value!r}.")
+
+
+def _validate_sparsity(axis_name: str, sparsity: Any) -> None:
+    if sparsity is None:
+        return
+    if isinstance(sparsity, (int, float)):
+        if isinstance(sparsity, bool) or not (0.0 < float(sparsity) <= 1.0):
+            raise ValueError(
+                f"AxisSpec(name={axis_name!r}): sparsity must be in (0.0, 1.0], got {sparsity}."
+            )
+    elif not isinstance(sparsity, SparseSpec):
+        raise TypeError(
+            f"AxisSpec(name={axis_name!r}): sparsity must be float, SparseSpec, or None, "
+            f"got {type(sparsity).__name__}."
+        )
+
+
+def _validate_op_memory_hook(axis_name: str, hook: Any) -> None:
+    if hook is None:
+        return
+    if isinstance(hook, str):
+        if not hook:
+            raise ValueError(
+                f"AxisSpec(name={axis_name!r}): op_memory_hook string must be non-empty."
+            )
+        return
+    if callable(hook) or hasattr(hook, "memory_estimate") or hasattr(hook, "pallas_grid_spec"):
+        return
+    if hasattr(hook, "estimate_bytes"):
+        return
+    raise TypeError(
+        f"AxisSpec(name={axis_name!r}): op_memory_hook must be callable, str, or None, "
+        f"got {type(hook).__name__}."
+    )
+
+
+def _normalize_bucket_boundaries(axis_name: str, raw: Any) -> tuple[int, ...] | None:
+    if raw is None:
+        return None
+    boundaries = tuple(raw)
+    if len(boundaries) == 0:
+        raise ValueError(f"AxisSpec(name={axis_name!r}): bucket_boundaries must be non-empty.")
+    if any(b <= 0 for b in boundaries):
+        raise ValueError(
+            f"AxisSpec(name={axis_name!r}): bucket_boundaries must be positive, got {boundaries}."
+        )
+    if list(boundaries) != sorted(boundaries) or len(set(boundaries)) != len(boundaries):
+        raise ValueError(
+            f"AxisSpec(name={axis_name!r}): bucket_boundaries must be strictly "
+            f"ascending, got {boundaries}."
+        )
+    return boundaries
+
+
 @dataclass(frozen=True)
 class AxisSpec:
     """Specification for a single axis to be tiled.
@@ -66,6 +138,7 @@ class AxisSpec:
         name: Human-readable axis name (e.g., "batch", "sequence").
         cardinality: Number of elements along this axis.
         default_batch_size: Default batch size threshold and chunk size for ChunkedMap.
+            0 marks an explicitly unsized axis (``is_unsized == True``).
         tile_granularity: Alignment granularity (default 1, no constraint).
         heterogeneous: Whether elements have different sizes (default False).
         dedup_eligible: Whether this axis is eligible for deduplication (default False).
@@ -82,6 +155,9 @@ class AxisSpec:
             ``declare_varying_inputs`` checks the names against the known axes and
             inputs. The field lives here because a plan stores this spec on each
             decision, and plan/explain already print spec fields.
+        sparsity: Optional sparsity density or ``SparseSpec``.
+        op_memory_hook: Optional per-op memory hook (callable, registered op name,
+            or ``Op``) used when estimating memory for this axis.
     """
 
     name: str
@@ -95,21 +171,20 @@ class AxisSpec:
     element_input_bytes: int | None = None
     varying_inputs: tuple[str, ...] | list[str] | str = ()
     sparsity: float | SparseSpec | None = None
+    op_memory_hook: Callable[..., int] | str | None = None
+
+    @property
+    def is_unsized(self) -> bool:
+        """True when ``default_batch_size == 0`` (explicitly unsized axis)."""
+        return self.default_batch_size == 0
 
     def __post_init__(self) -> None:
-        """Validate element_input_bytes and varying_inputs; normalize bucket_boundaries."""
-        if self.sparsity is not None:
-            if isinstance(self.sparsity, (int, float)):
-                if not (0.0 < float(self.sparsity) <= 1.0):
-                    raise ValueError(
-                        f"AxisSpec(name={self.name!r}): sparsity must be in (0.0, 1.0], "
-                        f"got {self.sparsity}."
-                    )
-            elif not isinstance(self.sparsity, SparseSpec):
-                raise TypeError(
-                    f"AxisSpec(name={self.name!r}): sparsity must be float, SparseSpec, or None, "
-                    f"got {type(self.sparsity).__name__}."
-                )
+        """Validate axis sizes, element_input_bytes, varying_inputs, and bucket_boundaries."""
+        _validate_non_negative_int(self.name, "cardinality", self.cardinality)
+        _validate_non_negative_int(self.name, "default_batch_size", self.default_batch_size)
+        _validate_positive_int(self.name, "tile_granularity", self.tile_granularity)
+        _validate_sparsity(self.name, self.sparsity)
+        _validate_op_memory_hook(self.name, self.op_memory_hook)
         if self.element_input_bytes is not None:
             value = self.element_input_bytes
             if isinstance(value, bool) or value < 0:
@@ -124,24 +199,11 @@ class AxisSpec:
                 f"input names, not the string {varying!r}."
             )
         object.__setattr__(self, "varying_inputs", tuple(varying))
-        if self.bucket_boundaries is None:
-            return
-        boundaries = tuple(self.bucket_boundaries)
-        # Coerce to tuple so the frozen dataclass stays hashable even if a list
-        # was passed for ergonomics.
-        object.__setattr__(self, "bucket_boundaries", boundaries)
-        if len(boundaries) == 0:
-            raise ValueError(f"AxisSpec(name={self.name!r}): bucket_boundaries must be non-empty.")
-        if any(b <= 0 for b in boundaries):
-            raise ValueError(
-                f"AxisSpec(name={self.name!r}): bucket_boundaries must be positive, "
-                f"got {boundaries}."
-            )
-        if list(boundaries) != sorted(boundaries) or len(set(boundaries)) != len(boundaries):
-            raise ValueError(
-                f"AxisSpec(name={self.name!r}): bucket_boundaries must be strictly "
-                f"ascending, got {boundaries}."
-            )
+        boundaries = _normalize_bucket_boundaries(self.name, self.bucket_boundaries)
+        if boundaries is not None:
+            # Coerce to tuple so the frozen dataclass stays hashable even if a list
+            # was passed for ergonomics.
+            object.__setattr__(self, "bucket_boundaries", boundaries)
 
     def __getattr__(self, name: str):
         """Provide deprecation shim for old field names."""
@@ -608,12 +670,7 @@ class BatchPlanner:
         def _snapshot() -> tuple[AxisDecision, ...]:
             return tuple(d for d in decisions if d is not None)
 
-        candidates = [
-            idx
-            for idx in pending
-            if not specs[idx].heterogeneous
-            and specs[idx].cardinality > specs[idx].default_batch_size
-        ]
+        candidates = [idx for idx in pending if _is_demotion_candidate(specs[idx])]
         estimate = budget.estimate(_snapshot())
         step = 0
         for idx in candidates:
@@ -622,22 +679,26 @@ class BatchPlanner:
             spec = specs[idx]
             step += 1
             before = estimate
+            tile = (
+                _derive_tile_from_budget(spec, budget.bytes, estimate)
+                if spec.is_unsized
+                else spec.default_batch_size
+            )
             decisions[idx] = AxisDecision(
                 spec=spec,
-                batch_size=spec.default_batch_size,
+                batch_size=tile,
                 reasoning="joint-budget: demoted (pending final estimate)",
-                strategy=ChunkedMap(batch_size=spec.default_batch_size),
+                strategy=ChunkedMap(batch_size=tile),
             )
             estimate = budget.estimate(_snapshot())
             decisions[idx] = AxisDecision(
                 spec=spec,
-                batch_size=spec.default_batch_size,
+                batch_size=tile,
                 reasoning=(
-                    f"joint-budget: demoted to ChunkedMap(batch_size="
-                    f"{spec.default_batch_size}) at step {step} "
+                    f"joint-budget: demoted to ChunkedMap(batch_size={tile}) at step {step} "
                     f"(estimate {before} -> {estimate} B, budget {budget.bytes} B)"
                 ),
-                strategy=ChunkedMap(batch_size=spec.default_batch_size),
+                strategy=ChunkedMap(batch_size=tile),
             )
 
         return estimate, len(candidates)
@@ -659,10 +720,10 @@ class BatchPlanner:
             if spec.heterogeneous and isinstance(decision.strategy, ChunkedMap):
                 decisions[idx] = AxisDecision(
                     spec=spec,
-                    batch_size=spec.default_batch_size,
+                    batch_size=decision.batch_size,
                     reasoning=(
                         "joint-budget: heterogeneous axis fixed to "
-                        f"ChunkedMap(batch_size={spec.default_batch_size}); "
+                        f"ChunkedMap(batch_size={decision.batch_size}); "
                         "Vmap is invalid when element shapes vary "
                         f"(final estimate {estimate} B, budget {budget.bytes} B)"
                     ),
@@ -671,10 +732,16 @@ class BatchPlanner:
                 continue
             if not isinstance(decision.strategy, Vmap):
                 continue
-            if spec.cardinality <= spec.default_batch_size:
+            vmap_bs = vmap_decision_batch_size(spec)
+            is_noop = (
+                spec.cardinality <= 1
+                if spec.is_unsized
+                else spec.cardinality <= spec.default_batch_size
+            )
+            if is_noop:
                 reasoning = (
                     f"joint-budget: Vmap (cardinality {spec.cardinality} <= "
-                    f"batch_size {spec.default_batch_size}; demotion would be a "
+                    f"batch_size {vmap_bs}; demotion would be a "
                     f"no-op; final estimate {estimate} B <= budget {budget.bytes} B)"
                 )
             else:
@@ -684,7 +751,7 @@ class BatchPlanner:
                 )
             decisions[idx] = AxisDecision(
                 spec=spec,
-                batch_size=spec.default_batch_size,
+                batch_size=vmap_bs,
                 reasoning=reasoning,
                 strategy=decision.strategy,
             )
@@ -700,35 +767,8 @@ class BatchPlanner:
             spec.name,
         )
 
-    def _decide_strategy(self, spec: AxisSpec) -> AxisDecision:
-        """Decide strategy for a single AxisSpec following selection rules."""
-
-        # Rule 1: explicit bucket_boundaries → Bucket (host-side length-padding).
-        # This is the strongest, most explicit signal and wins over dedup/cardinality
-        # rules: the caller has declared the variable-length axis and its buckets.
-        # Bucket is a host plan descriptor — padding happens before the JIT boundary
-        # via select_bucket()/bucketize(), not in make_axis_dispatch.
-        if spec.bucket_boundaries is not None:
-            boundaries = tuple(spec.bucket_boundaries)
-            strategy = Bucket(boundaries=boundaries)
-            return AxisDecision(
-                spec=spec,
-                batch_size=spec.default_batch_size,
-                reasoning=(f"bucket_boundaries={boundaries} → Bucket (host-side padding)"),
-                strategy=strategy,
-            )
-
-        # Rule 2: dedup_eligible → skip (handled via Phase 0b DedupSpec)
-        # Note: DedupGather now requires explicit unique_indices, index_map, k via DedupSpec.
-        # Rule-based dedup_eligible without explicit DedupSpec falls through to standard rules.
-        if spec.dedup_eligible:
-            # No special handling: fall through to cardinality-based rules
-            pass
-
-        # Check memory estimate before deciding between Vmap and ChunkedMap.
-        # A missing device limit is not an estimator failure; that path logs the
-        # documented 4 GiB default inside _memory_estimator_device_limit.
-        should_prefer_safemap_for_memory = False
+    def _resolve_axis_memory_estimate(self, spec: AxisSpec) -> tuple[bool, int | None, int | None]:
+        """Resolve per-axis memory estimate from ``memory_estimator`` or ``op_memory_hook``."""
         if self.memory_estimator is not None:
             try:
                 estimated_bytes = self.memory_estimator(spec)
@@ -742,49 +782,114 @@ class BatchPlanner:
                     f"memory_estimator for axis {spec.name!r} returned {estimated_bytes} "
                     f"bytes, below the per-element input lower bound of {bound} bytes"
                 )
-            if estimated_bytes > _memory_estimator_device_limit():
-                should_prefer_safemap_for_memory = True
+            return True, estimated_bytes, _memory_estimator_device_limit()
+
+        if spec.op_memory_hook is not None:
+            from xtrax.tiling.op_memory import resolve_op_memory_bytes
+
+            hook_bytes = resolve_op_memory_bytes(spec.op_memory_hook, spec)
+            if hook_bytes is not None:
+                return True, hook_bytes, _memory_estimator_device_limit()
+
+        return False, None, None
+
+    def _decide_unsized_strategy(
+        self,
+        spec: AxisSpec,
+        has_estimate: bool,
+        estimated_bytes: int | None,
+        device_limit: int | None,
+    ) -> AxisDecision:
+        """Select strategy for an unsized axis (``default_batch_size == 0``)."""
+        exceeds_limit = (
+            has_estimate
+            and estimated_bytes is not None
+            and device_limit is not None
+            and estimated_bytes > device_limit
+        )
+        if spec.heterogeneous or exceeds_limit:
+            limit_bytes = (
+                device_limit if device_limit is not None else _memory_estimator_device_limit()
+            )
+            tile = _derive_tile_from_budget(spec, limit_bytes, estimated_bytes)
+            reason = (
+                "unsized heterogeneous axis → ChunkedMap"
+                if spec.heterogeneous
+                else "unsized axis memory estimate exceeds limit → ChunkedMap"
+            )
+            return AxisDecision(
+                spec=spec,
+                batch_size=tile,
+                reasoning=reason,
+                strategy=ChunkedMap(batch_size=tile),
+            )
+        if not has_estimate:
+            self._warn_missing_memory_estimator(spec)
+        vmap_bs = vmap_decision_batch_size(spec)
+        reason = "unsized axis memory safe → Vmap" if has_estimate else "unsized axis → Vmap"
+        return AxisDecision(
+            spec=spec,
+            batch_size=vmap_bs,
+            reasoning=reason,
+            strategy=Vmap(),
+        )
+
+    def _decide_strategy(self, spec: AxisSpec) -> AxisDecision:
+        """Decide strategy for a single AxisSpec following selection rules."""
+        # Rule 1: explicit bucket_boundaries → Bucket (host-side length-padding).
+        if spec.bucket_boundaries is not None:
+            boundaries = tuple(spec.bucket_boundaries)
+            strategy = Bucket(boundaries=boundaries)
+            return AxisDecision(
+                spec=spec,
+                batch_size=spec.default_batch_size,
+                reasoning=f"bucket_boundaries={boundaries} → Bucket (host-side padding)",
+                strategy=strategy,
+            )
+
+        has_estimate, estimated_bytes, device_limit = self._resolve_axis_memory_estimate(spec)
+        if spec.is_unsized:
+            return self._decide_unsized_strategy(spec, has_estimate, estimated_bytes, device_limit)
+
+        should_prefer_safemap_for_memory = (
+            has_estimate
+            and estimated_bytes is not None
+            and device_limit is not None
+            and estimated_bytes > device_limit
+        )
 
         # Rule 3: cardinality <= batch_size → Vmap (unless memory override)
         if spec.cardinality <= spec.default_batch_size:
             if should_prefer_safemap_for_memory:
-                # Memory estimator overrides: use ChunkedMap
-                strategy = ChunkedMap(batch_size=spec.default_batch_size)
-                reasoning = "cardinality <= batch_size but memory_estimator override → ChunkedMap"
                 return AxisDecision(
                     spec=spec,
                     batch_size=spec.default_batch_size,
-                    reasoning=reasoning,
-                    strategy=strategy,
+                    reasoning=(
+                        "cardinality <= batch_size but memory_estimator override → ChunkedMap"
+                    ),
+                    strategy=ChunkedMap(batch_size=spec.default_batch_size),
                 )
-            else:
-                if self.memory_estimator is None:
-                    self._warn_missing_memory_estimator(spec)
-                strategy = Vmap()
-                return AxisDecision(
-                    spec=spec,
-                    batch_size=spec.default_batch_size,
-                    reasoning="cardinality <= batch_size → Vmap",
-                    strategy=strategy,
-                )
+            if not has_estimate:
+                self._warn_missing_memory_estimator(spec)
+            return AxisDecision(
+                spec=spec,
+                batch_size=spec.default_batch_size,
+                reasoning="cardinality <= batch_size → Vmap",
+                strategy=Vmap(),
+            )
 
-        # Rule 4: cardinality > batch_size. Divisibility no longer changes the decision
-        # (#5565): the chunked map runs a ragged final chunk itself, so the former Rule 5
-        # (non-divisible -> ChunkedMap + a warning that dispatch would raise) is gone.
+        # Rule 4: cardinality > batch_size (#5565: ragged final chunk supported directly).
         remainder = spec.cardinality % spec.default_batch_size
         shape = "divisible" if remainder == 0 else f"ragged final chunk of {remainder}"
         if should_prefer_safemap_for_memory:
-            # Memory estimate exceeds limit: use ChunkedMap
             strategy = ChunkedMap(batch_size=spec.default_batch_size)
             reasoning = (
                 f"cardinality > batch_size ({shape}) but memory_estimator override → ChunkedMap"
             )
-        elif self.memory_estimator is not None:
-            # Memory estimator is provided and under limit: prefer Vmap
+        elif has_estimate and not spec.heterogeneous:
             strategy = Vmap()
             reasoning = f"cardinality > batch_size ({shape}) but memory safe → Vmap"
         else:
-            # No memory estimator: use default ChunkedMap
             strategy = ChunkedMap(batch_size=spec.default_batch_size)
             reasoning = f"cardinality > batch_size ({shape}) → ChunkedMap"
         return AxisDecision(
@@ -801,15 +906,23 @@ class BatchPlanner:
         Vmap and may be demoted later.
         """
         if spec.heterogeneous:
+            budget_bytes = (
+                self.budget.bytes if self.budget is not None else _memory_estimator_device_limit()
+            )
+            tile = (
+                _derive_tile_from_budget(spec, budget_bytes)
+                if spec.is_unsized
+                else spec.default_batch_size
+            )
             return AxisDecision(
                 spec=spec,
-                batch_size=spec.default_batch_size,
+                batch_size=tile,
                 reasoning=(
                     "joint-budget: heterogeneous axis fixed to "
-                    f"ChunkedMap(batch_size={spec.default_batch_size}) "
+                    f"ChunkedMap(batch_size={tile}) "
                     "(pending final estimate)"
                 ),
-                strategy=ChunkedMap(batch_size=spec.default_batch_size),
+                strategy=ChunkedMap(batch_size=tile),
             )
         return AxisDecision(
             spec=spec,
@@ -819,14 +932,56 @@ class BatchPlanner:
         )
 
 
+def _is_demotion_candidate(spec: AxisSpec) -> bool:
+    """True if a homogeneous axis can be demoted from Vmap to ChunkedMap."""
+    if spec.heterogeneous:
+        return False
+    if spec.is_unsized:
+        return spec.cardinality > 1
+    return spec.cardinality > spec.default_batch_size
+
+
+def _resolve_per_item_bytes(spec: AxisSpec, estimated_bytes: int | None) -> int:
+    """Derive positive per-item byte cost for budget-sizing an unsized axis."""
+    if spec.element_input_bytes is not None and spec.element_input_bytes > 0:
+        return spec.element_input_bytes
+    if spec.op_memory_hook is not None:
+        from xtrax.tiling.op_memory import resolve_op_memory_bytes
+
+        op_bytes = resolve_op_memory_bytes(spec.op_memory_hook, spec)
+        if op_bytes is not None:
+            return max(1, op_bytes // max(1, spec.cardinality))
+    if estimated_bytes is not None and estimated_bytes > 0:
+        return max(1, estimated_bytes // max(1, spec.cardinality))
+    return 1
+
+
+def _derive_tile_from_budget(
+    spec: AxisSpec,
+    budget_bytes: int,
+    estimated_bytes: int | None = None,
+) -> int:
+    """Compute a positive aligned ChunkedMap tile size from a memory budget."""
+    per_item_bytes = max(1, _resolve_per_item_bytes(spec, estimated_bytes))
+    raw_tile = max(1, budget_bytes // per_item_bytes)
+    tile = min(max(1, spec.cardinality), raw_tile)
+    granularity = spec.tile_granularity
+    if granularity > 1:
+        tile = max(1, (tile // granularity) * granularity)
+    return max(1, tile)
+
+
 def vmap_decision_batch_size(spec: AxisSpec) -> int:
     """``batch_size`` recorded on a ``Vmap`` decision for ``spec``.
 
     A ``Vmap`` runs the whole axis at once, so the field never changes how it
-    executes; ``_live_extent`` reads the cardinality instead. It is
-    ``spec.default_batch_size``, which is what the joint-budget planner stores,
-    so an estimator that reads ``batch_size`` sees one value per strategy.
+    executes; ``_live_extent`` reads the cardinality instead. Returns
+    ``max(1, spec.cardinality)`` when ``spec.is_unsized``, else
+    ``spec.default_batch_size``, so ``Vmap`` decisions never carry ``0`` when
+    cardinality is positive while keeping sized-axis estimates consistent.
     """
+    if spec.is_unsized:
+        return max(1, spec.cardinality)
     return spec.default_batch_size
 
 
@@ -933,6 +1088,8 @@ def plan_axis(
         live = 1
         for decision in decisions:
             live *= _live_extent(decision)
+        if per_element > 0 and live > 0:
+            return max(1, int(per_element * live))
         return int(per_element * live)
 
     plan = BatchPlanner(budget=MemoryBudget(bytes=budget, estimate=joint_estimate)).plan([spec])

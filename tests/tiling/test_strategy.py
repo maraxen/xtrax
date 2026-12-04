@@ -385,3 +385,22 @@ class TestBucketStrategy:
         strategy = Bucket(boundaries=(8, 16))
         # Should not raise — the tuple field makes the frozen dataclass hashable.
         assert hash(strategy) == hash(Bucket(boundaries=(8, 16)))
+
+
+class TestChunkedMapValidation:
+    """ChunkedMap must fail closed on batch_size <= 0 or non-int/bool values."""
+
+    @pytest.mark.parametrize("bad", [0, -1, -128])
+    def test_non_positive_batch_size_raises_value_error(self, bad):
+        with pytest.raises(ValueError, match="positive int"):
+            ChunkedMap(batch_size=bad)
+
+    @pytest.mark.parametrize("bad", [True, False])
+    def test_bool_batch_size_raises_type_error(self, bad):
+        with pytest.raises(TypeError, match="positive int"):
+            ChunkedMap(batch_size=bad)
+
+    @pytest.mark.parametrize("bad", [2.5, "16"])
+    def test_non_int_batch_size_raises_type_error(self, bad):
+        with pytest.raises(TypeError):
+            ChunkedMap(batch_size=bad)

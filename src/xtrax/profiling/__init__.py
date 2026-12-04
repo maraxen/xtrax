@@ -47,7 +47,17 @@ from xtrax.profiling.compile_count import (
     explain_cache_miss,
     extract_jit_signature,
 )
-from xtrax.profiling.jaxpr import iter_jaxpr_eqns, sub_jaxprs
+from xtrax.profiling.fit import (
+    MemoryCeilingReport,
+    probe_aot_memory_ceiling,
+)
+from xtrax.profiling.jaxpr import (
+    NestedJitInLoopFinding,
+    detect_nested_jit_in_loops,
+    detect_nested_jit_in_loops_from_jaxpr,
+    iter_jaxpr_eqns,
+    sub_jaxprs,
+)
 from xtrax.profiling.record import ProbeRecord
 from xtrax.profiling.trace import hlo_text_for, load_trace_events
 from xtrax.profiling.unit_probe import UnitProbeResult, probe_unit
@@ -56,6 +66,8 @@ __all__ = [
     "CONTRACT_VERSION",
     "CallSignature",
     "LeafSignature",
+    "MemoryCeilingReport",
+    "NestedJitInLoopFinding",
     "SCALE_EXTRAPOLATION_LIMIT",
     "ClaimClass",
     "ClaimValidityError",
@@ -64,6 +76,8 @@ __all__ = [
     "assert_claim_supported",
     "assert_no_recompile_after",
     "count_backend_compiles",
+    "detect_nested_jit_in_loops",
+    "detect_nested_jit_in_loops_from_jaxpr",
     "diff_jit_signature",
     "explain_cache_miss",
     "extract_jit_signature",
@@ -72,6 +86,7 @@ __all__ = [
     "load_trace_events",
     "paired_configs",
     "permitted_claims",
+    "probe_aot_memory_ceiling",
     "probe_unit",
     "select_sources",
     "sub_jaxprs",

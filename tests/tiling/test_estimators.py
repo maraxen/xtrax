@@ -128,6 +128,65 @@ class TestLoweredMemoryEstimate:
         with pytest.raises(RuntimeError, match="memory_analysis"):
             lowered_memory_estimate(lambda x: x, object())
 
+    def test_zero_total_bytes_with_non_empty_inputs_raises(self, monkeypatch) -> None:
+        class _ZeroAnalysis:
+            argument_size_in_bytes = 0
+            output_size_in_bytes = 0
+            temp_size_in_bytes = 0
+
+        class _FakeCompiled:
+            def memory_analysis(self):
+                return _ZeroAnalysis()
+
+        class _FakeLowered:
+            def compile(self):
+                return _FakeCompiled()
+
+        class _FakeJitted:
+            def lower(self, *args):
+                return _FakeLowered()
+
+        class _FakeJax:
+            tree_util = jax.tree_util
+
+            def jit(self, fn):
+                return _FakeJitted()
+
+        import xtrax.tiling.estimators as estimators_module
+
+        monkeypatch.setattr(estimators_module, "jax", _FakeJax())
+        with pytest.raises(RuntimeError, match="0 bytes"):
+            lowered_memory_estimate(lambda x: x, jax.ShapeDtypeStruct((4, 4), jnp.float32))
+
+    def test_zero_total_bytes_with_empty_inputs_allowed(self, monkeypatch) -> None:
+        class _ZeroAnalysis:
+            argument_size_in_bytes = 0
+            output_size_in_bytes = 0
+            temp_size_in_bytes = 0
+
+        class _FakeCompiled:
+            def memory_analysis(self):
+                return _ZeroAnalysis()
+
+        class _FakeLowered:
+            def compile(self):
+                return _FakeCompiled()
+
+        class _FakeJitted:
+            def lower(self, *args):
+                return _FakeLowered()
+
+        class _FakeJax:
+            tree_util = jax.tree_util
+
+            def jit(self, fn):
+                return _FakeJitted()
+
+        import xtrax.tiling.estimators as estimators_module
+
+        monkeypatch.setattr(estimators_module, "jax", _FakeJax())
+        assert lowered_memory_estimate(lambda x: x, jax.ShapeDtypeStruct((0, 4), jnp.float32)) == 0
+
 
 class TestEstimateMemoryTheoretical:
     """Product-of-extents estimator (domain-free)."""
@@ -194,3 +253,11 @@ class TestEstimateMemoryTheoretical:
         import xtrax.tiling as tiling
 
         assert tiling.estimate_memory_theoretical is estimate_memory_theoretical
+
+    def test_positive_tile_fractional_bytes_clamped_to_at_least_one(self) -> None:
+        assert estimate_memory_theoretical({"n": 1}, 0.5) == 1
+        assert estimate_memory_theoretical({"n": 2}, 1, activation_multiplier=0.1) == 1
+
+    def test_explicit_zero_bytes_or_multiplier_remains_zero(self) -> None:
+        assert estimate_memory_theoretical({"n": 4}, 0) == 0
+        assert estimate_memory_theoretical({"n": 4}, 4, activation_multiplier=0) == 0

@@ -6,7 +6,13 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-from xtrax.profiling import iter_jaxpr_eqns, sub_jaxprs
+from xtrax.profiling import (
+    NestedJitInLoopFinding,
+    detect_nested_jit_in_loops,
+    detect_nested_jit_in_loops_from_jaxpr,
+    iter_jaxpr_eqns,
+    sub_jaxprs,
+)
 
 
 def test_walker_is_exported_from_profiling() -> None:
@@ -101,3 +107,149 @@ def test_walker_yields_a_primitive_that_exists_only_in_the_callee(kind: str) -> 
     walked = [eqn.primitive.name for eqn in iter_jaxpr_eqns(closed)]
     assert "mul" not in top
     assert "mul" in walked
+
+
+def test_nested_jit_detector_exports_and_no_top_level_jax_import() -> None:
+    import ast
+    from pathlib import Path
+
+    import xtrax.profiling.jaxpr as jaxpr_mod
+
+    assert detect_nested_jit_in_loops is jaxpr_mod.detect_nested_jit_in_loops
+    assert detect_nested_jit_in_loops_from_jaxpr is jaxpr_mod.detect_nested_jit_in_loops_from_jaxpr
+    assert NestedJitInLoopFinding is jaxpr_mod.NestedJitInLoopFinding
+
+    root = Path(__file__).resolve().parents[2]
+    for rel in ("src/xtrax/profiling/fit.py", "src/xtrax/profiling/jaxpr.py"):
+        tree = ast.parse((root / rel).read_text(encoding="utf-8"), filename=rel)
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Import):
+                assert all(a.name.split(".")[0] != "jax" for a in stmt.names), rel
+            elif isinstance(stmt, ast.ImportFrom) and stmt.module:
+                assert stmt.module.split(".")[0] != "jax", rel
+
+
+def test_nested_jit_in_scan_and_lax_map_detected() -> None:
+    @jax.jit
+    def inner_step(x: jax.Array) -> jax.Array:
+        return x * 2.0 + 1.0
+
+    def with_scan(x: jax.Array) -> jax.Array:
+        def body(carry: jax.Array, _: None) -> tuple[jax.Array, None]:
+            return inner_step(carry), None
+
+        return jax.lax.scan(body, x, None, length=5)[0]
+
+    scan_findings = detect_nested_jit_in_loops(with_scan, jnp.ones((4,), jnp.float32))
+    assert len(scan_findings) == 1
+    f_scan = scan_findings[0]
+    assert f_scan.loop_primitive == "scan"
+    assert f_scan.loop_trip_count == 5
+    assert f_scan.jit_primitive in ("jit", "pjit")
+    assert f_scan.jit_name == "inner_step"
+    assert f_scan.has_inner_loop is False
+    assert f_scan.inner_loop_primitives == ()
+    assert f_scan.inner_eqn_count >= 2
+
+    def with_map(xs: jax.Array) -> jax.Array:
+        return jax.lax.map(inner_step, xs)
+
+    map_findings = detect_nested_jit_in_loops(with_map, jnp.ones((7, 4), jnp.float32))
+    assert len(map_findings) == 1
+    f_map = map_findings[0]
+    assert f_map.loop_primitive == "scan"
+    assert f_map.loop_trip_count == 7
+    assert f_map.jit_name == "inner_step"
+    assert f_map.has_inner_loop is False
+
+
+def test_nested_jit_in_while_loop_detected() -> None:
+    @jax.jit
+    def cond_check(step: jax.Array) -> jax.Array:
+        return step < 3
+
+    @jax.jit
+    def body_update(val: jax.Array) -> jax.Array:
+        return val * 1.5
+
+    def with_while(x: jax.Array) -> jax.Array:
+        return jax.lax.while_loop(
+            lambda s: cond_check(s[0]),
+            lambda s: (s[0] + 1, body_update(s[1])),
+            (jnp.int32(0), x),
+        )[1]
+
+    findings = detect_nested_jit_in_loops(with_while, jnp.ones((4,), jnp.float32))
+    assert len(findings) == 2
+    assert all(f.loop_primitive == "while" for f in findings)
+    assert all(f.loop_trip_count is None for f in findings)
+    assert {f.jit_name for f in findings} == {"cond_check", "body_update"}
+
+
+def test_nested_jit_clean_outer_jit_and_plain_scan_has_no_findings() -> None:
+    @jax.jit
+    def clean_program(x: jax.Array) -> jax.Array:
+        return jax.lax.scan(lambda c, _: (c + 1.0, None), x, None, length=4)[0]
+
+    assert detect_nested_jit_in_loops(clean_program, jnp.ones((4,), jnp.float32)) == ()
+
+
+def test_nested_jit_multi_recycle_inner_loop_detected_and_filtered() -> None:
+    @jax.jit
+    def inner_jit_step(x: jax.Array) -> jax.Array:
+        return x * 0.5
+
+    @jax.jit
+    def recycle_block(x: jax.Array) -> jax.Array:
+        return jax.lax.scan(lambda c, _: (inner_jit_step(c), None), x, None, length=3)[0]
+
+    def multi_recycle(x: jax.Array) -> jax.Array:
+        return jax.lax.scan(lambda c, _: (recycle_block(c), None), x, None, length=4)[0]
+
+    all_findings = detect_nested_jit_in_loops(multi_recycle, jnp.ones((4,), jnp.float32))
+    assert len(all_findings) == 2
+    outer_finding, inner_finding = all_findings
+    assert outer_finding.jit_name == "recycle_block"
+    assert outer_finding.loop_trip_count == 4
+    assert outer_finding.has_inner_loop is True
+    assert outer_finding.inner_loop_primitives == ("scan",)
+    assert inner_finding.jit_name == "inner_jit_step"
+    assert inner_finding.loop_trip_count == 3
+    assert inner_finding.has_inner_loop is False
+
+    multi_only = detect_nested_jit_in_loops(
+        multi_recycle, jnp.ones((4,), jnp.float32), require_inner_loop=True
+    )
+    assert multi_only == (outer_finding,)
+
+
+def test_nested_jit_pjit_primitive_from_synthetic_jaxpr() -> None:
+    class _Prim:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class _Eqn:
+        def __init__(self, name: str, params: dict) -> None:
+            self.primitive = _Prim(name)
+            self.params = params
+
+    class _Jaxpr:
+        def __init__(self, eqns: list[_Eqn]) -> None:
+            self.eqns = eqns
+
+    inner_while_body = _Jaxpr([_Eqn("add", {})])
+    inner_while = _Eqn("while", {"cond_jaxpr": _Jaxpr([]), "body_jaxpr": inner_while_body})
+    pjit_eqn = _Eqn("pjit", {"name": "model_recycle", "jaxpr": _Jaxpr([inner_while])})
+    scan_eqn = _Eqn("scan", {"length": 6, "jaxpr": _Jaxpr([pjit_eqn])})
+    root = _Jaxpr([scan_eqn])
+
+    findings = detect_nested_jit_in_loops_from_jaxpr(root, require_inner_loop=True)
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.loop_primitive == "scan"
+    assert finding.loop_trip_count == 6
+    assert finding.jit_primitive == "pjit"
+    assert finding.jit_name == "model_recycle"
+    assert finding.has_inner_loop is True
+    assert finding.inner_loop_primitives == ("while",)
+    assert finding.inner_eqn_count == 2

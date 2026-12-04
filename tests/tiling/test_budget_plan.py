@@ -362,3 +362,38 @@ class TestPlanShape:
             return [type(d.strategy).__name__ for d in plan.decisions]
 
         assert run() == run()
+
+
+class TestDefaultBudgetEstimatorNonZeroAndUnsized:
+    """Non-zero tile pricing and unsized axis handling in default budget mode (#6941)."""
+
+    def test_default_budget_estimator_clamps_sparse_live_tile_to_at_least_one(self) -> None:
+        from xtrax.tiling.budget import _default_budget_estimator
+        from xtrax.tiling.plan import AxisDecision
+
+        spec = _spec("sparse", cardinality=1, batch_size=1, element_input_bytes=1, sparsity=0.05)
+        chunk_decision = AxisDecision(
+            spec=spec, batch_size=1, reasoning="chunk", strategy=ChunkedMap(batch_size=1)
+        )
+        vmap_decision = AxisDecision(spec=spec, batch_size=1, reasoning="vmap", strategy=Vmap())
+        assert _default_budget_estimator([chunk_decision]) >= 1
+        assert _default_budget_estimator([vmap_decision]) >= 1
+
+        empty_spec = _spec("empty", cardinality=0, batch_size=0)
+        empty_vmap = AxisDecision(spec=empty_spec, batch_size=1, reasoning="empty", strategy=Vmap())
+        assert _default_budget_estimator([empty_vmap]) == 0
+
+    def test_unsized_homogeneous_axis_demotes_to_positive_chunked_map(self) -> None:
+        spec = AxisSpec(
+            name="batch",
+            cardinality=32,
+            default_batch_size=0,
+            tile_granularity=2,
+            element_input_bytes=50,
+        )
+        # Vmap uses 32*50=1600 > 200 -> demotes to tile = 200//50 = 4
+        plan = BatchPlanner(budget=MemoryBudget(bytes=200)).plan([spec])
+        decision = plan.decisions[0]
+        assert isinstance(decision.strategy, ChunkedMap)
+        assert decision.strategy.batch_size == 4
+        assert decision.batch_size == 4
