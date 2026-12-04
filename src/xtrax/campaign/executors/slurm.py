@@ -4,6 +4,7 @@ Covering [T3-04], GATE-08, GATE-09, and Section 6.3.3 of SPEC-261105-CAMPAIGN-RU
 Zero imports of controller/ or bathos.
 """
 
+import copy
 import importlib.util
 import os
 import re
@@ -15,6 +16,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from xtrax.campaign.budgeting import CampaignShardingPlan, ShardSlice
 from xtrax.campaign.executors.protocol import CampaignSummary
 
 if TYPE_CHECKING:
@@ -780,3 +782,59 @@ class SlurmArrayExecutor:
             failures=[],
             submitted_units=len(pending),
         )
+
+    @staticmethod
+    def sharding_time_limit(plan: CampaignShardingPlan) -> str:
+        """Return the SLURM ``--time`` limit recommended by ``plan``."""
+        return plan.recommended_slurm_time_limit
+
+    @classmethod
+    def with_sharding_plan(
+        cls,
+        plan: CampaignShardingPlan,
+        **kwargs: Any,
+    ) -> "SlurmArrayExecutor":
+        """Construct a ``SlurmArrayExecutor`` defaulted to ``plan.recommended_slurm_time_limit``."""
+        merged = dict(kwargs)
+        merged.setdefault("time_limit", plan.recommended_slurm_time_limit)
+        return cls(**merged)
+
+    def generate_sharded_scripts(
+        self,
+        manifest: "CampaignManifest",
+        output_dir: Path | str,
+        plan: CampaignShardingPlan,
+        *,
+        manifest_path: Path | str | None = None,
+        fn_spec: str | None = None,
+        resume: bool = True,
+        max_concurrent: int | None = None,
+        script_dir: Path | str | None = None,
+    ) -> list[tuple[ShardSlice, str]]:
+        """Generate one SLURM array script per non-empty pending shard in ``plan``."""
+        if not plan.shards:
+            return []
+        results: list[tuple[ShardSlice, str]] = []
+        base_script_dir = Path(script_dir) if script_dir is not None else None
+        for shard in plan.shards:
+            _check_directive_value("time_limit", shard.slurm_time_limit)
+            shard_executor = copy.copy(self)
+            shard_executor.time_limit = shard.slurm_time_limit
+            shard_script_path = (
+                base_script_dir / f"submit_shard_{shard.shard_index:04d}.sh"
+                if base_script_dir is not None
+                else None
+            )
+            script = shard_executor.generate_script(
+                manifest,
+                output_dir,
+                manifest_path=manifest_path,
+                fn_spec=fn_spec,
+                row_indices=list(shard.unit_indices),
+                resume=resume,
+                max_concurrent=max_concurrent,
+                script_path=shard_script_path,
+            )
+            if script is not None:
+                results.append((shard, script))
+        return results

@@ -4,6 +4,14 @@ A standardized, distributed, scheduler-agnostic campaign execution engine
 for high-throughput computational campaigns across multi-node clusters.
 """
 
+from xtrax.campaign.budgeting import (
+    CampaignShardingPlan,
+    ShardSlice,
+    WalltimeBudgetError,
+    format_slurm_time,
+    per_unit_seconds_from_probe,
+    plan_probe_sharding,
+)
 from xtrax.campaign.executors import (
     CampaignExecutor,
     CampaignSummary,
@@ -81,6 +89,7 @@ __all__ = [
     "CampaignLock",
     "CampaignManifest",
     "CampaignMarkerError",
+    "CampaignShardingPlan",
     "CampaignSpec",
     "CampaignSummary",
     "ContentDigestMismatchError",
@@ -102,11 +111,13 @@ __all__ = [
     "ProducerInfo",
     "QuarantineFailedError",
     "ResourceRequirements",
+    "ShardSlice",
     "SlurmArrayExecutor",
     "SpecPartitionError",
     "StolenAttemptDiscarded",
     "StoreMissingError",
     "UnitValidationResult",
+    "WalltimeBudgetError",
     "aminx_compatible_row_payload",
     "build_manifest_row",
     "canonical_json_bytes",
@@ -115,11 +126,14 @@ __all__ = [
     "compute_unit_input_hash",
     "create_done_marker",
     "format_slurm_array_indices",
+    "format_slurm_time",
     "fsync_directory",
     "get_pending_row_indices",
     "normalize_json_value",
+    "per_unit_seconds_from_probe",
     "plan",
     "plan_campaign",
+    "plan_probe_sharding",
     "quarantine_output",
     "validate_unit_done",
 ]

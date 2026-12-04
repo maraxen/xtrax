@@ -17,6 +17,13 @@ from xtrax.run.digest import (
     numerics_env,
     source_fingerprint,
 )
+from xtrax.run.eval_reuse import (
+    EvalReuseDecision,
+    EvalStamp,
+    check_pre_eval_reuse,
+    partition_pending_evals,
+    write_eval_stamp,
+)
 from xtrax.run.ident import new_run_id
 from xtrax.run.memory_sink import MemorySink
 from xtrax.run.repro_floor import (
@@ -126,6 +133,11 @@ __all__ = [
     "SeedAssignment",
     "SeedEmissionInputError",
     "seed_assignment",
+    "EvalStamp",
+    "EvalReuseDecision",
+    "check_pre_eval_reuse",
+    "write_eval_stamp",
+    "partition_pending_evals",
     "DurableStoreError",
     "CommitConflictError",
     "UnknownPrefixError",
