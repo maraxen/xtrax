@@ -5,7 +5,6 @@ or runtime coupling to ``bathos``. All ``bathos`` imports are deferred to call
 time so this module stays importable when ``xtrax[controller]`` is absent.
 """
 
-import importlib
 import math
 import os
 import re
@@ -65,7 +64,7 @@ def resolve_bathos_provenance(run_id: str, *, catalog_dir: str = "") -> dict[str
 def _import_bathos_schema() -> Any:
     """Lazily import ``bathos.parity.schema``."""
     try:
-        bathos_schema = importlib.import_module("bathos.parity.schema")
+        import bathos.parity.schema as bathos_schema
     except ImportError as exc:
         raise ImportError("Install xtrax[controller] to map invariants onto bathos.parity") from exc
     return bathos_schema
@@ -74,8 +73,8 @@ def _import_bathos_schema() -> Any:
 def _import_bathos_evidence_modules() -> tuple[Any, Any]:
     """Lazily import ``bathos.parity.compared_call`` and ``bathos.parity.evidence``."""
     try:
-        bathos_compared_call = importlib.import_module("bathos.parity.compared_call")
-        bathos_evidence = importlib.import_module("bathos.parity.evidence")
+        import bathos.parity.compared_call as bathos_compared_call
+        import bathos.parity.evidence as bathos_evidence
     except ImportError as exc:
         raise ImportError(
             "Install xtrax[controller] to export bathos.parity cell evidence"
