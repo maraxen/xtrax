@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- new entries: add a file under changelog.d/ -->
 
+## [0.4.1b12] - 2026-12-06
+
+### Added
+
+- Added fail-closed two-directional checkpoint key accounting (`xtrax.checkpoint.accounting`: `account_checkpoint_keys`, `load_from_tree`, `CheckpointKeyError`) and wired it into `load_checkpoint` and `load_hf_weights`.
+- Added production-shape AOT memory ceiling probe (`xtrax.profiling.fit`: `MemoryCeilingReport`, `probe_aot_memory_ceiling`) and nested `jit`-in-loop jaxpr detection (`xtrax.profiling.jaxpr`: `NestedJitInLoopFinding`, `detect_nested_jit_in_loops`, `detect_nested_jit_in_loops_from_jaxpr`) (`#6867`).
+- Added checkpoint discrete topology persistence and fail-closed resume validation (`xtrax.checkpoint.topology`: `CheckpointTopologyError`, `TopologySignature`, `extract_topology_signature`, `validate_checkpoint_topology`, integrated into `save_checkpoint` and `load_checkpoint`) and perturbed re-initialization resume verification harness (`xtrax.testing.resume_harness`: `PerturbedResumeResult`, `verify_perturbed_reinit_resume`, `assert_topology_mismatch_rejected`) (`#6868`).
+- Added fail-closed pre-evaluation reuse verification (`xtrax.run.eval_reuse`: `EvalStamp`, `EvalReuseDecision`, `check_pre_eval_reuse`, `write_eval_stamp`, `partition_pending_evals`) and probe-derived SLURM walltime sharding (`xtrax.campaign.budgeting`: `WalltimeBudgetError`, `ShardSlice`, `CampaignShardingPlan`, `format_slurm_time`, `per_unit_seconds_from_probe`, `plan_probe_sharding`, integrated into `SlurmArrayExecutor`) (`#6869`).
+- Fixed zero-batch and zero-byte tiling OOM hazards in `ChunkedMap`, `ChunkedMapIterator`, `AxisSpec` (explicit `is_unsized` semantics for `default_batch_size=0`), `estimate_memory_theoretical`, `lowered_memory_estimate`, and `BatchPlanner`, and added per-op Pallas grid/block memory estimation hooks (`xtrax.tiling.op_memory`: `OpMemoryEstimator`, `PallasGridMemorySpec`, `estimate_pallas_grid_memory`, `register_op_memory_estimator`, `unregister_op_memory_estimator`, `get_op_memory_estimator`, `resolve_op_memory_bytes`, `AxisSpec.op_memory_hook`, `Op(..., memory_estimate=...)`) (`#6941`).
+- Added `xtrax.testing.invariants` (`build_structural_probe_payload`, `DynamicalDriftResult`, `verify_dynamical_drift`, `build_dynamical_probe_payload`) and wired 5-class `InvariantClass` verification (`STRUCTURAL`, `POINTWISE_NUMERICAL`, `DYNAMICAL_AMORTIZED`, `PERFORMANCE_RESOURCE`, `REGIME_PARETO`) plus `compare_probe_bundle` (`CellComparisonSpec`, `BundleVerdict`) multi-cell Pareto zero-regression vetoes in `xtrax.profiling.compare` and the `bathos.parity` translation bridge in `controller/profiling_bathos.py`.
+- Added persistent `TRITON_CACHE_DIR` & `myxcel` `provenance_root` isolation in `xtrax.jax_cache`, SLURM executors, and `xtrax profile`, cache-first Pass C PTX inspection (`ptx_mode`) with isolated fallback in `xtrax.profiling.kernel_probe`, JAX persistent-cache monitoring + `REJECT_COMPILE_TIME` / cache-laundering gating in `xtrax.profiling.compile_count` / `compare` / `xtrax.loop.compile_time_clock`, SM-arch-aware occupancy/FP64 cliff triage (`sm_80`/`sm_89`/`sm_90`/`sm_120`, shadow gate `v0.2.0`) and `CACHE_LAUNDERING`/`COMPILE_BLOWUP` algedonic signals, adaptive micro-kernel `n_wall` / `inner_repeats` timing, and fail-closed pushed-worktree provenance in `xtrax.profiling.record`.
+
 ## [0.4.1b11] - 2026-11-24
 
 ### Added

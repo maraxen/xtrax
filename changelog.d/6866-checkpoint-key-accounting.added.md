@@ -1,1 +1,0 @@
-- Added fail-closed two-directional checkpoint key accounting (`xtrax.checkpoint.accounting`: `account_checkpoint_keys`, `load_from_tree`, `CheckpointKeyError`) and wired it into `load_checkpoint` and `load_hf_weights`.
