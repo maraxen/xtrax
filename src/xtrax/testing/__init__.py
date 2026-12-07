@@ -16,6 +16,10 @@ from xtrax.testing.invariants import (
     build_structural_probe_payload,
     verify_dynamical_drift,
 )
+from xtrax.testing.kernel_parity import (
+    MaskedPaddingParityResult,
+    verify_masked_padding_parity,
+)
 from xtrax.testing.lanes import (
     CollapsedSamplerResult,
     DistributionalResult,
@@ -53,6 +57,7 @@ __all__ = [
     "DynamicalDriftResult",
     "InjectedSource",
     "KnobCoverage",
+    "MaskedPaddingParityResult",
     "NegativeControl",
     "NegativeControlError",
     "PerturbedResumeResult",
@@ -77,6 +82,7 @@ __all__ = [
     "require_negative_control",
     "teacher_forced_lane",
     "verify_dynamical_drift",
+    "verify_masked_padding_parity",
     "verify_perturbed_reinit_resume",
     "verify_triton_lowering",
 ]

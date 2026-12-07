@@ -24,9 +24,11 @@ Typical use::
 """
 
 import bisect
-from collections.abc import Callable, Sequence
+import math
+import warnings
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -195,6 +197,388 @@ def _normalize_axis(axis: int, ndim: int, *, op: str) -> int:
     if axis_norm < 0 or axis_norm >= ndim:
         raise IndexError(f"{op}: axis {axis} is out of range for ndim {ndim}.")
     return axis_norm
+
+
+def _validate_non_bool_int(value: Any, *, name: str, minimum: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}.")
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}.")
+    return int(value)
+
+
+def _validate_ladder(ladder: Sequence[int]) -> tuple[int, ...]:
+    if isinstance(ladder, (str, bytes, bytearray)) or not isinstance(ladder, Sequence):
+        raise TypeError(
+            f"ladder_rung: ladder must be a Sequence[int], got {type(ladder).__name__}."
+        )
+    if len(ladder) == 0:
+        raise ValueError("ladder_rung: ladder must be non-empty.")
+    rungs = tuple(_validate_non_bool_int(r, name="ladder_rung: rung", minimum=1) for r in ladder)
+    for idx in range(len(rungs) - 1):
+        if rungs[idx] >= rungs[idx + 1]:
+            raise ValueError(f"ladder_rung: ladder must be strictly ascending, got {rungs}.")
+    return rungs
+
+
+def _resolve_alignment_entry(
+    spec: int | Sequence[int] | None,
+    axis_index: int,
+    *,
+    source: str,
+) -> int | None:
+    if spec is None:
+        return None
+    if isinstance(spec, bool):
+        raise TypeError(f"ladder_rung: {source} must be an int or Sequence[int], got bool.")
+    if isinstance(spec, int):
+        return _validate_non_bool_int(spec, name=f"ladder_rung: {source}", minimum=1)
+    if isinstance(spec, (str, bytes, bytearray)) or not isinstance(spec, Sequence):
+        raise TypeError(
+            f"ladder_rung: {source} must be an int or Sequence[int], got {type(spec).__name__}."
+        )
+    if len(spec) == 0:
+        raise ValueError(f"ladder_rung: {source} sequence must be non-empty.")
+    if axis_index >= len(spec):
+        raise ValueError(
+            f"ladder_rung: axis_index {axis_index} out of bounds for {source} "
+            f"of length {len(spec)}."
+        )
+    return _validate_non_bool_int(
+        spec[axis_index], name=f"ladder_rung: {source}[{axis_index}]", minimum=1
+    )
+
+
+def _effective_alignment(
+    alignment: int | Sequence[int] | None,
+    op: Any | None,
+    axis_index: int,
+    alignment_policy: Literal["ceil_alignment", "ceil_lcm", "error"],
+) -> int:
+    explicit_a = _resolve_alignment_entry(alignment, axis_index, source="alignment")
+    op_spec = getattr(op, "block_alignment", None) if op is not None else None
+    op_a = _resolve_alignment_entry(op_spec, axis_index, source="op.block_alignment")
+    if explicit_a is not None and op_a is not None:
+        if explicit_a != op_a and alignment_policy == "error":
+            raise ValueError(
+                f"ladder_rung: explicit alignment {explicit_a} disagrees with "
+                f"op.block_alignment {op_a} at axis_index {axis_index}."
+            )
+        return math.lcm(explicit_a, op_a)
+    if explicit_a is not None:
+        return explicit_a
+    if op_a is not None:
+        return op_a
+    return 1
+
+
+def _ceil_multiple(value: int, step: int) -> int:
+    return ((value + step - 1) // step) * step
+
+
+def _adjust_rung_for_alignment(
+    val: int,
+    rungs: tuple[int, ...],
+    base_rung: int,
+    eff_align: int,
+    alignment_policy: Literal["ceil_alignment", "ceil_lcm", "error"],
+) -> int:
+    if alignment_policy == "error":
+        raise ValueError(
+            f"ladder_rung: base rung {base_rung} from ladder {rungs} is not divisible by "
+            f"effective alignment {eff_align}."
+        )
+    if alignment_policy == "ceil_alignment":
+        adjusted = _ceil_multiple(base_rung, eff_align)
+    elif val <= rungs[-1]:
+        aligned_rungs = [r for r in rungs if r >= val and r % eff_align == 0]
+        adjusted = aligned_rungs[0] if aligned_rungs else math.lcm(base_rung, eff_align)
+    else:
+        adjusted = _ceil_multiple(val, math.lcm(rungs[-1], eff_align))
+    warnings.warn(
+        f"ladder_rung: adjusted rung {base_rung} -> {adjusted} ({alignment_policy}) "
+        f"for alignment {eff_align}.",
+        UserWarning,
+        stacklevel=3,
+    )
+    return adjusted
+
+
+def ladder_rung(
+    value: int,
+    ladder: Sequence[int] = BUCKET_LADDER,
+    *,
+    overflow: Literal["multiple", "error"] = "multiple",
+    alignment: int | Sequence[int] | None = None,
+    op: Any | None = None,
+    axis_index: int = 0,
+    alignment_policy: Literal["ceil_alignment", "ceil_lcm", "error"] = "ceil_alignment",
+) -> int:
+    """Select an aligned bucket rung for ``value`` from ``ladder``.
+
+    Resolves the base rung from ``ladder`` (or a multiple of ``ladder[-1]`` when
+    ``overflow="multiple"``), then enforces divisibility by the effective block
+    alignment from ``alignment`` and/or ``op.block_alignment[axis_index]``.
+
+    Args:
+        value: Non-negative length along the target axis.
+        ladder: Strictly-ascending sequence of positive rungs.
+        overflow: Policy when ``value > ladder[-1]`` (``"multiple"`` or ``"error"``).
+        alignment: Optional explicit alignment (scalar or per-axis sequence).
+        op: Optional op exposing ``block_alignment``.
+        axis_index: Axis index into sequence-valued alignment specs.
+        alignment_policy: Conflict policy when ``base_rung % eff_alignment != 0``
+            (``"ceil_alignment"``, ``"ceil_lcm"``, or ``"error"``).
+
+    Returns:
+        Selected integer rung ``>= value`` divisible by the effective alignment.
+
+    Raises:
+        TypeError: If arguments have invalid types (e.g. ``bool`` for integers).
+        ValueError: If arguments are out of range, overflow is ``"error"``, or
+            ``alignment_policy == "error"`` encounters misalignment.
+    """
+    val = _validate_non_bool_int(value, name="ladder_rung: value", minimum=0)
+    rungs = _validate_ladder(ladder)
+    if overflow not in ("multiple", "error"):
+        raise ValueError(f"ladder_rung: invalid overflow policy {overflow!r}.")
+    if alignment_policy not in ("ceil_alignment", "ceil_lcm", "error"):
+        raise ValueError(f"ladder_rung: invalid alignment_policy {alignment_policy!r}.")
+    ax_idx = _validate_non_bool_int(axis_index, name="ladder_rung: axis_index", minimum=0)
+
+    if val <= rungs[-1]:
+        base_rung = rungs[bisect.bisect_left(rungs, val)]
+    elif overflow == "error":
+        raise ValueError(
+            f"ladder_rung: value {val} exceeds the largest rung {rungs[-1]} in {rungs}."
+        )
+    else:
+        base_rung = _ceil_multiple(val, rungs[-1])
+
+    eff_align = _effective_alignment(alignment, op, ax_idx, alignment_policy)
+    if eff_align <= 1 or base_rung % eff_align == 0:
+        return base_rung
+    return _adjust_rung_for_alignment(val, rungs, base_rung, eff_align, alignment_policy)
+
+
+def _normalize_axes_and_rungs(
+    axis: int | Sequence[int],
+    rung: int | Sequence[int],
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    if isinstance(axis, bool) or isinstance(axis, (str, bytes, bytearray)):
+        raise TypeError(
+            f"pad_to_rung: axis must be int or Sequence[int], got {type(axis).__name__}."
+        )
+    if isinstance(rung, bool) or isinstance(rung, (str, bytes, bytearray)):
+        raise TypeError(
+            f"pad_to_rung: rung must be int or Sequence[int], got {type(rung).__name__}."
+        )
+    axes = (axis,) if isinstance(axis, int) else tuple(axis)
+    rungs = (rung,) if isinstance(rung, int) else tuple(rung)
+    if not axes or not rungs:
+        raise ValueError("pad_to_rung: axis and rung must be non-empty.")
+    if len(axes) != len(rungs):
+        raise ValueError(
+            f"pad_to_rung: axis length ({len(axes)}) must match rung length ({len(rungs)})."
+        )
+    norm_axes = tuple(
+        _validate_non_bool_int(a, name="pad_to_rung: axis", minimum=-(10**9)) for a in axes
+    )
+    norm_rungs = tuple(
+        _validate_non_bool_int(r, name="pad_to_rung: rung", minimum=0) for r in rungs
+    )
+    if len(set(norm_axes)) != len(norm_axes):
+        raise ValueError(f"pad_to_rung: duplicate axes in {norm_axes}.")
+    return norm_axes, norm_rungs
+
+
+def _resolve_leaf_pairs(
+    ndim: int,
+    axes: tuple[int, ...],
+    rungs: tuple[int, ...],
+    *,
+    allow_missing_positive: bool = False,
+) -> list[tuple[int, int]]:
+    pairs: list[tuple[int, int]] = []
+    seen: set[int] = set()
+    for ax, r in zip(axes, rungs, strict=True):
+        if allow_missing_positive and ax >= ndim:
+            continue
+        norm_ax = _normalize_axis(ax, ndim, op="pad_to_rung")
+        if norm_ax in seen:
+            raise ValueError(
+                f"pad_to_rung: duplicate normalized axis {norm_ax} from {axes} for ndim={ndim}."
+            )
+        seen.add(norm_ax)
+        pairs.append((norm_ax, r))
+    if not pairs:
+        raise IndexError(f"pad_to_rung: no axes in {axes} apply to ndim {ndim}.")
+    return pairs
+
+
+def _pad_numpy_leaf(
+    leaf: Any,
+    axes: tuple[int, ...],
+    rungs: tuple[int, ...],
+    fill: Any,
+    *,
+    allow_missing_positive: bool = False,
+) -> np.ndarray:
+    arr = np.asarray(leaf)
+    pairs = _resolve_leaf_pairs(
+        arr.ndim, axes, rungs, allow_missing_positive=allow_missing_positive
+    )
+    pad_width = [(0, 0)] * arr.ndim
+    needs_pad = False
+    for norm_ax, target in pairs:
+        current = int(arr.shape[norm_ax])
+        if current > target:
+            raise ValueError(
+                f"pad_to_rung: cannot pad axis {norm_ax} from length {current} to rung {target}."
+            )
+        if current < target:
+            pad_width[norm_ax] = (0, target - current)
+            needs_pad = True
+    if not needs_pad:
+        return arr
+    return np.pad(arr, pad_width, mode="constant", constant_values=fill)
+
+
+def _validate_mask_fill(fills: Any, mask_key: str) -> None:
+    if not isinstance(fills, Mapping) or mask_key not in fills:
+        return
+    val = fills[mask_key]
+    if val not in (0, False):
+        raise ValueError(
+            f"pad_to_rung: mask_key {mask_key!r} fill must be 0 or False, got {val!r}."
+        )
+
+
+def _resolve_mapping_fill(fills: Any, key: str, arr: np.ndarray) -> Any:
+    if callable(fills):
+        return fills(key, arr)
+    if isinstance(fills, Mapping):
+        return fills.get(key, 0)
+    return fills
+
+
+def _synthesize_mask(
+    template: np.ndarray,
+    axes: tuple[int, ...],
+    rungs: tuple[int, ...],
+) -> np.ndarray:
+    pairs = _resolve_leaf_pairs(template.ndim, axes, rungs)
+    padded_shape = list(template.shape)
+    for norm_ax, target in pairs:
+        padded_shape[norm_ax] = target
+    mask = np.zeros(tuple(padded_shape), dtype=bool)
+    mask[tuple(slice(0, s) for s in template.shape)] = True
+    return mask
+
+
+def _pad_mapping_entry(
+    key: str,
+    arr: np.ndarray,
+    axes: tuple[int, ...],
+    rungs: tuple[int, ...],
+    fills: Any,
+    mask_key: str | None,
+) -> np.ndarray:
+    if mask_key is not None and key == mask_key:
+        mask_fill = False if arr.dtype == np.bool_ else 0
+        return _pad_numpy_leaf(arr, axes, rungs, mask_fill, allow_missing_positive=True)
+    fill_val = _resolve_mapping_fill(fills, key, arr)
+    return _pad_numpy_leaf(arr, axes, rungs, fill_val)
+
+
+def _pad_mapping(
+    arrays: Mapping[str, Any],
+    axes: tuple[int, ...],
+    rungs: tuple[int, ...],
+    fills: Any,
+    mask_key: str | None,
+) -> dict[str, Any]:
+    if mask_key is not None:
+        _validate_mask_fill(fills, mask_key)
+    out: dict[str, Any] = {}
+    template_leaf: np.ndarray | None = None
+    for key, val in arrays.items():
+        if val is None:
+            out[key] = None
+            continue
+        arr = np.asarray(val)
+        if template_leaf is None and key != mask_key:
+            template_leaf = arr
+        out[key] = _pad_mapping_entry(key, arr, axes, rungs, fills, mask_key)
+    if mask_key is not None and mask_key not in out:
+        if template_leaf is None:
+            raise ValueError(
+                f"pad_to_rung: cannot synthesize mask_key {mask_key!r} without an array leaf."
+            )
+        out[mask_key] = _synthesize_mask(template_leaf, axes, rungs)
+    return out
+
+
+def _is_scalar_tree(value: Any) -> bool:
+    leaves = jax.tree_util.tree_leaves(value)
+    return bool(leaves) and all(
+        isinstance(leaf, (int, float, bool, complex, np.number, np.bool_)) for leaf in leaves
+    )
+
+
+def pad_to_rung(
+    arrays: Any,
+    axis: int | Sequence[int],
+    rung: int | Sequence[int],
+    fills: Any = 0,
+    *,
+    mask_key: str | None = None,
+) -> Any:
+    """Host-side end-padding of array(s) or a Mapping to target bucket ``rung``(s).
+
+    Converts non-``None`` leaves with ``np.asarray`` and end-pads via ``np.pad``
+    (never ``jnp.pad``) across one or multiple ``(axis, rung)`` pairs. Prefix
+    slices match the unpadded inputs identically, and ``None`` leaves pass
+    through unchanged.
+
+    Caller-tested invariant: callers should verify in tests that prefix slices
+    match unpadded inputs, padded tails carry ``0``/``False`` on ``mask_key``
+    and exert zero effective weight in ops, and repeated device calls sharing a
+    rung incur zero backend recompilations after the first call.
+
+    Args:
+        arrays: Array-like, tuple/list pytree of array-likes, ``Mapping``, or ``None``.
+        axis: Single axis or sequence of axes to pad.
+        rung: Target rung length (or sequence matching ``axis``).
+        fills: Scalar pad value, per-key ``Mapping`` of fills, or ``fills(key, arr)``.
+        mask_key: Optional key in a ``Mapping`` identifying the valid-entry mask.
+            When present, padded with ``0``/``False``; when absent, synthesized as
+            a boolean mask matching the padded shape of the first array leaf.
+
+    Returns:
+        Host-padded NumPy structure matching ``arrays`` (plus synthesized
+        ``mask_key`` when requested and absent).
+
+    Raises:
+        TypeError: If ``axis`` or ``rung`` have invalid types.
+        ValueError: If ``axis``/``rung`` are empty, mismatched, negative rung,
+            duplicate axes, ``current > rung``, or non-zero fill for ``mask_key``.
+        IndexError: If any axis is out of bounds for a leaf's rank.
+    """
+    axes, rungs = _normalize_axes_and_rungs(axis, rung)
+    if arrays is None:
+        return None
+    if isinstance(arrays, Mapping):
+        return _pad_mapping(arrays, axes, rungs, fills, mask_key)
+    if mask_key is not None:
+        raise ValueError("pad_to_rung: mask_key requires arrays to be a Mapping.")
+    if hasattr(arrays, "shape") or _is_scalar_tree(arrays):
+        return _pad_numpy_leaf(arrays, axes, rungs, fills)
+    return jax.tree_util.tree_map(
+        lambda leaf: None if leaf is None else _pad_numpy_leaf(leaf, axes, rungs, fills),
+        arrays,
+        is_leaf=lambda x: x is None,
+    )
 
 
 def bucketize(xs: Any, bucket_size: int) -> tuple[Any, np.ndarray]:

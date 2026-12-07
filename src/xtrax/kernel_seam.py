@@ -33,7 +33,7 @@ switch, so do not wrap an inner op in its own ``jax.jit`` inside a reference.
 
 import contextlib
 import contextvars
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import update_wrapper
 from typing import Any, Literal, NamedTuple
@@ -203,6 +203,40 @@ def _structs(tree: Any) -> tuple[Any, list[tuple[tuple[int, ...], Any]]]:
     return treedef, [(tuple(leaf.shape), jnp.dtype(leaf.dtype)) for leaf in leaves]
 
 
+def _normalize_block_alignment(
+    block_alignment: int | Sequence[int] | None,
+) -> int | tuple[int, ...] | None:
+    """Validate and normalize ``Op.block_alignment``."""
+    if block_alignment is None:
+        return None
+    if isinstance(block_alignment, bool):
+        raise TypeError("Op block_alignment must be an int, Sequence[int], or None, got bool")
+    if isinstance(block_alignment, int):
+        if block_alignment < 1:
+            raise ValueError(f"Op block_alignment must be >= 1, got {block_alignment}")
+        return int(block_alignment)
+    if isinstance(block_alignment, (str, bytes, bytearray)) or not isinstance(
+        block_alignment, Sequence
+    ):
+        raise TypeError(
+            "Op block_alignment must be an int, Sequence[int], or None, "
+            f"got {type(block_alignment).__name__}"
+        )
+    if len(block_alignment) == 0:
+        raise ValueError("Op block_alignment sequence must be non-empty")
+    normalized: list[int] = []
+    for item in block_alignment:
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise TypeError(
+                "Op block_alignment sequence elements must be positive ints, "
+                f"got {type(item).__name__}"
+            )
+        if item < 1:
+            raise ValueError(f"Op block_alignment sequence elements must be >= 1, got {item}")
+        normalized.append(int(item))
+    return tuple(normalized)
+
+
 class Op:
     """A reference plus per-backend kernels behind one callable.
 
@@ -231,6 +265,9 @@ class Op:
     memory_estimate : Callable[..., int] or None
         Optional per-op memory estimator callable (e.g. Pallas grid/block
         memory hook) consumed by ``xtrax.tiling`` planning.
+    block_alignment : int, tuple of int, or None
+        Optional per-op alignment constraint (scalar or per-axis tuple of
+        positive integers) consumed by ``xtrax.tiling.ladder_rung``.
 
     Notes
     -----
@@ -247,6 +284,7 @@ class Op:
         name: str,
         context: Context | None = None,
         memory_estimate: Callable[..., int] | None = None,
+        block_alignment: int | Sequence[int] | None = None,
     ) -> None:
         """Store the pair and the per-backend implementations.
 
@@ -264,6 +302,9 @@ class Op:
             Context to select against. ``None`` is the default ``Context()``.
         memory_estimate : Callable[..., int] or None
             Optional per-op memory estimator callable.
+        block_alignment : int, Sequence of int, or None
+            Optional positive block-alignment constraint (sequences are
+            normalized to ``tuple[int, ...]``).
 
         Returns
         -------
@@ -280,6 +321,9 @@ class Op:
         self.context = Context() if context is None else context
         self.bound = context is not None
         self.memory_estimate = memory_estimate
+        self.block_alignment: int | tuple[int, ...] | None = _normalize_block_alignment(
+            block_alignment
+        )
         self._built: dict[tuple[str, str], Callable[..., Any]] = {}
         # updated=(): copying reference.__dict__ would overwrite these fields when the
         # reference is itself an Op.
@@ -330,6 +374,7 @@ class Op:
             self.name,
             ctx,
             memory_estimate=self.memory_estimate,
+            block_alignment=self.block_alignment,
         )
 
     def select(self, ctx: Context | None = None) -> OpSelection:
@@ -678,6 +723,7 @@ def op(
     name: str | None = None,
     context: Context | None = None,
     memory_estimate: Callable[..., int] | None = None,
+    block_alignment: int | Sequence[int] | None = None,
 ) -> Op:
     """Pair a plain-JAX reference with per-backend kernels.
 
@@ -712,6 +758,9 @@ def op(
     memory_estimate : Callable[..., int] or None
         Optional per-op memory estimator callable (e.g. Pallas grid/block
         memory hook) stored on the returned ``Op``.
+    block_alignment : int, Sequence of int, or None
+        Optional positive block-alignment constraint (scalar or per-axis
+        sequence normalized to ``tuple[int, ...]``) stored on the returned ``Op``.
 
     Returns
     -------
@@ -726,4 +775,5 @@ def op(
         label,
         context,
         memory_estimate=memory_estimate,
+        block_alignment=block_alignment,
     )

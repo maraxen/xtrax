@@ -21,11 +21,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from xtrax.intent.context import Context
 from xtrax.kernel_seam import VjpKernel
 from xtrax.testing.lanes import NegativeControlError
 
 __all__ = [
     "KernelParityError",
+    "MaskedPaddingParityResult",
     "ParityResult",
     "ProbeParityPayload",
     "VjpParityResult",
@@ -41,6 +43,7 @@ __all__ = [
     "require_vjp_controls_red",
     "scale_error_control",
     "scale_relative_atol",
+    "verify_masked_padding_parity",
     "vjp_parity",
 ]
 
@@ -759,4 +762,415 @@ def evaluate_kernel_parity_for_probe(
         rel=rel,
         vjp_result=vjp_res,
         corrupted_output=corr_out,
+    )
+
+
+@dataclass(frozen=True)
+class MaskedPaddingParityResult:
+    """Outcome of verifying masked-padding parity across kernel and reference paths.
+
+    Attributes
+    ----------
+    ok : bool
+        True when reference and kernel outputs match their unpadded counterparts
+        within ``atol``, kernel agrees with reference on the valid slice, padded
+        entries have zero weight leak, and the negative control diverges.
+    reference_max_abs_err : float
+        Max absolute error between padded-valid and unpadded reference outputs.
+    kernel_max_abs_err : float
+        Max absolute error between padded-valid and unpadded kernel outputs.
+    padded_weight_leak_max : float
+        Max output change on valid positions when padded non-mask tail entries
+        are perturbed with large sentinel values while holding mask at 0.
+    negative_control_failed : bool
+        True when the negative-control run failed parity (diverged beyond
+        ``atol``), as required for a non-vacuous test. If the negative control
+        still passes parity, :class:`NegativeControlError` is raised.
+    detail : str
+        Human-readable summary of the parity check.
+    """
+
+    ok: bool
+    reference_max_abs_err: float
+    kernel_max_abs_err: float
+    padded_weight_leak_max: float
+    negative_control_failed: bool
+    detail: str
+
+
+def _slice_leaf_to_shape(padded_leaf: Any, unpadded_leaf: Any) -> Any:
+    p_arr = np.asarray(padded_leaf)
+    u_arr = np.asarray(unpadded_leaf)
+    if p_arr.ndim != u_arr.ndim or any(ps < us for ps, us in zip(p_arr.shape, u_arr.shape)):
+        raise KernelParityError(
+            f"padded output leaf shape {p_arr.shape} is incompatible with "
+            f"unpadded output leaf shape {u_arr.shape}"
+        )
+    if u_arr.ndim == 0 or p_arr.shape == u_arr.shape:
+        return padded_leaf
+    return padded_leaf[tuple(slice(0, s) for s in u_arr.shape)]
+
+
+def _extract_valid_output(
+    padded_out: Any,
+    unpadded_ref: Any,
+    valid_slices: tuple[slice, ...] | Callable[[Any], Any] | None,
+) -> Any:
+    if isinstance(valid_slices, tuple):
+        return jax.tree.map(lambda leaf: leaf[valid_slices], padded_out)
+    if valid_slices is not None:
+        return valid_slices(padded_out)
+    p_leaves, p_def = jax.tree.flatten(padded_out)
+    u_leaves, u_def = jax.tree.flatten(unpadded_ref)
+    if p_def != u_def:
+        raise KernelParityError(f"padded output structure {p_def} != unpadded {u_def}")
+    sliced = [_slice_leaf_to_shape(p, u) for p, u in zip(p_leaves, u_leaves, strict=True)]
+    return jax.tree.unflatten(u_def, sliced)
+
+
+def _compare_leaf_with_atol(
+    idx: int,
+    g_arr: np.ndarray,
+    w_arr: np.ndarray,
+    *,
+    atol: float,
+) -> tuple[float, int, str | None]:
+    if g_arr.shape != w_arr.shape or g_arr.dtype != w_arr.dtype:
+        return 0.0, 0, f"leaf {idx}: {g_arr.dtype}{g_arr.shape} != {w_arr.dtype}{w_arr.shape}"
+    if not _is_inexact(w_arr):
+        bad = int(np.sum(g_arr != w_arr))
+        msg = f"leaf {idx}: {bad} integer/bool elements differ" if bad else None
+        return 0.0, bad, msg
+    g_f, w_f = g_arr.astype(np.float64), w_arr.astype(np.float64)
+    if not (np.all(np.isfinite(g_f)) and np.all(np.isfinite(w_f))):
+        return float("inf"), 0, f"leaf {idx}: non-finite float output"
+    err = float(np.max(np.abs(g_f - w_f), initial=0.0))
+    msg = f"leaf {idx}: max|diff| {err:.3e} > {atol:.3e}" if not err <= atol else None
+    return err, 0, msg
+
+
+def _compare_with_atol(got: Any, want: Any, *, atol: float) -> tuple[bool, float, int, str]:
+    got_leaves, got_def = jax.tree.flatten(got)
+    want_leaves, want_def = jax.tree.flatten(want)
+    if got_def != want_def:
+        return False, float("inf"), 0, f"structure {got_def} != {want_def}"
+    max_err = 0.0
+    int_bad = 0
+    detail: list[str] = []
+    for idx, (g, w) in enumerate(zip(got_leaves, want_leaves, strict=True)):
+        err, bad, msg = _compare_leaf_with_atol(idx, np.asarray(g), np.asarray(w), atol=atol)
+        max_err = max(max_err, err)
+        int_bad += bad
+        if msg is not None:
+            detail.append(msg)
+    return not detail, max_err, int_bad, "; ".join(detail)
+
+
+def _restore_array_type(arr: np.ndarray, template: Any) -> Any:
+    if isinstance(template, jax.Array):
+        return jnp.asarray(arr, dtype=template.dtype)
+    return arr
+
+
+def _resolve_mask_arg_index(mask_arg_index: int | None, n_args: int) -> int | None:
+    if mask_arg_index is None:
+        return None
+    idx = mask_arg_index if mask_arg_index >= 0 else n_args + mask_arg_index
+    if idx < 0 or idx >= n_args:
+        raise IndexError(f"mask_arg_index {mask_arg_index} out of range for {n_args} arguments")
+    return idx
+
+
+def _find_positional_mask_array(args: tuple[Any, ...], mask_idx: int | None) -> np.ndarray | None:
+    if mask_idx is None:
+        return None
+    leaves = jax.tree.flatten(args[mask_idx])[0]
+    if len(leaves) == 1 and hasattr(leaves[0], "shape"):
+        return np.asarray(leaves[0])
+    return None
+
+
+def _is_mask_leaf(
+    leaf: Any,
+    *,
+    arg_idx: int,
+    mask_idx: int | None,
+    mapping_key: str | None = None,
+) -> bool:
+    if mask_idx is not None and arg_idx == mask_idx:
+        return True
+    if mapping_key == "mask":
+        return True
+    if mask_idx is None and hasattr(leaf, "dtype"):
+        return bool(np.asarray(leaf).dtype == np.bool_)
+    return False
+
+
+def _tail_boolean_mask(
+    p_arr: np.ndarray,
+    u_arr: np.ndarray,
+    mask_arr: np.ndarray | None,
+) -> np.ndarray:
+    tail = np.zeros(p_arr.shape, dtype=bool)
+    if p_arr.shape != u_arr.shape:
+        if p_arr.ndim != u_arr.ndim or any(ps < us for ps, us in zip(p_arr.shape, u_arr.shape)):
+            raise KernelParityError(
+                f"padded arg shape {p_arr.shape} is incompatible with unpadded shape {u_arr.shape}"
+            )
+        tail[:] = True
+        tail[tuple(slice(0, s) for s in u_arr.shape)] = False
+    if mask_arr is not None and mask_arr.ndim <= p_arr.ndim:
+        if p_arr.shape[: mask_arr.ndim] == mask_arr.shape:
+            expanded = mask_arr.reshape(mask_arr.shape + (1,) * (p_arr.ndim - mask_arr.ndim))
+            tail |= expanded == 0
+    return tail
+
+
+def _perturb_leaf_tail(p_leaf: Any, u_leaf: Any, mask_arr: np.ndarray | None) -> Any:
+    if not hasattr(p_leaf, "shape") or not hasattr(u_leaf, "shape"):
+        return p_leaf
+    p_arr = np.asarray(p_leaf).copy()
+    u_arr = np.asarray(u_leaf)
+    tail = _tail_boolean_mask(p_arr, u_arr, mask_arr)
+    if not bool(tail.any()):
+        return p_leaf
+    if _is_inexact(p_arr):
+        sentinel = np.where(p_arr == 1000.0, -1000.0, 1000.0).astype(p_arr.dtype)
+        p_arr[tail] = sentinel[tail]
+    else:
+        sentinel = np.where(p_arr == 0, 1, 0).astype(p_arr.dtype)
+        p_arr[tail] = sentinel[tail]
+    return _restore_array_type(p_arr, p_leaf)
+
+
+def _perturb_arg_pair(
+    p_arg: Any,
+    u_arg: Any,
+    *,
+    arg_idx: int,
+    mask_idx: int | None,
+    pos_mask: np.ndarray | None,
+) -> Any:
+    if isinstance(p_arg, Mapping) and isinstance(u_arg, Mapping):
+        local_mask = np.asarray(p_arg["mask"]) if "mask" in p_arg else pos_mask
+        out: dict[Any, Any] = {}
+        for key, p_val in p_arg.items():
+            if _is_mask_leaf(p_val, arg_idx=arg_idx, mask_idx=mask_idx, mapping_key=str(key)):
+                out[key] = p_val
+            elif key in u_arg:
+                out[key] = _perturb_leaf_tail(p_val, u_arg[key], local_mask)
+            else:
+                out[key] = p_val
+        return out
+    p_leaves, p_def = jax.tree.flatten(p_arg)
+    u_leaves, u_def = jax.tree.flatten(u_arg)
+    if p_def != u_def:
+        raise KernelParityError(f"arg {arg_idx}: padded structure {p_def} != unpadded {u_def}")
+    perturbed = [
+        p
+        if _is_mask_leaf(p, arg_idx=arg_idx, mask_idx=mask_idx)
+        else _perturb_leaf_tail(p, u, pos_mask)
+        for p, u in zip(p_leaves, u_leaves, strict=True)
+    ]
+    return jax.tree.unflatten(p_def, perturbed)
+
+
+def _perturb_tail_args(
+    padded_args: tuple[Any, ...],
+    unpadded_args: tuple[Any, ...],
+    mask_idx: int | None,
+) -> tuple[Any, ...]:
+    pos_mask = _find_positional_mask_array(padded_args, mask_idx)
+    return tuple(
+        _perturb_arg_pair(p, u, arg_idx=i, mask_idx=mask_idx, pos_mask=pos_mask)
+        for i, (p, u) in enumerate(zip(padded_args, unpadded_args, strict=True))
+    )
+
+
+def _unmask_leaf(p_leaf: Any, u_leaf: Any) -> tuple[Any, bool]:
+    if not hasattr(p_leaf, "shape") or not hasattr(u_leaf, "shape"):
+        return p_leaf, False
+    p_arr = np.asarray(p_leaf).copy()
+    u_arr = np.asarray(u_leaf)
+    region = _tail_boolean_mask(p_arr, u_arr, p_arr)
+    if not bool(region.any()):
+        return p_leaf, False
+    p_arr[region] = True if p_arr.dtype == np.bool_ else 1
+    return _restore_array_type(p_arr, p_leaf), True
+
+
+def _unmask_arg_pair(
+    p_arg: Any,
+    u_arg: Any,
+    *,
+    arg_idx: int,
+    mask_idx: int | None,
+) -> tuple[Any, bool]:
+    if isinstance(p_arg, Mapping) and isinstance(u_arg, Mapping):
+        changed = False
+        out: dict[Any, Any] = {}
+        for key, p_val in p_arg.items():
+            if _is_mask_leaf(p_val, arg_idx=arg_idx, mask_idx=mask_idx, mapping_key=str(key)):
+                new_val, leaf_changed = _unmask_leaf(p_val, u_arg.get(key, p_val))
+                out[key] = new_val
+                changed = changed or leaf_changed
+            else:
+                out[key] = p_val
+        return out, changed
+    p_leaves, p_def = jax.tree.flatten(p_arg)
+    u_leaves, _ = jax.tree.flatten(u_arg)
+    changed = False
+    out_leaves: list[Any] = []
+    for p, u in zip(p_leaves, u_leaves, strict=True):
+        if _is_mask_leaf(p, arg_idx=arg_idx, mask_idx=mask_idx):
+            new_leaf, leaf_changed = _unmask_leaf(p, u)
+            out_leaves.append(new_leaf)
+            changed = changed or leaf_changed
+        else:
+            out_leaves.append(p)
+    return jax.tree.unflatten(p_def, out_leaves), changed
+
+
+def _unmask_padded_args(
+    tail_args: tuple[Any, ...],
+    unpadded_args: tuple[Any, ...],
+    mask_idx: int | None,
+) -> tuple[tuple[Any, ...], bool]:
+    any_changed = False
+    out_args: list[Any] = []
+    for i, (p, u) in enumerate(zip(tail_args, unpadded_args, strict=True)):
+        new_arg, changed = _unmask_arg_pair(p, u, arg_idx=i, mask_idx=mask_idx)
+        out_args.append(new_arg)
+        any_changed = any_changed or changed
+    return tuple(out_args), any_changed
+
+
+def _assert_forward_masked_parity(
+    ref_op: Any,
+    kern_op: Any,
+    unpadded_args: tuple[Any, ...],
+    padded_args: tuple[Any, ...],
+    *,
+    valid_slices: tuple[slice, ...] | Callable[[Any], Any] | None,
+    atol: float,
+) -> tuple[Any, Any, float, float]:
+    ref_unpadded = ref_op(*unpadded_args)
+    kern_unpadded = kern_op(*unpadded_args)
+    ref_padded_valid = _extract_valid_output(ref_op(*padded_args), ref_unpadded, valid_slices)
+    kern_padded_valid = _extract_valid_output(kern_op(*padded_args), kern_unpadded, valid_slices)
+
+    checks = (
+        ("reference padded vs unpadded", ref_padded_valid, ref_unpadded),
+        ("kernel padded vs unpadded", kern_padded_valid, kern_unpadded),
+        ("kernel vs reference (unpadded)", kern_unpadded, ref_unpadded),
+        ("kernel vs reference (padded valid)", kern_padded_valid, ref_padded_valid),
+    )
+    errs: list[float] = []
+    for label, got, want in checks:
+        ok, err, _, msg = _compare_with_atol(got, want, atol=atol)
+        if not ok:
+            raise KernelParityError(f"masked padding parity failed ({label}): {msg}")
+        errs.append(err)
+    return ref_unpadded, kern_unpadded, errs[0], errs[1]
+
+
+def verify_masked_padding_parity(
+    op_obj: Any,
+    unpadded_args: tuple[Any, ...],
+    padded_args: tuple[Any, ...],
+    *,
+    valid_slices: tuple[slice, ...] | Callable[[Any], Any] | None = None,
+    mask_arg_index: int | None = None,
+    atol: float = 1e-5,
+    kernel_context: Any = None,
+    reference_context: Any = None,
+    corrupt_padded: Callable[[tuple[Any, ...]], tuple[Any, ...]] | None = None,
+    require_pallas_call: bool = False,
+) -> MaskedPaddingParityResult:
+    """Verify masked-padding parity across both reference and kernel paths of ``op_obj``.
+
+    Evaluates ``op_obj`` under a reference context and a kernel context on both
+    ``unpadded_args`` and ``padded_args``, checks valid-slice parity within
+    ``atol``, perturbs padded tail entries while holding masks at zero to verify
+    zero weight leak, and enforces a non-vacuous negative control (unmasking
+    ``mask=1`` on the tail-perturbed args when ``corrupt_padded`` is ``None``).
+
+    Returns:
+        :class:`MaskedPaddingParityResult` with ``negative_control_failed=True``
+        when the negative control diverges beyond ``atol`` as required.
+
+    Raises:
+        KernelParityError: If kernel selection falls back to reference,
+            ``require_pallas_call=True`` finds no ``pallas_call``, or valid-slice
+            outputs / tail-leak checks exceed ``atol``.
+        NegativeControlError: If no mask/padding can be unmasked or the negative
+            control still passes parity within ``atol``.
+    """
+    if len(unpadded_args) != len(padded_args):
+        raise ValueError(
+            f"unpadded_args ({len(unpadded_args)}) and padded_args ({len(padded_args)}) "
+            "must have the same arity"
+        )
+    mask_idx = _resolve_mask_arg_index(mask_arg_index, len(padded_args))
+    ref_ctx = Context(kernels=False) if reference_context is None else reference_context
+    kern_ctx = Context(kernels=True) if kernel_context is None else kernel_context
+    ref_op = op_obj.with_context(ref_ctx)
+    kern_op = op_obj.with_context(kern_ctx)
+    if ref_op.select().form != "reference":
+        raise KernelParityError(
+            f"reference_context selected non-reference: {ref_op.select().reason}"
+        )
+    if kern_op.select().form == "reference":
+        raise KernelParityError(f"kernel_context fell back to reference: {kern_op.select().reason}")
+    if require_pallas_call:
+        assert_kernel_ran(kern_op, *padded_args)
+
+    ref_unpadded, kern_unpadded, ref_err, kern_err = _assert_forward_masked_parity(
+        ref_op, kern_op, unpadded_args, padded_args, valid_slices=valid_slices, atol=atol
+    )
+
+    tail_perturbed = _perturb_tail_args(padded_args, unpadded_args, mask_idx)
+    ref_leak_out = _extract_valid_output(ref_op(*tail_perturbed), ref_unpadded, valid_slices)
+    kern_leak_out = _extract_valid_output(kern_op(*tail_perturbed), kern_unpadded, valid_slices)
+    ref_leak_ok, ref_leak_err, _, ref_leak_msg = _compare_with_atol(
+        ref_leak_out, ref_unpadded, atol=atol
+    )
+    kern_leak_ok, kern_leak_err, _, kern_leak_msg = _compare_with_atol(
+        kern_leak_out, kern_unpadded, atol=atol
+    )
+    leak_max = max(ref_leak_err, kern_leak_err)
+    if not (ref_leak_ok and kern_leak_ok):
+        raise KernelParityError(
+            f"padded weight leak exceeded atol={atol}: "
+            f"ref=({ref_leak_msg or 'ok'}), kern=({kern_leak_msg or 'ok'})"
+        )
+
+    if corrupt_padded is not None:
+        neg_args = tuple(corrupt_padded(padded_args))
+    else:
+        neg_args, unmasked = _unmask_padded_args(tail_perturbed, unpadded_args, mask_idx)
+        if not unmasked:
+            raise NegativeControlError(
+                "default negative control found no mask entries to unmask; supply corrupt_padded"
+            )
+
+    ref_neg_valid = _extract_valid_output(ref_op(*neg_args), ref_unpadded, valid_slices)
+    kern_neg_valid = _extract_valid_output(kern_op(*neg_args), kern_unpadded, valid_slices)
+    ref_neg_ok = _compare_with_atol(ref_neg_valid, ref_unpadded, atol=atol)[0]
+    kern_neg_ok = _compare_with_atol(kern_neg_valid, kern_unpadded, atol=atol)[0]
+    if ref_neg_ok and kern_neg_ok:
+        raise NegativeControlError(
+            "masked-padding negative control still passes parity within atol"
+        )
+
+    return MaskedPaddingParityResult(
+        ok=True,
+        reference_max_abs_err=ref_err,
+        kernel_max_abs_err=kern_err,
+        padded_weight_leak_max=leak_max,
+        negative_control_failed=True,
+        detail=(
+            f"ref_err={ref_err:.3e}, kern_err={kern_err:.3e}, "
+            f"leak_max={leak_max:.3e}, negative_control_failed=True"
+        ),
     )

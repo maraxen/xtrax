@@ -3,7 +3,8 @@
 CORE exports (stable, always available):
     AxisSpec, BatchPlanner, BatchPlan, AxisDecision, declare_varying_inputs
     Vmap, ChunkedMap, Scan, ScanTransition, Bucket, select_bucket, bucketize,
-    BUCKET_LADDER, valid_span, select_rung, trim_axis, pad_axis
+    BUCKET_LADDER, valid_span, select_rung, ladder_rung, trim_axis, pad_axis,
+    pad_to_rung
     WhileCarry, StaticWhile, WhileBodyFn, WhileCondFn, fixed_step_count_cond
     make_axis_dispatch, axis_dispatch, DispatchRejected
     CarrySpec, CarryShape, DedupSpec
@@ -26,7 +27,9 @@ from xtrax.tiling.bucket import (
     BatchedCapacityState,
     BucketDispatcher,
     bucketize,
+    ladder_rung,
     pad_axis,
+    pad_to_rung,
     select_bucket,
     select_rung,
     trim_axis,
@@ -103,8 +106,10 @@ __all__ = [
     "bucketize",
     "valid_span",
     "select_rung",
+    "ladder_rung",
     "trim_axis",
     "pad_axis",
+    "pad_to_rung",
     "ScanTransition",
     "WhileCarry",
     "StaticWhile",

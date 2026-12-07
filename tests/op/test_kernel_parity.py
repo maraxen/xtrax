@@ -18,6 +18,7 @@ from xtrax.intent import Context
 from xtrax.kernel_seam import VjpKernel, op
 from xtrax.testing.kernel_parity import (
     KernelParityError,
+    MaskedPaddingParityResult,
     assert_kernel_parity,
     assert_kernel_ran,
     assert_vjp_parity,
@@ -28,6 +29,7 @@ from xtrax.testing.kernel_parity import (
     require_vjp_controls_red,
     scale_error_control,
     scale_relative_atol,
+    verify_masked_padding_parity,
     vjp_parity,
 )
 from xtrax.testing.lanes import NegativeControlError
@@ -194,3 +196,43 @@ def test_an_all_ones_cotangent_would_miss_a_row_permutation():
     )
     # ... while the random-cotangent gate sees it.
     assert not vjp_parity(permuted, matmul_reference, (x, w), key=KEY).ok
+
+
+def test_verify_masked_padding_parity_exported_and_checks_kernel_and_reference():
+    from jax.experimental import pallas as pl
+
+    import xtrax.testing as testing
+
+    assert testing.MaskedPaddingParityResult is MaskedPaddingParityResult
+    assert testing.verify_masked_padding_parity is verify_masked_padding_parity
+
+    def masked_sum_ref(x, mask):
+        return jnp.sum(jnp.where(mask > 0, x * 2.0, 0.0), axis=-1)
+
+    def _masked_sum_body(x_ref, m_ref, o_ref):
+        o_ref[...] = jnp.sum(jnp.where(m_ref[...] > 0, x_ref[...] * 2.0, 0.0))
+
+    def masked_sum_kernel(x, mask):
+        return pl.pallas_call(
+            _masked_sum_body,
+            out_shape=jax.ShapeDtypeStruct((), x.dtype),
+            interpret=True,
+        )(x, mask)
+
+    summed_op = op(masked_sum_ref, kernels={"cpu": masked_sum_kernel}, block_alignment=8)
+    x_unpad = jnp.arange(1, 6, dtype=jnp.float32)
+    m_unpad = jnp.ones((5,), dtype=jnp.int32)
+    x_pad = jnp.pad(x_unpad, (0, 3), constant_values=0.0)
+    m_pad = jnp.pad(m_unpad, (0, 3), constant_values=0)
+
+    res = verify_masked_padding_parity(
+        summed_op,
+        (x_unpad, m_unpad),
+        (x_pad, m_pad),
+        mask_arg_index=1,
+        kernel_context=Context(kernels=True, backend="cpu"),
+        require_pallas_call=True,
+    )
+    assert res.ok
+    assert res.negative_control_failed is True
+    assert res.padded_weight_leak_max <= 1e-5
