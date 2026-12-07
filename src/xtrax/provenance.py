@@ -25,7 +25,7 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any, Literal
 
-RELATIONSHIPS = frozenset({"vendored", "ported", "derived", "inspired"})
+RELATIONSHIPS = frozenset({"vendored", "ported", "derived", "inspired", "clean_room"})
 _FIELD_NAMES = frozenset({"upstream", "relationship", "revision", "licence", "waiver_reason"})
 _SPDX_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-+]*$")
 _DECLARATION = "__provenance__"
@@ -43,7 +43,7 @@ class Provenance:
 
     ``upstream`` is a repository URL or name. ``revision`` is a commit sha or
     a tag. ``licence`` is an SPDX identifier. ``relationship`` is one of
-    ``vendored``, ``ported``, ``derived``, or ``inspired``. When a revision
+    ``vendored``, ``ported``, ``derived``, ``inspired``, or ``clean_room``. When a revision
     or a licence cannot be stated, ``waiver_reason`` records why.
     """
 
