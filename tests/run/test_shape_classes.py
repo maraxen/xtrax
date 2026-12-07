@@ -286,3 +286,82 @@ def test_measure_unit_compile_telemetry_zero_recompile_and_negative_control() ->
     bad_summary = summarize_compile_classes([t0.to_dict(), t1.to_dict(), t_bad.to_dict()])["L=8"]
     assert bad_summary.zero_recompile_after_first is False
     assert bad_summary.subsequent_unit_keys == ("u_bad",)
+
+
+def test_empty_inputs_for_grouping_restore_and_summary() -> None:
+    """Empty unit lists and record lists return well-typed empty structures."""
+    grouped = group_units_by_key([], lambda u: u)
+    assert grouped == GroupedUnits(
+        ordered_units=(),
+        ordered_keys=(),
+        manifest_indices=(),
+        groups=(),
+        errors=(),
+    )
+    assert grouped.restore_order([]) == []
+    assert restore_manifest_order([], []) == []
+    assert summarize_compile_classes([]) == {}
+
+
+@pytest.mark.parametrize(
+    ("bad_alignment", "exc_type"),
+    [
+        (True, TypeError),
+        (False, TypeError),
+        ([8, True], TypeError),
+        ((False, 8), TypeError),
+        (["8"], TypeError),
+        (0, ValueError),
+        (-4, ValueError),
+        ((), ValueError),
+        ([], ValueError),
+        ((8, 0), ValueError),
+        ([0, 8], ValueError),
+        ((8, -2), ValueError),
+    ],
+)
+def test_op_compile_key_rejects_invalid_block_alignment(
+    bad_alignment: Any, exc_type: type[Exception]
+) -> None:
+    """Reject bool, non-int, empty, and non-positive block_alignment in scalar/sequence forms."""
+    my_op = op(lambda x: x, name="align_check_op")
+    with pytest.raises(exc_type):
+        op_compile_key(my_op, (4, 8), backend="cpu", block_alignment=bad_alignment)
+
+
+def test_measure_unit_compile_telemetry_exception_retry_preserves_first_in_process() -> None:
+    """A failed attempt must not mark the shape class seen before retry succeeds."""
+    reset_process_shape_class_tracker()
+    k_retry = CompileKey(shape_class="L=32", op_name="retry_op", backend="cpu")
+
+    @jax.jit
+    def add_two(x: jax.Array) -> jax.Array:
+        return x + 2.0
+
+    def flaky_fn(x: jax.Array) -> jax.Array:
+        raise RuntimeError("transient compile/runtime failure")
+
+    with pytest.raises(RuntimeError, match="transient"):
+        measure_unit_compile_telemetry(
+            flaky_fn,
+            jnp.arange(32, dtype=jnp.float32),
+            unit_key="u_fail",
+            compile_key=k_retry,
+        )
+
+    out_ok, t_retry = measure_unit_compile_telemetry(
+        add_two,
+        jnp.arange(32, dtype=jnp.float32),
+        unit_key="u_retry_ok",
+        compile_key=k_retry,
+    )
+    assert float(out_ok[0]) == 2.0
+    assert t_retry.first_unit_of_class_in_process is True
+
+    _, t_next = measure_unit_compile_telemetry(
+        add_two,
+        jnp.ones((32,), dtype=jnp.float32),
+        unit_key="u_next",
+        compile_key=k_retry,
+    )
+    assert t_next.first_unit_of_class_in_process is False

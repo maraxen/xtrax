@@ -30,7 +30,7 @@ def step(x):
 kept = np.asarray(step(jnp.asarray(padded)))[mask]         # (100,)
 ```
 
-Verify: `src/xtrax/tiling/plan.py:41-44` (`bucket_boundaries`), `src/xtrax/tiling/strategy.py:105-122` (`Bucket`), `src/xtrax/tiling/bucket.py:40-73` (`BUCKET_LADDER`, `select_bucket`), `src/xtrax/tiling/bucket.py:304-568` (`ladder_rung`, `pad_to_rung`), `src/xtrax/tiling/bucket.py:571` (`bucketize`), `src/xtrax/export/rings.py:98` (`BUCKET_LADDER`).
+Verify: `src/xtrax/tiling/plan.py:169` (`bucket_boundaries`), `src/xtrax/tiling/strategy.py:113-132` (`Bucket`), `src/xtrax/tiling/bucket.py:40-72` (`BUCKET_LADDER`, `select_bucket`), `src/xtrax/tiling/bucket.py:307-592` (`ladder_rung`, `pad_to_rung`), `src/xtrax/tiling/bucket.py:595` (`bucketize`), `src/xtrax/export/rings.py:80-83` (`BUCKET_LADDER`).
 
 ## Host pad, one compile per rung
 
@@ -42,7 +42,7 @@ The jitted step closes over the rung length only. A later call with a different 
 
 `Bucket` is a plan descriptor. `axis_dispatch(Bucket(...), fn, xs)` raises `TypeError`. Pad on the host, then dispatch the per-rung compute with `Vmap` or `ChunkedMap`.
 
-Verify: `src/xtrax/tiling/bucket.py:1-19`, `src/xtrax/tiling/dispatch.py:202-210`.
+Verify: `src/xtrax/tiling/bucket.py:1-24`, `src/xtrax/tiling/dispatch.py:206-214`.
 
 ## Multi-axis block-aligned bucketing (`ladder_rung` + `pad_to_rung`)
 
@@ -87,6 +87,13 @@ rung_1 = ladder_rung(feat_len, BUCKET_LADDER, op=my_op, axis_index=1)  # 128 (mu
 
 batch = {"x": np.ones((seq_len, feat_len), dtype=np.float32)}
 padded = pad_to_rung(batch, axis=(0, 1), rung=(rung_0, rung_1), mask_key="mask")
+
+other_batch = {"x": np.ones((40, 65), dtype=np.float32)}
+other_rung_0 = ladder_rung(40, BUCKET_LADDER, op=my_op, axis_index=0)  # 64
+other_rung_1 = ladder_rung(65, BUCKET_LADDER, op=my_op, axis_index=1)  # 128
+padded_other = pad_to_rung(
+    other_batch, axis=(0, 1), rung=(other_rung_0, other_rung_1), mask_key="mask"
+)
 
 key = op_compile_key(my_op, (rung_0, rung_1), ctx=Context(kernels=True, backend="cpu"))
 

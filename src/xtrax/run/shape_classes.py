@@ -326,20 +326,31 @@ def _resolve_interpret(
     return False
 
 
+def _validate_block_alignment_int(value: Any, *, context: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{context} must be positive int, got {type(value).__name__}")
+    if value < 1:
+        raise ValueError(f"{context} must be >= 1, got {value}")
+    return int(value)
+
+
 def _normalize_block_alignment(value: Any) -> int | tuple[int, ...]:
-    if isinstance(value, bool):
-        raise TypeError("block_alignment must be an int or sequence of ints, got bool")
-    if isinstance(value, int):
-        return value
+    if isinstance(value, (bool, int)):
+        return _validate_block_alignment_int(value, context="block_alignment")
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
-        return tuple(int(item) for item in value)
+        if len(value) == 0:
+            raise ValueError("block_alignment sequence must be non-empty")
+        return tuple(
+            _validate_block_alignment_int(item, context="block_alignment sequence elements")
+            for item in value
+        )
     raise TypeError(f"Unsupported block_alignment type: {type(value).__name__}")
 
 
 def _resolve_block_config(
     op_obj: Any,
     block_config: Mapping[str, Any] | None,
-    block_alignment: int | tuple[int, ...] | None,
+    block_alignment: int | Sequence[int] | None,
 ) -> tuple[tuple[str, Any], ...]:
     merged: dict[str, Any] = {}
     for spec_attr in ("pallas_grid_spec", "block_spec"):
@@ -365,7 +376,7 @@ def op_compile_key(
     backend: str | None = None,
     interpret: bool | None = None,
     block_config: Mapping[str, Any] | None = None,
-    block_alignment: int | tuple[int, ...] | None = None,
+    block_alignment: int | Sequence[int] | None = None,
 ) -> CompileKey:
     """Build a Pallas-aware :class:`CompileKey` by inspecting ``op_obj`` duck-typed."""
     norm_shape = _normalize_shape_class(shape_class)
@@ -532,7 +543,6 @@ def measure_unit_compile_telemetry(
         else _normalize_shape_class(shape_class)
     )
     tracker_id = compile_key.canonical_id if isinstance(compile_key, CompileKey) else norm_shape
-    first_in_process = _claim_first_in_process(tracker_id, seen_classes)
     cache_record = _normalize_cache_setting(cache_setting)
     compile_key_dict = _coerce_compile_key_dict(compile_key)
 
@@ -542,6 +552,9 @@ def measure_unit_compile_telemetry(
             import jax
 
             jax.block_until_ready(out)
+
+    # Mark seen only after fn completes without raising so in-process retries stay first.
+    first_in_process = _claim_first_in_process(tracker_id, seen_classes)
 
     telemetry = CompileTelemetry(
         shape_class=norm_shape,

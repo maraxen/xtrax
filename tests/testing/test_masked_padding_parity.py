@@ -230,3 +230,39 @@ def test_non_vacuous_custom_corrupt_padded_succeeds():
         corrupt_padded=corrupt,
     )
     assert res.ok and res.negative_control_failed
+
+
+def test_only_padded_kernel_diverges_raises_kernel_parity_error():
+    """Unpadded kernel matches reference, while padded kernel call diverges."""
+
+    def ref(x, mask):
+        return jnp.sum(jnp.where(mask > 0, x, 0.0), axis=-1)
+
+    def _make_body(bias: float):
+        def body(x_ref, m_ref, o_ref):
+            o_ref[...] = jnp.sum(jnp.where(m_ref[...] > 0, x_ref[...], 0.0), axis=-1) + bias
+
+        return body
+
+    def kernel(x, mask):
+        bias = 5.0 if x.shape[-1] > 5 else 0.0
+        return pl.pallas_call(
+            _make_body(bias),
+            out_shape=jax.ShapeDtypeStruct(x.shape[:-1], x.dtype),
+            interpret=True,
+        )(x, mask)
+
+    divergent_padded_op = op(ref, kernels={"cpu": kernel}, block_alignment=8)
+    x_unpad = jnp.ones((2, 5), dtype=jnp.float32)
+    m_unpad = jnp.ones((2, 5), dtype=jnp.int32)
+    x_pad = jnp.pad(x_unpad, ((0, 0), (0, 3)), constant_values=0.0)
+    m_pad = jnp.pad(m_unpad, ((0, 0), (0, 3)), constant_values=0)
+
+    with pytest.raises(KernelParityError, match="kernel padded vs unpadded"):
+        verify_masked_padding_parity(
+            divergent_padded_op,
+            (x_unpad, m_unpad),
+            (x_pad, m_pad),
+            mask_arg_index=1,
+            kernel_context=Context(kernels=True, backend="cpu"),
+        )

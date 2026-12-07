@@ -361,20 +361,24 @@ def ladder_rung(
     return _adjust_rung_for_alignment(val, rungs, base_rung, eff_align, alignment_policy)
 
 
+def _coerce_int_sequence(value: int | Sequence[int], *, name: str) -> tuple[int, ...]:
+    if isinstance(value, bool):
+        raise TypeError(f"pad_to_rung: {name} must be int or Sequence[int], got bool.")
+    if isinstance(value, int):
+        return (value,)
+    if isinstance(value, (str, bytes, bytearray, Mapping)) or not isinstance(value, Sequence):
+        raise TypeError(
+            f"pad_to_rung: {name} must be int or Sequence[int], got {type(value).__name__}."
+        )
+    return tuple(value)
+
+
 def _normalize_axes_and_rungs(
     axis: int | Sequence[int],
     rung: int | Sequence[int],
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    if isinstance(axis, bool) or isinstance(axis, (str, bytes, bytearray)):
-        raise TypeError(
-            f"pad_to_rung: axis must be int or Sequence[int], got {type(axis).__name__}."
-        )
-    if isinstance(rung, bool) or isinstance(rung, (str, bytes, bytearray)):
-        raise TypeError(
-            f"pad_to_rung: rung must be int or Sequence[int], got {type(rung).__name__}."
-        )
-    axes = (axis,) if isinstance(axis, int) else tuple(axis)
-    rungs = (rung,) if isinstance(rung, int) else tuple(rung)
+    axes = _coerce_int_sequence(axis, name="axis")
+    rungs = _coerce_int_sequence(rung, name="rung")
     if not axes or not rungs:
         raise ValueError("pad_to_rung: axis and rung must be non-empty.")
     if len(axes) != len(rungs):
@@ -519,11 +523,18 @@ def _pad_mapping(
     return out
 
 
+_SCALAR_LEAF_TYPES = (int, float, bool, complex, np.number, np.bool_)
+
+
 def _is_scalar_tree(value: Any) -> bool:
-    leaves = jax.tree_util.tree_leaves(value)
-    return bool(leaves) and all(
-        isinstance(leaf, (int, float, bool, complex, np.number, np.bool_)) for leaf in leaves
-    )
+    if isinstance(value, (Mapping, str, bytes, bytearray)) or value is None:
+        return False
+    if isinstance(value, tuple) and any(
+        isinstance(item, (tuple, list, Mapping)) or item is None for item in value
+    ):
+        return False
+    leaves = jax.tree_util.tree_leaves(value, is_leaf=lambda x: x is None or isinstance(x, Mapping))
+    return bool(leaves) and all(isinstance(leaf, _SCALAR_LEAF_TYPES) for leaf in leaves)
 
 
 def pad_to_rung(
@@ -577,7 +588,7 @@ def pad_to_rung(
     return jax.tree_util.tree_map(
         lambda leaf: None if leaf is None else _pad_numpy_leaf(leaf, axes, rungs, fills),
         arrays,
-        is_leaf=lambda x: x is None,
+        is_leaf=lambda x: x is None or _is_scalar_tree(x),
     )
 
 

@@ -339,3 +339,36 @@ class TestLadderRungAndPadToRung:
             pad_to_rung(np.ones((2, 3)), axis=(0, 1), rung=(4,))
         with pytest.raises(ValueError, match="cannot pad"):
             pad_to_rung(np.ones(10), axis=0, rung=8)
+        with pytest.raises(ValueError, match="cannot synthesize mask_key"):
+            pad_to_rung({}, axis=0, rung=8, mask_key="mask")
+
+    def test_ladder_rung_and_pad_to_rung_reject_bool_negative_and_mapping(self):
+        with pytest.raises(TypeError):
+            ladder_rung(1, (8, 16), alignment=True)
+        with pytest.raises(TypeError):
+            ladder_rung(1, (8, 16), axis_index=True)
+        with pytest.raises(TypeError):
+            ladder_rung(1, (True, 16))
+        with pytest.raises(TypeError):
+            pad_to_rung(np.ones(4), axis=True, rung=8)
+        with pytest.raises(TypeError):
+            pad_to_rung(np.ones(4), axis=0, rung=True)
+        with pytest.raises(ValueError, match=">= 0"):
+            pad_to_rung(np.ones(4), axis=0, rung=-1)
+        with pytest.raises(ValueError, match=">= 0"):
+            pad_to_rung(np.ones((2, 3)), axis=(0, 1), rung=(4, -2))
+        with pytest.raises(TypeError, match="axis"):
+            pad_to_rung(np.ones(4), axis={0: 1}, rung=8)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="rung"):
+            pad_to_rung(np.ones(4), axis=0, rung={8: 1})  # type: ignore[arg-type]
+
+    def test_pad_to_rung_tuple_with_none_traverses_pytree(self):
+        out_arr, out_none = pad_to_rung((np.arange(3), None), axis=0, rung=5)
+        assert isinstance(out_arr, np.ndarray)
+        assert out_none is None
+        np.testing.assert_array_equal(out_arr, np.array([0, 1, 2, 0, 0]))
+
+        list_out, list_none = pad_to_rung(([1, 2], None), axis=0, rung=4)
+        assert isinstance(list_out, np.ndarray)
+        assert list_none is None
+        np.testing.assert_array_equal(list_out, np.array([1, 2, 0, 0]))
