@@ -324,3 +324,41 @@ def test_reader_ignores_an_annotation_without_a_value(tmp_path: Path) -> None:
     path = tmp_path / "leaf.py"
     path.write_text("__provenance__: Provenance\n", encoding="utf-8")
     assert read_provenance(path) is None
+
+
+def test_clean_room_relationship_and_round_trip(tmp_path: Path) -> None:
+    record = Provenance(
+        upstream="https://github.com/org/repo",
+        relationship="clean_room",
+        revision="abc123",
+        licence="MIT",
+    )
+    assert record.relationship == "clean_room"
+
+    for form in ("call", "dict"):
+        text = render_declaration(
+            upstream="https://github.com/org/repo",
+            relationship="clean_room",
+            revision="abc123",
+            licence="MIT",
+            form=form,  # type: ignore[arg-type]
+        )
+        p = tmp_path / f"cr_{form}.py"
+        p.write_text(text, encoding="utf-8")
+        assert read_provenance(p) == record
+
+
+def test_provenance_module_never_imports_bathos() -> None:
+    import ast
+
+    import xtrax.provenance as prov_mod
+
+    src = Path(prov_mod.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert "bathos" not in imported
