@@ -8,10 +8,12 @@ import numpy as np
 import pytest
 
 from xtrax.run import (
+    CompileTelemetry,
     EvalReuseDecision,
     EvalStamp,
     check_pre_eval_reuse,
     partition_pending_evals,
+    read_eval_stamp_telemetry,
     write_eval_stamp,
 )
 from xtrax.run import unit_index as ui
@@ -379,3 +381,70 @@ def test_partition_pending_evals_sidecar_and_store(tmp_path: Path) -> None:
     )
     assert [d.unit_key for d in reusable_z] == ["units/u0"]
     assert [d.unit_key for d in to_eval_z] == ["units/u1"]
+
+
+def test_compile_telemetry_sidecar_is_excluded_from_digests_and_reuse(tmp_path: Path) -> None:
+    """Varying compile_telemetry persists in sidecars without invalidating reuse or digests."""
+    stamp = _make_stamp(input_digest="in_telemetry")
+    zarr_dir = tmp_path / "unit.zarr"
+    zc.write_staged_group(zarr_dir, {"scores": np.array([1.0, 2.0], dtype=np.float32)})
+    z_digest = zarr_content_digest(zarr_dir)
+
+    missing_path = tmp_path / "does_not_exist.json"
+    assert read_eval_stamp_telemetry(missing_path) is None
+
+    plain_sidecar = tmp_path / "plain_stamp.json"
+    write_eval_stamp(plain_sidecar, stamp, artifact_path=zarr_dir, content_digest=z_digest)
+    assert read_eval_stamp_telemetry(plain_sidecar) is None
+
+    tel_a = CompileTelemetry(
+        shape_class="L=128",
+        backend_compiles=1,
+        compile_seconds=0.42,
+        first_unit_of_class_in_process=True,
+        compile_cache_state="cold",
+        unit_key="u0",
+    )
+    tel_b = CompileTelemetry(
+        shape_class="L=128",
+        backend_compiles=0,
+        compile_seconds=0.0,
+        first_unit_of_class_in_process=False,
+        compile_cache_state="warm_hit",
+        cache_hits=1,
+        unit_key="u1",
+    )
+
+    sidecar_a = tmp_path / "stamp_a.json"
+    sidecar_b = tmp_path / "stamp_b.json"
+    write_eval_stamp(
+        sidecar_a,
+        stamp,
+        artifact_path=zarr_dir,
+        content_digest=z_digest,
+        compile_telemetry=tel_a,
+    )
+    write_eval_stamp(
+        sidecar_b,
+        stamp,
+        artifact_path=zarr_dir,
+        content_digest=z_digest,
+        compile_telemetry=tel_b.to_dict(),
+    )
+
+    assert read_eval_stamp_telemetry(sidecar_a) == tel_a.to_dict()
+    assert read_eval_stamp_telemetry(sidecar_b) == tel_b.to_dict()
+
+    # Negative control: changing compile_telemetry keeps stamp_digest, zarr_content_digest,
+    # and check_pre_eval_reuse completely invariant (action="reuse").
+    assert zarr_content_digest(zarr_dir) == z_digest
+    dec_a = check_pre_eval_reuse("u0", stamp, stamp_sidecar_path=sidecar_a, verify_content=True)
+    dec_b = check_pre_eval_reuse("u0", stamp, stamp_sidecar_path=sidecar_b, verify_content=True)
+    assert dec_a.action == "reuse" and dec_a.reusable is True
+    assert dec_b.action == "reuse" and dec_b.reusable is True
+    assert dec_a.stamp_digest == dec_b.stamp_digest == stamp.stamp_digest
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not-json", encoding="utf-8")
+    with pytest.raises(ValueError):
+        read_eval_stamp_telemetry(bad_json)

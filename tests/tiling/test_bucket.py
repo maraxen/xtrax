@@ -9,7 +9,9 @@ import pytest
 from xtrax.tiling.bucket import (
     BUCKET_LADDER,
     bucketize,
+    ladder_rung,
     pad_axis,
+    pad_to_rung,
     select_bucket,
     select_rung,
     trim_axis,
@@ -265,3 +267,108 @@ class TestTrimPadAxis:
         trimmed = trim_axis(np.arange(6).reshape(2, 3), 2, axis=1)
         assert isinstance(trimmed, np.ndarray)
         np.testing.assert_array_equal(trimmed, [[0, 1], [3, 4]])
+
+
+class TestLadderRungAndPadToRung:
+    """Host-side ladder_rung and pad_to_rung basics and re-exports."""
+
+    def test_reexported_from_tiling_package(self):
+        import xtrax.tiling as tiling
+
+        assert tiling.ladder_rung is ladder_rung
+        assert tiling.pad_to_rung is pad_to_rung
+
+    def test_ladder_rung_selection_and_overflow_policies(self):
+        assert ladder_rung(0, (8, 16, 32)) == 8
+        assert ladder_rung(16, (8, 16, 32)) == 16
+        assert ladder_rung(17, (8, 16, 32)) == 32
+        assert ladder_rung(33, (8, 16, 32), overflow="multiple") == 64
+        assert ladder_rung(64, (8, 16, 32), overflow="multiple") == 64
+        with pytest.raises(ValueError, match="exceeds"):
+            ladder_rung(33, (8, 16, 32), overflow="error")
+
+    def test_ladder_rung_rejects_invalid_inputs(self):
+        with pytest.raises(TypeError):
+            ladder_rung(True, (8, 16))
+        with pytest.raises(ValueError, match=">= 0"):
+            ladder_rung(-1, (8, 16))
+        with pytest.raises(ValueError, match="non-empty"):
+            ladder_rung(1, ())
+        with pytest.raises(ValueError, match="strictly ascending"):
+            ladder_rung(1, (16, 16))
+        with pytest.raises((TypeError, ValueError)):
+            ladder_rung(1, (8, 16), overflow="grow")  # type: ignore[arg-type]
+
+    def test_pad_to_rung_single_and_multi_axis_preserves_prefix(self):
+        arr = np.arange(12, dtype=np.float32).reshape(3, 4)
+        padded = pad_to_rung(arr, axis=(0, 1), rung=(8, 8), fills=-1.0)
+        assert isinstance(padded, np.ndarray)
+        assert padded.shape == (8, 8)
+        np.testing.assert_array_equal(padded[:3, :4], arr)
+        assert np.all(padded[3:, :] == -1.0)
+        assert np.all(padded[:, 4:] == -1.0)
+
+    def test_pad_to_rung_mapping_mask_key_existing_and_synthesized(self):
+        batch = {"x": np.ones((2, 5), dtype=np.float32), "extra": None}
+        out = pad_to_rung(batch, axis=1, rung=8, fills={"x": 9.0}, mask_key="mask")
+        assert out["extra"] is None
+        assert out["x"].shape == (2, 8)
+        np.testing.assert_array_equal(out["x"][:, 5:], np.full((2, 3), 9.0, dtype=np.float32))
+        assert out["mask"].dtype == np.bool_
+        assert out["mask"].shape == (2, 8)
+        assert np.all(out["mask"][:, :5])
+        assert not np.any(out["mask"][:, 5:])
+
+        with_mask = {"x": np.ones((2, 5)), "mask": np.ones((2, 5), dtype=np.int32)}
+        out2 = pad_to_rung(with_mask, axis=1, rung=8, fills=lambda k, a: 7.0, mask_key="mask")
+        assert np.all(out2["x"][:, 5:] == 7.0)
+        assert np.all(out2["mask"][:, :5] == 1)
+        assert np.all(out2["mask"][:, 5:] == 0)
+
+    def test_pad_to_rung_validation_errors(self):
+        assert pad_to_rung(None, axis=0, rung=8) is None
+        with pytest.raises(ValueError, match="mask_key"):
+            pad_to_rung(
+                {"x": np.ones(4), "mask": np.ones(4)}, 0, 8, fills={"mask": 1}, mask_key="mask"
+            )
+        with pytest.raises(ValueError, match="mask_key"):
+            pad_to_rung(np.ones(4), 0, 8, mask_key="mask")
+        with pytest.raises(ValueError, match="duplicate"):
+            pad_to_rung(np.ones((2, 3)), axis=(0, 0), rung=(4, 4))
+        with pytest.raises(ValueError, match="match"):
+            pad_to_rung(np.ones((2, 3)), axis=(0, 1), rung=(4,))
+        with pytest.raises(ValueError, match="cannot pad"):
+            pad_to_rung(np.ones(10), axis=0, rung=8)
+        with pytest.raises(ValueError, match="cannot synthesize mask_key"):
+            pad_to_rung({}, axis=0, rung=8, mask_key="mask")
+
+    def test_ladder_rung_and_pad_to_rung_reject_bool_negative_and_mapping(self):
+        with pytest.raises(TypeError):
+            ladder_rung(1, (8, 16), alignment=True)
+        with pytest.raises(TypeError):
+            ladder_rung(1, (8, 16), axis_index=True)
+        with pytest.raises(TypeError):
+            ladder_rung(1, (True, 16))
+        with pytest.raises(TypeError):
+            pad_to_rung(np.ones(4), axis=True, rung=8)
+        with pytest.raises(TypeError):
+            pad_to_rung(np.ones(4), axis=0, rung=True)
+        with pytest.raises(ValueError, match=">= 0"):
+            pad_to_rung(np.ones(4), axis=0, rung=-1)
+        with pytest.raises(ValueError, match=">= 0"):
+            pad_to_rung(np.ones((2, 3)), axis=(0, 1), rung=(4, -2))
+        with pytest.raises(TypeError, match="axis"):
+            pad_to_rung(np.ones(4), axis={0: 1}, rung=8)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="rung"):
+            pad_to_rung(np.ones(4), axis=0, rung={8: 1})  # type: ignore[arg-type]
+
+    def test_pad_to_rung_tuple_with_none_traverses_pytree(self):
+        out_arr, out_none = pad_to_rung((np.arange(3), None), axis=0, rung=5)
+        assert isinstance(out_arr, np.ndarray)
+        assert out_none is None
+        np.testing.assert_array_equal(out_arr, np.array([0, 1, 2, 0, 0]))
+
+        list_out, list_none = pad_to_rung(([1, 2], None), axis=0, rung=4)
+        assert isinstance(list_out, np.ndarray)
+        assert list_none is None
+        np.testing.assert_array_equal(list_out, np.array([1, 2, 0, 0]))

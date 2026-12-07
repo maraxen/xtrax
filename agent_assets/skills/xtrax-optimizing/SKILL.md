@@ -136,6 +136,48 @@ ys = hoisted_map(shared, per_element, shared_args, xs)  # one-shot: builds a fre
   each time. A caller that repeats a call should hold a `HoistedMap` from `make_hoisted`.
 - Tests: `tests/inference/test_hoist.py`, including the negative and invariant controls.
 
+## Closure-Over-Fresh-Model `chunked_map` / `lax.map` Recompile Trap
+
+Closing over a freshly constructed model/config inside a loop or helper that
+defines `@jax.jit`, `@eqx.filter_jit`, or `@xtrax.model_jit` per call creates a
+new function object (or new static treedef) on every iteration, forcing
+`chunked_map` / `lax.map` to recompile every unit. Passing varying Python
+`float` hyperparameters directly as static Python scalars also splits the
+compile cache key.
+
+Fix:
+
+1. **Hoist the JIT boundary to module scope** with `@xtrax.model_jit`
+   (`src/xtrax/_tree.py`) or `@eqx.filter_jit` for Equinox models — never define
+   the jitted wrapper inside a factory or per-unit loop.
+2. **Pass the model as an explicit dynamic argument**, never by closure over a
+   freshly constructed instance.
+3. **Trace varying Python floats as array leaves** via `jnp.asarray(val)` so
+   changing scalar values (temperatures, step sizes, scales) reuse one
+   executable.
+4. **Gate with `assert_no_recompile_after`** (`xtrax.profiling`) across calls
+   with distinct inputs and varying scalar values.
+
+```python
+import jax.numpy as jnp
+from xtrax import chunked_map, model_jit
+from xtrax.profiling import assert_no_recompile_after
+
+@model_jit
+def eval_step(model, xs, temperature):
+    # Varying float passed as an array leaf keeps the compile cache key constant.
+    return chunked_map(lambda x: model(x) / temperature, xs, batch_size=4)
+
+assert_no_recompile_after(
+    eval_step,
+    [
+        (model, xs_a, jnp.asarray(1.0, dtype=jnp.float32)),
+        (model, xs_b, jnp.asarray(2.0, dtype=jnp.float32)),
+    ],
+    warmup=1,
+)
+```
+
 ## Remediation Playbook (keyed by `xtrax profile` flags)
 
 Measure the unit with `xtrax profile` first (`xtrax-probing` covers the report).

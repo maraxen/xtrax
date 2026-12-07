@@ -526,3 +526,58 @@ def test_vjp_form_without_direct_linearize_jit_jvp_gives_the_generic_jax_error(
     mm = kop(matmul_reference, vjp_kernels={"cpu": _mm_vjp()})
     with pytest.raises(TypeError, match="forward-mode"):
         jax.jit(lambda a: jax.jvp(lambda b: mm(b, w), (a,), (jnp.ones_like(a),)))(x)
+
+
+# --- block_alignment -----------------------------------------------------------------------
+
+
+def test_op_block_alignment_default_and_signature_position():
+    import inspect
+
+    from xtrax.kernel_seam import Op
+
+    mm = op(matmul_reference, kernels={"cpu": matmul_kernel})
+    assert mm.block_alignment is None
+
+    init_params = list(inspect.signature(Op.__init__).parameters)
+    op_params = list(inspect.signature(op).parameters)
+    assert init_params[-1] == "block_alignment"
+    assert op_params[-1] == "block_alignment"
+
+
+def test_op_block_alignment_normalizes_and_preserves_across_with_context():
+    mm_scalar = op(matmul_reference, kernels={"cpu": matmul_kernel}, block_alignment=8)
+    assert mm_scalar.block_alignment == 8
+    assert mm_scalar.with_context(CPU_KERNELS).block_alignment == 8
+
+    mm_seq = op(matmul_reference, kernels={"cpu": matmul_kernel}, block_alignment=[8, 16])
+    assert mm_seq.block_alignment == (8, 16)
+    assert isinstance(mm_seq.block_alignment, tuple)
+    bound = mm_seq.with_context(CPU_KERNELS)
+    assert bound.block_alignment == (8, 16)
+    assert isinstance(bound.block_alignment, tuple)
+
+    with pytest.raises(AttributeError, match="immutable"):
+        mm_seq.block_alignment = (4, 4)
+
+
+@pytest.mark.parametrize(
+    ("bad_value", "exc"),
+    [
+        (True, TypeError),
+        (False, TypeError),
+        ("8", TypeError),
+        (8.0, TypeError),
+        ([8, True], TypeError),
+        (["8"], TypeError),
+        (0, ValueError),
+        (-4, ValueError),
+        ((), ValueError),
+        ([], ValueError),
+        ((8, 0), ValueError),
+        ((8, -2), ValueError),
+    ],
+)
+def test_op_block_alignment_validation(bad_value, exc):
+    with pytest.raises(exc):
+        op(matmul_reference, block_alignment=bad_value)
