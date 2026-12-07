@@ -1,7 +1,7 @@
 ---
 name: xtrax-probing
 description: "Use when a JAX timing, dispatch count, or compile count has to stay citable, when a benchmark result is being quoted past the scale that was measured, or when a performance gate needs a dispatch-count ceiling. Covers the xtrax profile smoke check, stored probe records, claim-validity checks, and bottleneck reports."
-when_to_use: 'Triggers: a timing or dispatch count that a later claim will cite, benchmark result quoted beyond the scale that was measured, performance gate needs a dispatch-count or compile-count ceiling, bottleneck report from stored measurements, persist a benchmark so the number stays attachable to a claim.'
+when_to_use: 'Triggers: a timing or dispatch count that a later claim will cite, benchmark result quoted beyond the scale that was measured, performance gate needs a dispatch-count or compile-count ceiling, bottleneck report from stored measurements, persist a benchmark so the number stays attachable to a claim, count compiles per unit, zero-recompile regression test, compile telemetry in a done marker.'
 ---
 # xtrax-probing
 
@@ -198,6 +198,102 @@ Claim-gated bottleneck report over `outputs/profiling/stage*/*.json`:
 glob discovery ignores `.diag.json` and `.verdict.json`, while explicit
 `render_report([diag_path])` renders diagnostic `cmdbuf=off` traces for
 `TERM_RANKING` without allowing them into `END_TO_END` claims (`claims.py`).
+
+## Per-Unit Compile Counting & Done-Stamp Telemetry
+
+For per-unit compile accounting and zero-recompile regression gates, use
+`count_backend_compiles` and `assert_no_recompile_after` from `xtrax.profiling`
+(`src/xtrax/profiling/compile_count.py`), and the pure-host shape-class helpers
+in `xtrax.run` (`src/xtrax/run/shape_classes.py`, `src/xtrax/run/eval_reuse.py`):
+
+1. **Keep `jax.block_until_ready` inside the counter block**: XLA can finish
+   compiling asynchronously; awaiting completion inside `with count_backend_compiles():`
+   prevents a compile from spilling onto the next unit's count.
+2. **Prove the instrument is non-vacuous first**: run one fresh `@jax.jit`
+   callable inside `count_backend_compiles()` and assert `cold.count == 1` before
+   asserting `0` steady-state compiles on subsequent calls or via
+   `assert_no_recompile_after(..., warmup=...)`.
+
+```python
+import jax
+import jax.numpy as jnp
+from xtrax.profiling import assert_no_recompile_after, count_backend_compiles
+
+@jax.jit
+def step(x):
+    return x * jnp.float32(2)
+
+# Non-vacuous instrument control: a fresh jitted fn must record 1 compile.
+with count_backend_compiles() as cold:
+    jax.block_until_ready(step(jnp.ones((64,), dtype=jnp.float32)))
+assert cold.count == 1
+
+with count_backend_compiles() as warm:
+    jax.block_until_ready(step(jnp.zeros((64,), dtype=jnp.float32)))
+assert warm.count == 0
+
+assert_no_recompile_after(step, [(jnp.ones((64,), dtype=jnp.float32),)], warmup=0)
+```
+
+3. **Order units by `CompileKey` and stamp done markers with `compile_telemetry`**:
+   `op_compile_key` captures `OpSelection` (`form`, `backend`), `interpret`,
+   resolved backend, and `block_alignment` / `block_config` without initializing
+   JAX when `backend` or `ctx.backend` is provided. `group_units_by_key` keeps
+   first-appearance class order and isolates `key_fn` errors into
+   `FallbackShapeKey` without aborting. `measure_unit_compile_telemetry` records
+   `CompileTelemetry` per unit, `assert_zero_recompile_after_first_unit` fails
+   closed if any class compiles past its first unit, and
+   `write_eval_stamp(..., compile_telemetry=...)` writes telemetry into the
+   `eval_stamp.json` sidecar while leaving `EvalStamp.stamp_digest`,
+   `zarr_content_digest`, and `check_pre_eval_reuse` completely invariant.
+
+```python
+from pathlib import Path
+from xtrax.run import (
+    EvalStamp,
+    assert_zero_recompile_after_first_unit,
+    group_units_by_key,
+    measure_unit_compile_telemetry,
+    op_compile_key,
+    read_eval_stamp_telemetry,
+    restore_manifest_order,
+    summarize_compile_classes,
+    write_eval_stamp,
+)
+
+grouped = group_units_by_key(
+    units,
+    lambda u: op_compile_key(op_obj, u["shape_class"], backend="cpu"),
+)
+records = []
+for unit, key in zip(grouped.ordered_units, grouped.ordered_keys):
+    out, telemetry = measure_unit_compile_telemetry(
+        step_fn,
+        unit["x"],
+        shape_class=key.shape_class,
+        unit_key=unit["id"],
+        compile_key=key,
+    )
+    records.append(telemetry)
+    write_eval_stamp(
+        Path(f"outputs/{unit['id']}/eval_stamp.json"),
+        EvalStamp(
+            evaluator_id="eval_v1",
+            code_fingerprint="abc123",
+            input_digest=unit["input_digest"],
+            parameters_digest=unit["params_digest"],
+        ),
+        compile_telemetry=telemetry,
+    )
+
+ordered_records = restore_manifest_order(records, grouped.manifest_indices)
+summaries = summarize_compile_classes(records)
+assert_zero_recompile_after_first_unit(summaries)
+loaded_telemetry = read_eval_stamp_telemetry(Path("outputs/unit_0/eval_stamp.json"))
+```
+
+Use `reset_process_shape_class_tracker()` (from `xtrax.run`) between isolated
+tests that verify `first_unit_of_class_in_process`.
 
 ## Closed-Loop Cross-Commit Verification, Dual-Pass GPU Probe, & Triage
 

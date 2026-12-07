@@ -1,7 +1,7 @@
 ---
 name: using-xtrax
 description: "Use when writing a padding or bucketing loop for variable-length inputs, a chunked vmap or lax.map over a large batch, a memory-budgeted batch plan, an ONNX or StableHLO export, a resumable training loop, or zarr output sinks. Also when a TOML file should drive train or resume, when batch axes are inferred from a typed function, or when a hand-written Pallas kernel should sit beside a plain-JAX reference. Also when per-unit output directories need a completion record or packing into one seekable archive. The library is xtrax."
-when_to_use: 'Triggers: exact weighted co-occurrence / contingency counts over categorical codes (xtrax.categorical), padding or bucketing loop for variable-length sequences before a JIT step, chunked vmap or lax.map over a large batch, memory-budgeted batching / batch plan that must fit a device budget, ONNX or StableHLO export of a JAX pipeline, resumable training loop / resume training from a checkpoint, zarr output sink / staged zarr writes, TOML file that should launch or resume a training run, infer batch axes from a typed function signature, compose batching primitives into your own CLI, hand-written Pallas kernel beside a plain-JAX reference / replace a use_pallas flag or interpret= switch with xtrax.op, per-unit completion stamp or done.json with sha256s, pack a finished unit directory / many small files under a file-count cap, replace a local unit_pack or tar.zst packer.'
+when_to_use: 'Triggers: exact weighted co-occurrence / contingency counts over categorical codes (xtrax.categorical), padding or bucketing loop for variable-length sequences before a JIT step, chunked vmap or lax.map over a large batch, memory-budgeted batching / batch plan that must fit a device budget, ONNX or StableHLO export of a JAX pipeline, resumable training loop / resume training from a checkpoint, zarr output sink / staged zarr writes, TOML file that should launch or resume a training run, infer batch axes from a typed function signature, compose batching primitives into your own CLI, hand-written Pallas kernel beside a plain-JAX reference / replace a use_pallas flag or interpret= switch with xtrax.op, per-unit completion stamp or done.json with sha256s, pack a finished unit directory / many small files under a file-count cap, replace a local unit_pack or tar.zst packer, count compiles per unit, zero-recompile regression test, compile telemetry in a done marker.'
 ---
 # using-xtrax
 
@@ -101,7 +101,7 @@ This invariant ensures JIT does not retrace when `AxisBoundary` instances change
 
 Three distinct regions exist:
 
-- **Outside jit**: host-side bucketing (`select_bucket`, `bucketize`) runs here, before the
+- **Outside jit**: host-side bucketing (`select_bucket`, `bucketize`, `ladder_rung`, `pad_to_rung`) runs here, before the
   jitted step. (verify: `src/xtrax/tiling/bucket.py`)
 
 - **Inside jit**: `Fuse` functions (pure JAX axis reducers) run inside the trace.
@@ -163,7 +163,7 @@ Is the site a map over a leading axis?
 
 Swap one site's strategy with `compile(..., overrides={label: (primal, diff)})` (`SiteStrategyOverride`, verify: `src/xtrax/intent/_resolve.py:29`). `compile(...).plan_for(*args).table()` shows each site's choice and reason. Full reference: `references/intent.md`.
 
-**A hand-written kernel (Pallas) beside a reference: `xtrax.op`.** `xtrax.op(reference, kernels={"gpu": ..., "cpu": interpret_kernel})` runs the kernel only under `Context(kernels=True)` on a backend it has an entry for, the reference otherwise and under `Context(target="export")` (xtrax's export helpers do not set that target for you); derivatives come from the reference unless a `vjp_kernels` pair is given (verify: `src/xtrax/kernel_seam.py:312-338`). Full reference: `references/op.md`.
+**A hand-written kernel (Pallas) beside a reference: `xtrax.op`.** `xtrax.op(reference, kernels={"gpu": ..., "cpu": interpret_kernel}, block_alignment=...)` runs the kernel only under `Context(kernels=True)` on a backend it has an entry for, the reference otherwise and under `Context(target="export")` (xtrax's export helpers do not set that target for you); derivatives come from the reference unless a `vjp_kernels` pair is given (verify: `src/xtrax/kernel_seam.py`). `block_alignment` integrates with `ladder_rung(..., op=...)` + `pad_to_rung`, `op_compile_key`, and `verify_masked_padding_parity` (`xtrax.testing`). Full reference: `references/op.md`.
 
 What intent buys is one call site that is a `while_loop` when undifferentiated and a `lax.scan` under grad, with no hand-set inference-only flag, exact against both hand-written forms. It does not buy compile time on current JAX: two pre-registered runs on Blackwell (SM120) found the scan and while forms, and `lax.map` around a `while_loop` versus `vmap` around it, compile alike (aminx bathos runs `3b93937a` and `c3c745a5`, both `no_contrast`; criterion 8 ruled met on equivalence, 261025).
 
@@ -285,7 +285,7 @@ Choose your task:
 7. **Infer AxisSpecs/BundleSchema from a typed function signature**  
    → Read `references/inference.md`
 
-8. **Pad variable-length inputs to one compile per bucket rung**  
+8. **Pad variable-length inputs to one compile per bucket rung (`select_bucket`/`bucketize`, or multi-axis block-aligned `ladder_rung`/`pad_to_rung`)**  
    → Read `references/length-bucketing.md`
 
 9. **Replace local copies in an existing domain library**  
@@ -300,7 +300,7 @@ Choose your task:
 12. **Write a loop or map that picks while_loop/scan or vmap/chunked per call site (xtrax.intent)**  
    → Read `references/intent.md`
 
-13. **Put a Pallas (or other backend) kernel beside a plain-JAX reference, selected by Context instead of a `use_pallas` flag or env var (xtrax.op)**  
+13. **Put a Pallas (or other backend) kernel beside a plain-JAX reference, selected by Context instead of a `use_pallas` flag or env var (`xtrax.op`, `block_alignment`, `verify_masked_padding_parity`, `op_compile_key`)**  
    → Read `references/op.md`
 
 14. **Stamp a finished per-unit output directory, pack its small files under a file-count cap, or replace a local unit packer or completion stamp (xtrax.pack)**  
@@ -324,19 +324,19 @@ TIER-2 content lives in `references/` — one file per layer, loaded on demand v
 | Layer | File | Depth | Covers |
 |---|---|---|---|
 | Tiling | `references/tiling.md` | 40% | AxisSpec, BatchPlanner, Strategies, Dispatch, Iterators, Carry, Dedup, Bucket, Multi-Axis Composition |
-| Run | `references/run.md` | 20% | RunSpec, InputResolver, RuntimeBundle, FeatureBatch, SinkSpec/make_sink, ZarrStagingSink, zarr_integrity, AxisBoundary, Fuse/Tap/Sink, topology validation, boundary executor |
+| Run | `references/run.md` | 20% | RunSpec, InputResolver, RuntimeBundle, FeatureBatch, SinkSpec/make_sink, ZarrStagingSink, zarr_integrity, eval_reuse (`EvalStamp`, `write_eval_stamp(..., compile_telemetry=...)`), shape_classes (`op_compile_key`, `group_units_by_key`, `measure_unit_compile_telemetry`), AxisBoundary, Fuse/Tap/Sink, topology validation, boundary executor |
 | Training | `references/training.md` | 25% | ResumableState, Trainer, checkify safety, Engine, Callbacks, Optax |
 | CLI | `references/cli.md` | E2/E3 | Tyro-delegated verbs: plan/explain/export/run/resume/sweep + graph-validate/graph-plan/graph-author + ledger (`src/xtrax/cli/registry.py:42-53`) |
 | EDA | `references/eda.md` | 10% | Plan analysis and visualization |
 | Distributed/Checkpoint | `references/distributed-checkpoint.md` | 5% | Pointer pattern for multi-device training, checkpointing |
 | Signature Inference | `references/inference.md` | — | xtrax.inference: derive AxisSpecs + BundleSchema from a typed function |
 | Export (AOT) | `references/export.md` | — | xtrax.export: export_pipeline, Target/VerificationLevel, native + wasm32 + SPIR-V codegen, dtype envelope, load_hf_weights, materialize stripping, multi-axis composition |
-| Length bucketing | `references/length-bucketing.md` | — | AxisSpec.bucket_boundaries, Bucket, host select_bucket/bucketize, BUCKET_LADDER, one compile per rung |
+| Length bucketing | `references/length-bucketing.md` | — | AxisSpec.bucket_boundaries, Bucket, host select_bucket/bucketize, multi-axis ladder_rung/pad_to_rung (Op.block_alignment), BUCKET_LADDER, one compile per rung |
 | Adoption | `references/adoption.md` | — | local-copy replacement, SafeMap alias removal, safe_scan deprecation (#6107), limits, telemetry fail-closed, WhileCarry, ChunkedMap/while_loop, duplicated primitives, per-unit `unit.json` records and packs (xtrax.pack), file-count guard |
 | Standalone ONNX | `references/onnx-standalone.md` | — | convert_to_onnx vs jax2onnx, find_onnx_rng_ops, verify_native_parity, rings, divergence |
 | Intent | `references/intent.md` | — | xtrax.intent: Context, compile, loop, map, Plan, overrides, hazards, errors |
 | Categorical | `references/categorical.md` | — | xtrax.categorical: exact int32 co-occurrence counts, dtype contract, CPU crossover (KK_CROSSOVER_CPU=256), shifts, checks, memory planning |
-| Kernel seam | `references/op.md` | — | xtrax.op: reference + per-backend kernels, selection rules, static args by closure, custom_jvp/custom_vjp derivatives, kernel_parity tests, interpret-mode GPU hazards |
+| Kernel seam | `references/op.md` | — | xtrax.op: reference + per-backend kernels, block_alignment, op_compile_key, selection rules, static args by closure, custom_jvp/custom_vjp derivatives, kernel_parity + verify_masked_padding_parity, interpret-mode GPU hazards |
 
 Use the Workflow Index above to pick which file(s) a given task needs — most tasks need one, some (e.g. tiled inference) need two. Don't load a reference file speculatively; load it when the task actually reaches that layer.
 

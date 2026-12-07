@@ -2,7 +2,7 @@
 
 # xtrax.op
 
-`xtrax.op(reference, kernels=..., vjp_kernels=...)` puts a plain-JAX reference and per-backend kernels (Pallas, or any function with the reference's signature) behind one callable. The caller's `Context` decides which one runs. It replaces a hand-rolled `use_pallas` flag, environment variable or `interpret=` switch. The reference defines the output, the derivatives and the export path. — verify: `src/xtrax/kernel_seam.py:1-25` — verify: `src/xtrax/kernel_seam.py:585-630`
+`xtrax.op(reference, kernels=..., vjp_kernels=..., block_alignment=...)` puts a plain-JAX reference and per-backend kernels (Pallas, or any function with the reference's signature) behind one callable. The caller's `Context` decides which one runs. It replaces a hand-rolled `use_pallas` flag, environment variable or `interpret=` switch. The reference defines the output, the derivatives and the export path. — verify: `src/xtrax/kernel_seam.py:1-25` — verify: `src/xtrax/kernel_seam.py:585-630`
 
 `op`, `Op` and `VjpKernel` are exported from `xtrax`. — verify: `src/xtrax/__init__.py:89` — verify: `src/xtrax/__init__.py:100` — verify: `src/xtrax/__init__.py:126`
 
@@ -61,9 +61,29 @@ The example was run on CPU, where the `"cpu"` entry runs in interpret mode. The 
 
 `Context` has no interpret flag. To run a Pallas kernel on CPU, register a `"cpu"` entry built with `interpret=True`. Without one, CPU runs the reference. — verify: `src/xtrax/intent/context.py:30-35`
 
-An op is immutable. `with_context(ctx)` returns a new op, so two differently bound ops are different callables, and a `jax.jit` cache entry made for one is never reused for the other. — verify: `src/xtrax/kernel_seam.py:227-231` — verify: `src/xtrax/kernel_seam.py:296-310`
+An op is immutable. `with_context(ctx)` returns a new op (preserving `block_alignment` and `memory_estimate`), so two differently bound ops are different callables, and a `jax.jit` cache entry made for one is never reused for the other. — verify: `src/xtrax/kernel_seam.py:227-231` — verify: `src/xtrax/kernel_seam.py:356-378`
 
 Inside `xtrax.intent.compile`, the compile's context wins over a bound one, and the plan records the choice as a site of kind `"op"`: read `references/intent.md`. — verify: `src/xtrax/kernel_seam.py:370-378`
+
+## Block alignment and compile keys
+
+Pass `block_alignment: int | Sequence[int] | None = None` at the end of `xtrax.op(...)` or `Op(...)` to declare the Pallas `BlockSpec` divisibility constraint (either a single positive integer or a per-axis tuple of positive integers, normalized to `tuple[int, ...]` on `Op.block_alignment`). `ladder_rung(..., op=my_op)` reads `my_op.block_alignment` directly so host-padded bucket shapes satisfy kernel block divisibility, and `op_compile_key` (`xtrax.run` / `xtrax.run.shape_classes`) folds `OpSelection` (`form`, `backend`), `interpret`, resolved backend, and `block_alignment` / block config into a hashable `CompileKey` without initializing JAX when `backend` or `ctx.backend` is given:
+
+```python
+from xtrax import op
+from xtrax.intent import Context
+from xtrax.run import op_compile_key
+from xtrax.tiling import ladder_rung
+
+aligned_op = op(
+    scale_reference,
+    kernels={"gpu": gpu_kernel, "cpu": cpu_kernel},
+    name="aligned_scale",
+    block_alignment=64,
+)
+rung = ladder_rung(100, op=aligned_op)
+key = op_compile_key(aligned_op, (rung,), ctx=Context(kernels=True, backend="cpu"))
+```
 
 ## Arguments are traced: close over static configuration
 
@@ -85,13 +105,30 @@ A selected kernel that fails to lower or run raises; the op does not fall back t
 
 ## Parity tests
 
-`xtrax.testing.kernel_parity` holds the helpers; import them from that module (`from xtrax.testing.kernel_parity import assert_kernel_parity, assert_kernel_ran, require_corruption_red`), since `xtrax.testing` does not re-export them. Float leaves use the scale-relative tolerance `rel * max(1, max|ref|)`; integer and bool leaves need exact equality. An elementwise `1e-5` fails at `|ref| ~ 150` from float32 accumulation order. — verify: `src/xtrax/testing/kernel_parity.py:1-13`
+`xtrax.testing.kernel_parity` holds the parity helpers. `assert_kernel_parity`, `assert_kernel_ran`, `require_corruption_red`, `assert_vjp_parity`, and `require_vjp_controls_red` are imported from `xtrax.testing.kernel_parity` (not re-exported from `xtrax.testing`), whereas `verify_masked_padding_parity` and `MaskedPaddingParityResult` are exported from **both** `xtrax.testing` and `xtrax.testing.kernel_parity`. Float leaves use the scale-relative tolerance `rel * max(1, max|ref|)`; integer and bool leaves need exact equality. An elementwise `1e-5` fails at `|ref| ~ 150` from float32 accumulation order. — verify: `src/xtrax/testing/kernel_parity.py:1-13`
 
 A parity test has three parts:
 
 1. **Parity.** `assert_kernel_parity(kernel, reference, *args, rel=1e-5)`. — verify: `src/xtrax/testing/kernel_parity.py:163-192`
 2. **The kernel ran.** `assert_kernel_ran(op_under_ctx, *args)` looks for a `pallas_call` in the jaxpr. A kernel whose output equals the reference is often a silent fallback to the reference. — verify: `src/xtrax/testing/kernel_parity.py:195-221`
 3. **A negative control.** `require_corruption_red(kernel, reference, args, corrupt)` must see a deliberately broken kernel fail. A parity check that cannot fail proves nothing. — verify: `src/xtrax/testing/kernel_parity.py:224-261`
+
+For bucketed ops with padded tails and masks, use `verify_masked_padding_parity` (`xtrax.testing` or `xtrax.testing.kernel_parity`; verify: `src/xtrax/testing/kernel_parity.py:1079`). It tests **both** `op_obj.with_context(reference_context or Context(kernels=False))` and `op_obj.with_context(kernel_context or Context(kernels=True))` (failing closed if kernel selection falls back to `"reference"`), asserting: (a) valid output slices match unpadded outputs within `atol` on both reference and kernel paths and kernel agrees with reference, (b) perturbing padded tail entries while keeping the mask `0` produces zero change (`padded_weight_leak_max <= atol`) on both paths, and (c) unmasking those tail-perturbed entries (or applying `corrupt_padded`) breaks parity, raising `NegativeControlError` if the negative control still passes:
+
+```python
+from xtrax.intent import Context
+from xtrax.testing import verify_masked_padding_parity
+
+result = verify_masked_padding_parity(
+    scale,
+    (unpadded_x, unpadded_mask),
+    (padded_x, padded_mask),
+    mask_arg_index=1,
+    atol=1e-5,
+    kernel_context=Context(kernels=True, backend="cpu"),
+    reference_context=Context(kernels=False, backend="cpu"),
+)
+```
 
 For a backward kernel, use `assert_vjp_parity(vk, reference, args, key=...)`, which applies a random cotangent. An all-ones cotangent hides sign and permutation errors. Pair it with `require_vjp_controls_red(vk, reference, args, weight_argnum=..., key=...)`, which runs the 0.1% scale, permuted-weight and dropped-gradient controls. — verify: `src/xtrax/testing/kernel_parity.py:282-345` — verify: `src/xtrax/testing/kernel_parity.py:461-480`
 

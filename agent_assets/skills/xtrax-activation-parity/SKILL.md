@@ -121,6 +121,32 @@ For capture *inside* a forward pass rather than at an axis boundary, the
 the point of interest and stage into the same sink. `AxisBoundary` gives you
 per-axis hooks only (`src/xtrax/stages/executor.py` executes one axis).
 
+### Float Reassociation vs. Cross-Row Leaks & `jax.debug.callback` Traps
+
+- **Distinguish float reassociation from cross-row leaks**: hold the batch size
+  fixed, keep the probe row `0` identical, replace the remaining rows (`1:`),
+  and assert row `0` stays within a bounded `ATOL` (e.g. `1e-5`). Benign
+  float32 reduction reassociation stays within `ATOL`; cross-row leaks exceed it:
+  ```python
+  import numpy as np
+
+  ATOL = 1e-5
+  y_a = np.asarray(fn(batch_a))[0]
+  y_b = np.asarray(fn(batch_b))[0]  # batch_b[0] == batch_a[0]; rows 1: differ
+  assert np.max(np.abs(y_a - y_b)) <= ATOL
+  ```
+- **`jax.debug.callback` capture traps**:
+  - Callbacks inside `vmap` or `lax.map` arrive **unordered**; pair captured
+    rows via nearest-match + margin (or an explicit row key), never FIFO index.
+  - Broadcast unbatched captured values explicitly to the batch shape before
+    staging or comparing.
+  - On GPU hosts running mixed CPU/GPU checks, set `JAX_PLATFORMS=cuda,cpu`.
+  - Load checkpoints **before** enabling `jax_enable_x64` so loaders see native
+    dtypes before x64 promotion.
+- **Keep real positive controls in `tests/`**: put positive controls that
+  monkeypatch dispatch (`xtrax.op`, `Context`, or fault injection) in `tests/`
+  rather than experiment scripts.
+
 ## Single-Kernel Pallas `REJECT_PARITY` Escalation Ladder (`K0`–`K3`)
 
 Use this ladder (instead of the full-model checkpoint ladder `L0–L3`) whenever
