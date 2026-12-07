@@ -155,12 +155,30 @@ def _compute_artifact_digest(artifact_path: Path) -> str:
     raise ValueError(f"Artifact path is neither a file nor directory: {artifact_path}")
 
 
+def _coerce_compile_telemetry(compile_telemetry: Any) -> Any:
+    if hasattr(compile_telemetry, "to_dict") and callable(compile_telemetry.to_dict):
+        raw = compile_telemetry.to_dict()
+    elif isinstance(compile_telemetry, Mapping):
+        raw = dict(compile_telemetry)
+    else:
+        raise TypeError(
+            "compile_telemetry must expose to_dict() or be a Mapping, "
+            f"got {type(compile_telemetry).__name__}"
+        )
+    if not isinstance(raw, Mapping):
+        raise TypeError(
+            f"compile_telemetry.to_dict() must return a Mapping, got {type(raw).__name__}"
+        )
+    return normalize_json_value(dict(raw))
+
+
 def write_eval_stamp(
     stamp_path: Path,
     stamp: EvalStamp,
     *,
     artifact_path: Path | None = None,
     content_digest: str | None = None,
+    compile_telemetry: Any = None,
 ) -> Path:
     """Atomically persist an ``EvalStamp`` sidecar JSON file."""
     target = Path(stamp_path)
@@ -169,6 +187,8 @@ def write_eval_stamp(
         payload["artifact_path"] = str(artifact_path)
     if content_digest is not None:
         payload["content_digest"] = content_digest
+    if compile_telemetry is not None:
+        payload["compile_telemetry"] = _coerce_compile_telemetry(compile_telemetry)
     serialized = json.dumps(
         normalize_json_value(payload),
         sort_keys=True,
@@ -179,6 +199,27 @@ def write_eval_stamp(
     atomic_write_text(target, serialized + "\n")
     fsync_directory(target.parent)
     return target
+
+
+def read_eval_stamp_telemetry(stamp_path: Path) -> dict[str, Any] | None:
+    """Read optional ``compile_telemetry`` metadata from an eval stamp sidecar.
+
+    Returns ``None`` when ``stamp_path`` does not exist or has no
+    ``compile_telemetry`` section; raises ``ValueError`` if an existing sidecar
+    contains malformed JSON or a non-mapping payload.
+    """
+    target = Path(stamp_path)
+    if not target.exists():
+        return None
+    raw = json.loads(target.read_text(encoding="utf-8"))
+    if not isinstance(raw, Mapping):
+        raise ValueError("Eval stamp sidecar payload must be a mapping")
+    telemetry = raw.get("compile_telemetry")
+    if telemetry is None:
+        return None
+    if not isinstance(telemetry, Mapping):
+        raise ValueError("Eval stamp compile_telemetry must be a mapping")
+    return normalize_json_value(dict(telemetry))
 
 
 def _verify_sidecar_content(
@@ -483,5 +524,6 @@ __all__ = [
     "EvalStamp",
     "check_pre_eval_reuse",
     "partition_pending_evals",
+    "read_eval_stamp_telemetry",
     "write_eval_stamp",
 ]

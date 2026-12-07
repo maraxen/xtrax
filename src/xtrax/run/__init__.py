@@ -22,6 +22,7 @@ from xtrax.run.eval_reuse import (
     EvalStamp,
     check_pre_eval_reuse,
     partition_pending_evals,
+    read_eval_stamp_telemetry,
     write_eval_stamp,
 )
 from xtrax.run.ident import new_run_id
@@ -35,6 +36,21 @@ from xtrax.run.repro_floor import (
 )
 from xtrax.run.resolver import FeatureBatch, InputResolver, RuntimeBundle
 from xtrax.run.seed_emission import SeedAssignment, SeedEmissionInputError, seed_assignment
+from xtrax.run.shape_classes import (
+    CompileClassSummary,
+    CompileKey,
+    CompileTelemetry,
+    FallbackShapeKey,
+    GroupedUnits,
+    KeyGroupError,
+    assert_zero_recompile_after_first_unit,
+    group_units_by_key,
+    measure_unit_compile_telemetry,
+    op_compile_key,
+    reset_process_shape_class_tracker,
+    restore_manifest_order,
+    summarize_compile_classes,
+)
 from xtrax.run.sink import GitProvenance, SinkReceipt, SinkSpec, derive_sink_spec, make_sink
 from xtrax.run.spec import RunSpec
 from xtrax.run.zarr_commit import (
@@ -136,8 +152,22 @@ __all__ = [
     "EvalStamp",
     "EvalReuseDecision",
     "check_pre_eval_reuse",
+    "read_eval_stamp_telemetry",
     "write_eval_stamp",
     "partition_pending_evals",
+    "FallbackShapeKey",
+    "CompileKey",
+    "KeyGroupError",
+    "GroupedUnits",
+    "CompileTelemetry",
+    "CompileClassSummary",
+    "op_compile_key",
+    "group_units_by_key",
+    "restore_manifest_order",
+    "reset_process_shape_class_tracker",
+    "measure_unit_compile_telemetry",
+    "summarize_compile_classes",
+    "assert_zero_recompile_after_first_unit",
     "DurableStoreError",
     "CommitConflictError",
     "UnknownPrefixError",
