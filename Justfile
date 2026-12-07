@@ -381,3 +381,9 @@ dry-run-plugin:
 # commit src/xtrax/agent_plugin.json (see CONTRIBUTING.md, release checklist).
 plugin-snapshot:
     uv run --extra plugin python scripts/generate_plugin_snapshot.py
+
+# Cut a non-tracking chore/release-<version> branch from verified origin/main.
+# Pass --bump (and optionally --date YYYY-MM-DD) to bump all 4 version sites,
+# assemble CHANGELOG.md, and regenerate src/xtrax/agent_plugin.json.
+release-branch version *args:
+    uv run --extra plugin python scripts/release_branch.py {{version}} {{args}}

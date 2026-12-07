@@ -118,15 +118,21 @@ ahead of it.
 
 ### Release checklist
 
-1. Bump the version in **both** `src/xtrax/__init__.py` and `CITATION.cff`, and
-   close the `[Unreleased]` changelog section. `audit-project-hygiene` fails if
-   the two version sites disagree
-   - Assemble the changelog fragments: `uv run python scripts/assemble_changelog.py
-     --version X.Y.Z --date YYYY-MM-DD` (merges `changelog.d/` and any existing
-     `[Unreleased]` bullets into a `## [X.Y.Z]` section and deletes the fragments).
-   - Regenerate the packaged plugin snapshot with `just plugin-snapshot`. CI
-     enforces it only on `chore/release-*` branches
+1. Cut the release branch from verified `origin/main` using `just release-branch`:
+   - `just release-branch X.Y.Z` fetches `origin main` (without silencing
+     stderr), verifies `origin/main` matches `git ls-remote origin refs/heads/main`,
+     refuses a dirty tracked tree or colliding branch/tag, and switches to a
+     non-tracking `chore/release-X.Y.Z` branch at `origin/main`.
+   - Pass `--bump` (`just release-branch X.Y.Z --bump`, optionally `--date YYYY-MM-DD`)
+     to update all 4 version sites (`src/xtrax/__init__.py`, `CITATION.cff`,
+     `.praxia/manifest.toml`, and `_WRITTEN_AGAINST` in
+     `agent_assets/skills/using-xtrax/SKILL.md`), assemble `CHANGELOG.md`
+     from `changelog.d/` (`uv run python scripts/assemble_changelog.py
+     --version X.Y.Z --date YYYY-MM-DD`), and regenerate
+     `src/xtrax/agent_plugin.json` (`just plugin-snapshot`). CI enforces
+     snapshot freshness on `chore/release-*` branches
      (`XTRAX_ENFORCE_PLUGIN_SNAPSHOT=1`).
+   - `audit-project-hygiene` fails if any of the version sites disagree.
 2. Ensure `just audit-deterministic`, `just audit-coverage-tier1`, and
    `just audit-publish-oidc` pass locally
 3. Run `just audit-release-readiness`. For a version that is not yet published
