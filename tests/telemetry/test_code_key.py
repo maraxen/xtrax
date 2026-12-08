@@ -1,0 +1,435 @@
+"""Tests for WP46 canonical graph key (`code_key`, `compare_code_keys`, `bathos.code_key`).
+
+Uses real JAX tracing and StableHLO lowering (no mocks for JAX lowering or hashing).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import importlib.metadata
+import json
+import subprocess
+import sys
+import tomllib
+from collections.abc import Mapping
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from jax.experimental import io_callback
+
+from xtrax.telemetry.ir import (
+    CodeKey,
+    canonicalise_stablehlo,
+    code_key,
+    code_key_provider,
+    compare_code_keys,
+)
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _f_base(x: jax.Array, w: jax.Array) -> jax.Array:
+    return jnp.tanh(x @ w).sum()
+
+
+_X = jax.ShapeDtypeStruct((4, 8), jnp.float32)
+_W = jax.ShapeDtypeStruct((8, 2), jnp.float32)
+
+
+# --- basic invariants -------------------------------------------------------
+
+
+def test_code_key_returns_structured_mapping_and_is_deterministic() -> None:
+    k1 = code_key(_f_base, (_X, _W))
+    k2 = code_key(_f_base, (_X, _W))
+    assert isinstance(k1, CodeKey)
+    assert isinstance(k1, Mapping)
+    assert k1 == k2
+    assert k1.key == k1.implementation_sha256
+    assert k1["key"] == k1["implementation_sha256"]
+    assert len(k1.key) == 64
+    assert len(k1.stablehlo_digest) == 64
+    assert len(k1.constants_digest) == 64
+    assert k1.external_bodies == ()
+    assert k1.render_path in {"jax_export", "partitioned_lowering"}
+    assert k1.scope["jax_version"] == jax.__version__
+    assert "device_kind" in k1.scope
+    assert k1.status == "complete"
+    # JSON-round-trippable plain data per §8.2
+    json.dumps(k1.to_dict())
+
+
+def test_rename_and_comment_edit_keep_key_unchanged() -> None:
+    def renamed_with_comments(a: jax.Array, b: jax.Array) -> jax.Array:
+        # Comment-only difference and renamed top-level/arg identifiers.
+        return jnp.tanh(a @ b).sum()
+
+    k1 = code_key(_f_base, (_X, _W))
+    k2 = code_key(renamed_with_comments, (_X, _W))
+    assert k1.key == k2.key
+    assert k1.stablehlo_digest == k2.stablehlo_digest
+    assert k1.constants_digest == k2.constants_digest
+
+
+def test_computation_or_shape_change_alters_key() -> None:
+    def other(x: jax.Array, w: jax.Array) -> jax.Array:
+        return jnp.sin(x @ w).sum()
+
+    k_base = code_key(_f_base, (_X, _W))
+    k_other = code_key(other, (_X, _W))
+    k_shape = code_key(_f_base, (jax.ShapeDtypeStruct((6, 8), jnp.float32), _W))
+    assert k_base.key != k_other.key
+    assert k_base.stablehlo_digest != k_other.stablehlo_digest
+    assert k_base.key != k_shape.key
+
+
+# --- NC1: nested jit callees renamed and swapped ----------------------------
+
+
+def test_nested_jit_callees_renamed_and_swapped_keep_key_unchanged() -> None:
+    def make_prog_a():
+        @jax.jit
+        def alpha(y: jax.Array) -> jax.Array:
+            return jnp.sin(y) + 1.0
+
+        @jax.jit
+        def beta(y: jax.Array) -> jax.Array:
+            return jnp.cos(y) * 2.0
+
+        def entry(y: jax.Array) -> jax.Array:
+            return beta(alpha(y))
+
+        return entry
+
+    def make_prog_b():
+        # Swapped definition order AND reversed alphabetical names AND swapped
+        # roles between the names ("beta" name does +1, "alpha" name does *2).
+        @jax.jit
+        def zzz_beta(y: jax.Array) -> jax.Array:
+            return jnp.sin(y) + 1.0
+
+        @jax.jit
+        def aaa_alpha(y: jax.Array) -> jax.Array:
+            return jnp.cos(y) * 2.0
+
+        def renamed_entry(y: jax.Array) -> jax.Array:
+            return aaa_alpha(zzz_beta(y))
+
+        return renamed_entry
+
+    x = jax.ShapeDtypeStruct((4,), jnp.float32)
+    ka = code_key(make_prog_a(), (x,))
+    kb = code_key(make_prog_b(), (x,))
+    assert ka.key == kb.key
+    assert ka.stablehlo_digest == kb.stablehlo_digest
+
+    # Changing a callee's body MUST change the key.
+    def make_prog_changed():
+        @jax.jit
+        def zzz_beta(y: jax.Array) -> jax.Array:
+            return jnp.sin(y) + 3.0
+
+        @jax.jit
+        def aaa_alpha(y: jax.Array) -> jax.Array:
+            return jnp.cos(y) * 2.0
+
+        def entry(y: jax.Array) -> jax.Array:
+            return aaa_alpha(zzz_beta(y))
+
+        return entry
+
+    kc = code_key(make_prog_changed(), (x,))
+    assert kc.key != ka.key
+
+
+def test_canonicalise_stablehlo_preserves_custom_call_targets() -> None:
+    sample = (
+        "module @jit_foo {\n"
+        "  func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {\n"
+        "    %0 = call @zzz_helper(%arg0) : (tensor<4xf32>) -> tensor<4xf32>\n"
+        "    %1 = stablehlo.custom_call @xla_target(%0) : (tensor<4xf32>) -> tensor<4xf32>\n"
+        "    return %1 : tensor<4xf32>\n"
+        "  }\n"
+        "  func.func private @zzz_helper(%arg0: tensor<4xf32>) -> tensor<4xf32> {\n"
+        "    return %arg0 : tensor<4xf32>\n"
+        "  }\n"
+        "}\n"
+    )
+    canon = canonicalise_stablehlo(sample)
+    assert "module @module" in canon
+    assert "call @f0(" in canon
+    assert "func.func private @f0(" in canon
+    assert "@zzz_helper" not in canon
+    assert "stablehlo.custom_call @xla_target(" in canon
+    assert "func.func public @main(" in canon
+
+
+# --- NC2 & NC3: constants_digest on 1e6 non-uniform and splat constants -----
+
+
+def test_large_non_uniform_constant_single_element_change_alters_key() -> None:
+    rng = np.random.default_rng(42)
+    c1 = jnp.asarray(rng.standard_normal(1_000_000, dtype=np.float32))
+    c2 = c1.at[543_210].set(999.0)
+
+    def fn1(x: jax.Array) -> jax.Array:
+        return x + c1[:4]
+
+    def fn2(x: jax.Array) -> jax.Array:
+        return x + c2[:4]
+
+    x = jax.ShapeDtypeStruct((4,), jnp.float32)
+    k1 = code_key(fn1, (x,))
+    k2 = code_key(fn2, (x,))
+    assert k1.constants_digest != k2.constants_digest
+    assert k1.key != k2.key
+
+
+def test_splat_constant_single_element_change_alters_constants_digest_and_key() -> None:
+    # u1 is uniform -> StableHLO emits a dense splat (`dense<1.000000e+00>`).
+    # Modifying 1 element far past the sliced region MUST still change constants_digest & key.
+    u1 = jnp.ones((1024, 1024), dtype=jnp.float32)
+    u2 = u1.at[900, 900].set(2.0)
+
+    def f1(x: jax.Array) -> jax.Array:
+        return x + u1[:4, 0]
+
+    def f2(x: jax.Array) -> jax.Array:
+        return x + u2[:4, 0]
+
+    x = jax.ShapeDtypeStruct((4,), jnp.float32)
+    k1 = code_key(f1, (x,))
+    k2 = code_key(f2, (x,))
+    assert k1.constants_digest != k2.constants_digest
+    assert k1.key != k2.key
+
+
+def test_nested_jit_inside_scan_constants_are_digested() -> None:
+    c1 = jnp.ones((16,), dtype=jnp.float32)
+    c2 = c1.at[15].set(3.0)
+
+    def make_fn(c: jax.Array):
+        @jax.jit
+        def inner(y: jax.Array) -> jax.Array:
+            return y + c
+
+        def outer(y: jax.Array) -> jax.Array:
+            out, _ = jax.lax.scan(lambda carry, _: (inner(carry), None), y, None, length=2)
+            return out
+
+        return outer
+
+    x = jax.ShapeDtypeStruct((16,), jnp.float32)
+    k1 = code_key(make_fn(c1), (x,))
+    k2 = code_key(make_fn(c2), (x,))
+    assert k1.constants_digest != k2.constants_digest
+    assert k1.key != k2.key
+
+
+# --- NC4: VJP inclusion for gradient cells ----------------------------------
+
+
+def test_include_vjp_is_sensitive_to_gradient_changes() -> None:
+    def make_custom_loss(scale: float):
+        @jax.custom_vjp
+        def scaled_bwd(x: jax.Array) -> jax.Array:
+            return x
+
+        def _fwd(x: jax.Array):
+            return x, ()
+
+        def _bwd(_res, g: jax.Array):
+            return (scale * g,)
+
+        scaled_bwd.defvjp(_fwd, _bwd)
+
+        def loss(x: jax.Array) -> jax.Array:
+            return scaled_bwd(x).sum()
+
+        return loss
+
+    loss_bwd_2 = make_custom_loss(2.0)
+    loss_bwd_3 = make_custom_loss(3.0)
+
+    x = jax.ShapeDtypeStruct((4,), jnp.float32)
+    # Forward-only computations are identical across custom_vjp backward rules.
+    assert (
+        code_key(loss_bwd_2, (x,), include_vjp=False).key
+        == code_key(loss_bwd_3, (x,), include_vjp=False).key
+    )
+    # With include_vjp=True, the backward pass differs so keys MUST differ.
+    va = code_key(loss_bwd_2, (x,), include_vjp=True)
+    vb = code_key(loss_bwd_3, (x,), include_vjp=True)
+    assert va.include_vjp is True
+    assert vb.include_vjp is True
+    assert va.key != vb.key
+
+    # Also verify standard loss change changes the gradient-cell key.
+    k_sq = code_key(lambda a: jnp.sum(a**2), (x,), include_vjp=True)
+    k_cube = code_key(lambda a: jnp.sum(a**3), (x,), include_vjp=True)
+    assert k_sq.key != k_cube.key
+
+
+def test_include_vjp_handles_equinox_static_fields_and_int_outputs() -> None:
+    import equinox as eqx
+
+    class Tiny(eqx.Module):
+        w: jax.Array
+        act: object = eqx.field(static=True)
+
+        def __call__(self, x: jax.Array, idx: jax.Array):
+            return self.act(x @ self.w).sum(), idx + 1
+
+    def step(model: Tiny, x: jax.Array, idx: jax.Array):
+        return model(x, idx)
+
+    model = Tiny(w=jax.ShapeDtypeStruct((4, 2), jnp.float32), act=jnp.tanh)
+    x = jax.ShapeDtypeStruct((3, 4), jnp.float32)
+    idx = jax.ShapeDtypeStruct((), jnp.int32)
+    kv = code_key(step, (model, x, idx), include_vjp=True)
+    assert kv.status == "complete"
+    assert kv.include_vjp is True
+    assert len(kv.key) == 64
+
+
+# --- NC5: external bodies (pure_callback, io_callback, custom/ffi_call) -----
+
+
+def test_external_bodies_recorded_for_pure_callback_io_callback_and_ffi_call() -> None:
+    def host_pure_a(x):
+        return np.asarray(x) * 2.0
+
+    def host_pure_b(x):
+        return np.asarray(x) * 3.0
+
+    def host_io(x):
+        return np.asarray(x) + 1.0
+
+    def fn_pure_a(x: jax.Array) -> jax.Array:
+        return jax.pure_callback(host_pure_a, jax.ShapeDtypeStruct(x.shape, x.dtype), x)
+
+    def fn_pure_b(x: jax.Array) -> jax.Array:
+        return jax.pure_callback(host_pure_b, jax.ShapeDtypeStruct(x.shape, x.dtype), x)
+
+    def fn_io(x: jax.Array) -> jax.Array:
+        return io_callback(host_io, jax.ShapeDtypeStruct(x.shape, x.dtype), x)
+
+    def fn_ffi(x: jax.Array) -> jax.Array:
+        return jax.ffi.ffi_call("my_external_kernel", jax.ShapeDtypeStruct(x.shape, x.dtype))(x)
+
+    x = jax.ShapeDtypeStruct((4,), jnp.float32)
+
+    ka = code_key(fn_pure_a, (x,))
+    kb = code_key(fn_pure_b, (x,))
+    assert len(ka.external_bodies) == 1
+    assert ka.external_bodies[0]["primitive"] == "pure_callback"
+    assert "host_pure_a" in (ka.external_bodies[0]["target"] or "")
+    # Changing only the callback target MUST change the key even if StableHLO matches.
+    assert ka.key != kb.key
+
+    kio = code_key(fn_io, (x,))
+    assert len(kio.external_bodies) == 1
+    assert kio.external_bodies[0]["primitive"] == "io_callback"
+    assert "host_io" in (kio.external_bodies[0]["target"] or "")
+
+    kffi = code_key(fn_ffi, (x,))
+    assert len(kffi.external_bodies) == 1
+    assert kffi.external_bodies[0]["primitive"] == "ffi_call"
+    assert kffi.external_bodies[0]["target"] == "my_external_kernel"
+
+
+# --- NC6: scope & cross-release comparison ----------------------------------
+
+
+def test_compare_code_keys_marks_different_jax_version_incomparable() -> None:
+    k1 = code_key(_f_base, (_X, _W))
+    k_other_jax = dataclasses.replace(k1, scope={**k1.scope, "jax_version": "0.10.0"})
+    k_other_device = dataclasses.replace(k1, scope={**k1.scope, "device_kind": "NVIDIA H100"})
+    k_other_vjp = code_key(_f_base, (_X, _W), include_vjp=True)
+
+    cmp_same = compare_code_keys(k1, k1)
+    assert cmp_same["status"] == "equal"
+
+    def _other(x: jax.Array, w: jax.Array) -> jax.Array:
+        return jnp.sin(x @ w).sum()
+
+    cmp_diff = compare_code_keys(k1, code_key(_other, (_X, _W)))
+    assert cmp_diff["status"] == "different"
+
+    # Even with identical underlying digests, differing scopes MUST return "incomparable".
+    cmp_jax = compare_code_keys(k1, k_other_jax)
+    assert cmp_jax["status"] == "incomparable"
+    assert cmp_jax["status"] not in {"equal", "different"}
+
+    cmp_dev = compare_code_keys(k1, k_other_device)
+    assert cmp_dev["status"] == "incomparable"
+
+    cmp_vjp = compare_code_keys(k1, k_other_vjp)
+    assert cmp_vjp["status"] == "incomparable"
+
+
+# --- NC7: entry point registration & import isolation -----------------------
+
+
+def test_bathos_code_key_entry_point_registered_and_callable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    ep_table = pyproject["project"]["entry-points"]["bathos.code_key"]
+    assert ep_table["xtrax"] == "xtrax.telemetry.ir:code_key_provider"
+
+    eps = [
+        ep for ep in importlib.metadata.entry_points(group="bathos.code_key") if ep.name == "xtrax"
+    ]
+    if not eps:
+        # Shared venv editable metadata may point at another worktree; verify
+        # real importlib.metadata resolution against dist-info built from pyproject.toml.
+        dist_info = tmp_path / "xtrax-0.0.0.dist-info"
+        dist_info.mkdir()
+        (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: xtrax\nVersion: 0.0.0\n")
+        (dist_info / "entry_points.txt").write_text(
+            f"[bathos.code_key]\nxtrax = {ep_table['xtrax']}\n",
+            encoding="utf-8",
+        )
+        monkeypatch.syspath_prepend(str(tmp_path))
+        eps = [
+            ep
+            for ep in importlib.metadata.entry_points(group="bathos.code_key")
+            if ep.name == "xtrax"
+        ]
+
+    assert len(eps) >= 1
+    provider = eps[0].load()
+    assert provider is code_key_provider
+
+    data = provider(_f_base, (_X, _W))
+    assert isinstance(data, dict)
+    assert data["status"] == "complete"
+    assert len(data["implementation_sha256"]) == 64
+    json.dumps(data)
+
+    # Provider degrades to structured dict on untraceable input rather than crashing.
+    bad = provider(lambda _x: (_ for _ in ()).throw(RuntimeError("boom")), (_X,))
+    assert bad["status"] == "failed"
+    assert "boom" in bad["reason"]
+
+
+def test_telemetry_ir_import_does_not_pull_bathos_or_jax_at_import_time() -> None:
+    code = (
+        "import sys; "
+        "import xtrax.telemetry.ir; "
+        "bad = [m for m in sys.modules if m == 'bathos' or m.startswith('bathos.') "
+        "or m in ('jax', 'jaxlib', 'numpy')]; "
+        "assert not bad, f'unexpected imports at module load: {bad}'"
+    )
+    env = {"PYTHONPATH": str(ROOT / "src")}
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout

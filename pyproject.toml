@@ -324,6 +324,12 @@ type = "forbidden"
 source_modules = ["xtrax.categorical"]
 forbidden_modules = ["xtrax.inference", "xtrax.export", "xtrax.eda", "xtrax.devtools"]
 
+[[tool.importlinter.contracts]]
+name = "Core telemetry must not import bathos"
+type = "forbidden"
+source_modules = ["xtrax.telemetry"]
+forbidden_modules = ["bathos"]
+
 [tool.port]
 target = "port/port_target.toml"
 
@@ -349,3 +355,6 @@ vega = "xtrax.eda.backends.vega:VegaBackend"
 matplotlib = "xtrax.eda.backends.matplotlib:MatplotlibBackend"
 
 [project.entry-points."xtrax.eda.domains"]
+
+[project.entry-points."bathos.code_key"]
+xtrax = "xtrax.telemetry.ir:code_key_provider"

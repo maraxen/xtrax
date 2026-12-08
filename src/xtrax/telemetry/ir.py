@@ -26,7 +26,12 @@ could not serialise it -- but the gap is recorded as an ``IRRef`` with
 ``mode="skipped"`` and a reason, never omitted.
 """
 
+import hashlib
+import json
 import os
+import re
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from xtrax.telemetry.record import IR_FULL, IR_HASH_ONLY, IR_SKIPPED, IRRef
@@ -105,11 +110,11 @@ def _split_args(args: "tuple[Any, ...]") -> "tuple[Any, Any]":
     return partition(args, lambda x: is_array(x) or isinstance(x, jax.ShapeDtypeStruct))
 
 
-def _render_jaxpr(fn: Any, args: "tuple[Any, ...]") -> str:  # noqa: ANN401
+def _make_closed_jaxpr(fn: Any, args: "tuple[Any, ...]") -> Any:  # noqa: ANN401
     import jax
 
     try:
-        return str(jax.make_jaxpr(fn)(*args))
+        return jax.make_jaxpr(fn)(*args)
     except Exception:  # noqa: BLE001 - fall through to the partitioned path
         from xtrax._tree import combine
 
@@ -118,7 +123,11 @@ def _render_jaxpr(fn: Any, args: "tuple[Any, ...]") -> str:  # noqa: ANN401
         # where that is not true -- a callable field, or a bool that must stay static
         # for control flow: trace the array leaves and close over the rest.
         arrays, rest = _split_args(args)
-        return str(jax.make_jaxpr(lambda arrays: fn(*combine(arrays, rest)))(arrays))
+        return jax.make_jaxpr(lambda arrays: fn(*combine(arrays, rest)))(arrays)
+
+
+def _render_jaxpr(fn: Any, args: "tuple[Any, ...]") -> str:  # noqa: ANN401
+    return str(_make_closed_jaxpr(fn, args))
 
 
 def _export_text(exported: Any) -> str:  # noqa: ANN401
@@ -138,13 +147,14 @@ def _export_text(exported: Any) -> str:  # noqa: ANN401
         return module.operation.get_asm(enable_debug_info=False)
 
 
-def _render_stablehlo(fn: Any, args: "tuple[Any, ...]") -> str:  # noqa: ANN401
+def _render_stablehlo_with_path(fn: Any, args: "tuple[Any, ...]") -> "tuple[str, str]":  # noqa: ANN401
     import jax
 
     try:
         # Same call shape as xtrax.cli.export.run_export, deliberately: one way
         # to lower to StableHLO in this codebase, not two that can drift.
-        return _require_text(_export_text(jax.export.export(jax.jit(fn))(*args)), "jax.export")
+        text = _require_text(_export_text(jax.export.export(jax.jit(fn))(*args)), "jax.export")
+        return text, "jax_export"
     except Exception:  # noqa: BLE001 - fall through to lowering directly
         from xtrax._tree import combine
 
@@ -153,7 +163,12 @@ def _render_stablehlo(fn: Any, args: "tuple[Any, ...]") -> str:  # noqa: ANN401
         # over yields the same pre-optimization StableHLO.
         arrays, rest = _split_args(args)
         lowered = jax.jit(lambda arrays: fn(*combine(arrays, rest))).lower(arrays)
-        return _require_text(lowered.as_text(), "partitioned lowering")
+        text = _require_text(lowered.as_text(debug_info=False), "partitioned lowering")
+        return text, "partitioned_lowering"
+
+
+def _render_stablehlo(fn: Any, args: "tuple[Any, ...]") -> str:  # noqa: ANN401
+    return _render_stablehlo_with_path(fn, args)[0]
 
 
 def _render_optimized_hlo(fn: Any, args: "tuple[Any, ...]") -> str:  # noqa: ANN401
@@ -269,3 +284,380 @@ def degraded_reason(refs: "tuple[IRRef, ...]") -> "str | None":
     if not partial:
         return None
     return "; ".join(f"{ref.kind}: {ref.reason or ref.mode}" for ref in partial)
+
+
+# --- Canonical graph key (WP46, bathos.code_key provider) -------------------
+
+_MLIR_SYM = r'"(?:[^"\\]|\\.)*"|[A-Za-z_$.][A-Za-z0-9_$.]*'
+_MODULE_HEADER_RE = re.compile(rf"^(module\s+)@({_MLIR_SYM})", re.MULTILINE)
+_FUNC_DECL_RE = re.compile(
+    rf"\bfunc\.func\b(?:\s+(?:public|private|nested))?\s+@(?P<sym>{_MLIR_SYM})"
+)
+_MLIR_TOKEN_RE = re.compile(rf'@(?P<sym>{_MLIR_SYM})(?![A-Za-z0-9_$.])|"(?:[^"\\]|\\.)*"')
+
+_EXTERNAL_PRIMITIVES = frozenset({"pure_callback", "io_callback", "custom_call", "ffi_call"})
+
+
+@dataclass(frozen=True)
+class CodeKey(Mapping[str, Any]):
+    """Structured canonical graph key for a traced JAX computation (WP46)."""
+
+    key: str
+    stablehlo_digest: str
+    constants_digest: str
+    external_bodies: "tuple[dict[str, str | None], ...]"
+    render_path: str
+    scope: "dict[str, str]"
+    include_vjp: bool = False
+    status: str = "complete"
+
+    @property
+    def implementation_sha256(self) -> str:
+        """Alias of ``key`` matching the §8.2 ``bathos.code_key`` payload field."""
+        return self.key
+
+    def to_dict(self) -> "dict[str, Any]":
+        """Return a plain JSON-serialisable dictionary representation."""
+        return {
+            "status": self.status,
+            "key": self.key,
+            "implementation_sha256": self.key,
+            "stablehlo_digest": self.stablehlo_digest,
+            "constants_digest": self.constants_digest,
+            "external_bodies": [dict(body) for body in self.external_bodies],
+            "render_path": self.render_path,
+            "scope": dict(self.scope),
+            "include_vjp": self.include_vjp,
+        }
+
+    def __getitem__(self, item: str) -> Any:
+        return self.to_dict()[item]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.to_dict())
+
+    def __len__(self) -> int:
+        return len(self.to_dict())
+
+
+def canonicalise_stablehlo(text: str) -> str:
+    """Normalise module and ``func.func`` symbol names in first-appearance order.
+
+    Keeps ``@main`` fixed and leaves non-``func.func`` symbol references (such as
+    ``stablehlo.custom_call`` target names) intact.
+    """
+    normalised = _MODULE_HEADER_RE.sub(r"\1@module", text, count=1)
+    defined_syms = {
+        match.group("sym")
+        for match in _FUNC_DECL_RE.finditer(normalised)
+        if match.group("sym") != "main"
+    }
+    if not defined_syms:
+        return normalised
+
+    mapping: dict[str, str] = {}
+
+    def _replace(match: re.Match[str]) -> str:
+        sym = match.group("sym")
+        if sym is None or sym not in defined_syms:
+            return match.group(0)
+        canon = mapping.get(sym)
+        if canon is None:
+            canon = f"f{len(mapping)}"
+            mapping[sym] = canon
+        return f"@{canon}"
+
+    return _MLIR_TOKEN_RE.sub(_replace, normalised)
+
+
+def _hash_bytes_chunk(hasher: Any, tag: bytes, data: bytes) -> None:  # noqa: ANN401
+    hasher.update(tag)
+    hasher.update(len(data).to_bytes(8, "little"))
+    hasher.update(data)
+
+
+def _hash_constant_value(hasher: Any, value: Any) -> None:  # noqa: ANN401
+    import jax
+    import numpy as np
+
+    dtype = getattr(value, "dtype", None)
+    if dtype == jax.dtypes.float0:
+        shape_bytes = ",".join(str(d) for d in getattr(value, "shape", ())).encode("ascii")
+        _hash_bytes_chunk(hasher, b"float0", shape_bytes)
+        return
+
+    if dtype is not None and jax.dtypes.issubdtype(dtype, jax.dtypes.prng_key):
+        key_data = np.ascontiguousarray(np.asarray(jax.random.key_data(value)))
+        _hash_bytes_chunk(hasher, b"prng_dtype", str(dtype).encode("utf-8"))
+        _hash_bytes_chunk(
+            hasher, b"prng_shape", ",".join(str(d) for d in value.shape).encode("ascii")
+        )
+        _hash_bytes_chunk(hasher, b"prng_bytes", key_data.tobytes(order="C"))
+        return
+
+    arr = np.ascontiguousarray(np.asarray(value))
+    if arr.dtype == object:
+        _hash_bytes_chunk(hasher, b"object", repr(value).encode("utf-8"))
+        return
+
+    _hash_bytes_chunk(hasher, b"dtype_name", str(arr.dtype).encode("utf-8"))
+    _hash_bytes_chunk(hasher, b"dtype_str", arr.dtype.str.encode("ascii"))
+    _hash_bytes_chunk(hasher, b"shape", ",".join(str(d) for d in arr.shape).encode("ascii"))
+    _hash_bytes_chunk(hasher, b"bytes", arr.tobytes(order="C"))
+
+
+def _callable_qualname(obj: Any) -> "str | None":  # noqa: ANN401
+    if obj is None:
+        return None
+    if hasattr(obj, "func"):
+        # functools.partial wraps the underlying function in .func
+        return _callable_qualname(obj.func)
+    mod = getattr(obj, "__module__", None)
+    qual = getattr(obj, "__qualname__", None) or getattr(obj, "__name__", None)
+    if qual is not None:
+        return f"{mod}.{qual}" if mod else str(qual)
+    cls = type(obj)
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
+def _extract_external_body(eqn: Any) -> "dict[str, str | None] | None":  # noqa: ANN401
+    prim_name = getattr(getattr(eqn, "primitive", None), "name", "")
+    if prim_name not in _EXTERNAL_PRIMITIVES and "custom_call" not in prim_name:
+        return None
+    params = getattr(eqn, "params", {})
+    if prim_name in ("pure_callback", "io_callback"):
+        cb = params.get("callback")
+        fn_obj = getattr(cb, "callback_func", cb)
+        target = _callable_qualname(fn_obj)
+    else:
+        raw_target = (
+            params.get("call_target_name") or params.get("target_name") or params.get("name")
+        )
+        target = str(raw_target) if raw_target is not None else None
+    return {"primitive": prim_name, "target": target}
+
+
+def _analyze_jaxpr(closed_jaxpr: Any) -> "tuple[str, tuple[dict[str, str | None], ...]]":  # noqa: ANN401
+    import jax.extend.core as jec
+
+    hasher = hashlib.sha256()
+    externals: list[dict[str, str | None]] = []
+    active: set[int] = set()
+
+    def _walk_param(val: Any) -> None:  # noqa: ANN401
+        if isinstance(val, (jec.Jaxpr, jec.ClosedJaxpr)):
+            _walk_jaxpr(val)
+        elif isinstance(val, (tuple, list)):
+            for item in val:
+                _walk_param(item)
+        elif isinstance(val, dict):
+            for key in sorted(val, key=str):
+                _walk_param(val[key])
+
+    def _walk_jaxpr(node: Any) -> None:  # noqa: ANN401
+        node_id = id(node)
+        if node_id in active:
+            return
+        active.add(node_id)
+        try:
+            consts = getattr(node, "consts", ())
+            _hash_bytes_chunk(hasher, b"n_consts", len(consts).to_bytes(8, "little"))
+            for c in consts:
+                _hash_constant_value(hasher, c)
+
+            jaxpr = node.jaxpr if hasattr(node, "jaxpr") else node
+            for eqn in getattr(jaxpr, "eqns", ()):
+                ext = _extract_external_body(eqn)
+                if ext is not None:
+                    externals.append(ext)
+                for invar in getattr(eqn, "invars", ()):
+                    if isinstance(invar, jec.Literal):
+                        _hash_constant_value(hasher, invar.val)
+                params = getattr(eqn, "params", {})
+                for key in sorted(params, key=str):
+                    _walk_param(params[key])
+        finally:
+            active.remove(node_id)
+
+    _walk_jaxpr(closed_jaxpr)
+    return hasher.hexdigest(), tuple(externals)
+
+
+def _current_scope() -> "dict[str, str]":
+    import jax
+    import jaxlib
+
+    backend = jax.default_backend()
+    try:
+        devices = jax.devices()
+        device_kind = str(devices[0].device_kind) if devices else str(backend)
+    except Exception:  # noqa: BLE001 - fallback when backend init has no devices
+        device_kind = str(backend)
+    return {
+        "jax_version": str(jax.__version__),
+        "jaxlib_version": str(jaxlib.__version__),
+        "backend": str(backend),
+        "device_kind": device_kind,
+    }
+
+
+def _wrap_vjp(fn: Any, args: "tuple[Any, ...]") -> "tuple[Any, tuple[Any, ...]]":  # noqa: ANN401
+    import jax
+    import jax.numpy as jnp
+
+    from xtrax._tree import combine
+
+    arrays, rest = _split_args(args)
+
+    def _fn_arrays(arrs: Any) -> Any:  # noqa: ANN401
+        return fn(*combine(arrs, rest))
+
+    out_struct = jax.eval_shape(_fn_arrays, arrays)
+
+    def _cotangent_like(leaf: Any) -> Any:  # noqa: ANN401
+        if jnp.issubdtype(leaf.dtype, jnp.inexact):
+            return leaf
+        return jax.ShapeDtypeStruct(leaf.shape, jax.dtypes.float0)
+
+    cotangent_struct = jax.tree.map(_cotangent_like, out_struct)
+
+    def _vjp_fn(primals: Any, cotangents: Any) -> Any:  # noqa: ANN401
+        out, pullback = jax.vjp(_fn_arrays, primals)
+        return out, pullback(cotangents)
+
+    return _vjp_fn, (arrays, cotangent_struct)
+
+
+def code_key(
+    entrypoint: Any,  # noqa: ANN401
+    shapes: Any = (),  # noqa: ANN401
+    *,
+    include_vjp: bool = False,
+) -> CodeKey:
+    """Compute a scoped canonical graph key for ``entrypoint`` at ``shapes``.
+
+    Combines a debug-info-off, first-appearance-canonicalised StableHLO digest
+    with a separate raw-byte ``constants_digest`` from the closed jaxpr's
+    ``consts`` (and nested sub-jaxprs), plus any external-body primitives
+    (``pure_callback``, ``io_callback``, ``custom_call``, ``ffi_call``).
+    """
+    args = tuple(shapes) if isinstance(shapes, (tuple, list)) else (shapes,)
+    if include_vjp:
+        traced_fn, traced_args = _wrap_vjp(entrypoint, args)
+    else:
+        traced_fn, traced_args = entrypoint, args
+
+    closed_jaxpr = _make_closed_jaxpr(traced_fn, traced_args)
+    constants_digest, external_bodies = _analyze_jaxpr(closed_jaxpr)
+    raw_hlo, render_path = _render_stablehlo_with_path(traced_fn, traced_args)
+    canon_hlo = canonicalise_stablehlo(raw_hlo)
+    stablehlo_digest, _ = digest_of(canon_hlo)
+
+    payload = json.dumps(
+        {
+            "stablehlo_digest": stablehlo_digest,
+            "constants_digest": constants_digest,
+            "external_bodies": list(external_bodies),
+            "include_vjp": bool(include_vjp),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    combined_key, _ = digest_of(payload)
+    return CodeKey(
+        key=combined_key,
+        stablehlo_digest=stablehlo_digest,
+        constants_digest=constants_digest,
+        external_bodies=external_bodies,
+        render_path=render_path,
+        scope=_current_scope(),
+        include_vjp=bool(include_vjp),
+        status="complete",
+    )
+
+
+def compare_code_keys(
+    a: "CodeKey | Mapping[str, Any]",
+    b: "CodeKey | Mapping[str, Any]",
+) -> "dict[str, Any]":
+    """Compare two code keys, checking scope compatibility FIRST.
+
+    Keys from different ``jax_version``, ``jaxlib_version``, ``backend``, or
+    ``device_kind`` scopes (or different ``include_vjp`` modes) return
+    ``status="incomparable"`` without ever comparing raw digests.
+    """
+    status_a = a.get("status")
+    status_b = b.get("status")
+    if status_a != "complete" or status_b != "complete":
+        return {
+            "status": "incomparable",
+            "reason": f"incomplete_key:{status_a}:{status_b}",
+        }
+
+    scope_a = a.get("scope")
+    scope_b = b.get("scope")
+    if not isinstance(scope_a, Mapping) or not isinstance(scope_b, Mapping):
+        return {
+            "status": "incomparable",
+            "reason": "missing_scope",
+        }
+
+    dict_a = dict(scope_a)
+    dict_b = dict(scope_b)
+    if dict_a != dict_b:
+        diff_fields = sorted(k for k in set(dict_a) | set(dict_b) if dict_a.get(k) != dict_b.get(k))
+        return {
+            "status": "incomparable",
+            "reason": f"scope_mismatch:{','.join(diff_fields)}",
+            "scope_a": dict_a,
+            "scope_b": dict_b,
+        }
+
+    if bool(a.get("include_vjp", False)) != bool(b.get("include_vjp", False)):
+        return {
+            "status": "incomparable",
+            "reason": "vjp_mode_mismatch",
+            "scope": dict_a,
+        }
+
+    changed = [
+        field
+        for field in ("key", "stablehlo_digest", "constants_digest", "external_bodies")
+        if a.get(field) != b.get(field)
+    ]
+    if not changed:
+        return {
+            "status": "equal",
+            "reason": "matched",
+            "scope": dict_a,
+        }
+    return {
+        "status": "different",
+        "reason": "digest_mismatch",
+        "changed": changed,
+        "scope": dict_a,
+    }
+
+
+def code_key_provider(
+    entrypoint: Any,  # noqa: ANN401
+    shapes: Any = (),  # noqa: ANN401
+    *,
+    include_vjp: bool = False,
+) -> "dict[str, Any]":
+    """Entry-point provider for ``bathos.code_key`` returning plain serialisable data."""
+    try:
+        return code_key(entrypoint, shapes, include_vjp=include_vjp).to_dict()
+    except Exception as exc:  # noqa: BLE001 - provider degrades to structured dict
+        return {
+            "status": "failed",
+            "reason": f"{type(exc).__name__}: {exc}",
+            "key": None,
+            "implementation_sha256": None,
+            "stablehlo_digest": None,
+            "constants_digest": None,
+            "external_bodies": [],
+            "render_path": None,
+            "scope": _current_scope(),
+            "include_vjp": bool(include_vjp),
+        }
