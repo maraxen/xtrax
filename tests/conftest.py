@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -86,6 +89,72 @@ def _jax_cache_applied_cleared():
     jax_cache._applied = None
     yield
     jax_cache._applied = None
+
+
+_CHECKOUT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _targets_checkout_root(
+    cwd: Any,
+    real_repo_root: Callable[[Path], Path | None],
+) -> bool:
+    if cwd is None:
+        return False
+    detected = real_repo_root(Path(cwd))
+    if detected is None:
+        return False
+    try:
+        return detected.resolve() == _CHECKOUT_ROOT
+    except OSError:
+        return False
+
+
+@pytest.fixture(autouse=True)
+def _isolate_checkout_provenance_pinning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent tests from pinning into the checkout root (.provenance/refs/manifest.jsonl
+    and git refs) while keeping temp-repo pinning in tmp_path and mocks working (#3897)."""
+    try:
+        import cisternal.provenance as prov_mod
+        import cisternal.provenance.durable as durable_mod
+    except ImportError:
+        return
+
+    real_pin_run = durable_mod.pin_run
+    real_append_manifest = durable_mod.append_manifest
+    real_repo_root = durable_mod.repo_root
+    pin_result_cls = durable_mod.PinResult
+
+    def _guarded_pin_run(*args: Any, **kwargs: Any) -> Any:
+        cwd = kwargs.get("cwd", args[4] if len(args) > 4 else None)
+        if _targets_checkout_root(cwd, real_repo_root):
+            return pin_result_cls(unpinned_reason="test isolation: skipped pinning checkout root")
+        return real_pin_run(*args, **kwargs)
+
+    def _guarded_append_manifest(*args: Any, **kwargs: Any) -> Any:
+        cwd = kwargs.get("cwd", args[1] if len(args) > 1 else None)
+        if _targets_checkout_root(cwd, real_repo_root):
+            return None
+        return real_append_manifest(*args, **kwargs)
+
+    monkeypatch.setattr(prov_mod, "pin_run", _guarded_pin_run)
+    monkeypatch.setattr(durable_mod, "pin_run", _guarded_pin_run)
+    monkeypatch.setattr(prov_mod, "append_manifest", _guarded_append_manifest)
+    monkeypatch.setattr(durable_mod, "append_manifest", _guarded_append_manifest)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_telemetry_subprocess_cwd(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """Keep child Python processes in ledger concurrency tests out of the checkout root
+    so subprocess RunLedger.open calls do not write .provenance/refs/manifest.jsonl."""
+    if (
+        request.path.name == "test_ledger.py"
+        and request.node.name == "test_concurrent_appends_do_not_interleave"
+    ):
+        monkeypatch.chdir(tmp_path_factory.mktemp("ledger_subprocess_cwd"))
 
 
 def pytest_configure(config: pytest.Config) -> None:

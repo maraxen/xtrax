@@ -546,15 +546,75 @@ def test_quarantine_same_unit_twice_within_a_second(tmp_path: Path) -> None:
     assert len(list((tmp_path / ".quarantine").iterdir())) == 2
 
 
+def _isolate_jax_cache_env(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
+    home = root / "home"
+    xdg_config = root / "xdg_config"
+    xdg_cache = root / "xdg_cache"
+    home.mkdir(parents=True, exist_ok=True)
+    xdg_config.mkdir(parents=True, exist_ok=True)
+    xdg_cache.mkdir(parents=True, exist_ok=True)
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_config))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(xdg_cache))
+    for var in (
+        "JAX_COMPILATION_CACHE_DIR",
+        "XTRAX_JAX_CACHE_DIR",
+        "XTRAX_JAX_CACHE",
+        "XTRAX_JAX_CACHE_MIN_COMPILE_SECS",
+        "XTRAX_JAX_CACHE_MIN_ENTRY_BYTES",
+        "XTRAX_JAX_CACHE_MAX_BYTES",
+        "XTRAX_JAX_CACHE_NAMESPACE",
+        "XTRAX_TRITON_CACHE_DIR",
+        "TRITON_CACHE_DIR",
+        "MYXCEL_PROVENANCE_ROOT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
 def test_worker_init_has_no_default_cache_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("JAX_COMPILATION_CACHE_DIR", raising=False)
+    _isolate_jax_cache_env(monkeypatch, tmp_path)
     with patch("jax.config.update") as update:
         _initialize_worker_process(None)
     update.assert_not_called()
     assert not (tmp_path / ".jax_compilation_cache").exists()
+
+
+def test_worker_init_isolation_blocks_host_jax_cache_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host_home = tmp_path / "host_home"
+    host_xdg = host_home / ".config"
+    host_cfg_dir = host_xdg / "xtrax"
+    host_cfg_dir.mkdir(parents=True)
+    host_cache = tmp_path / "host_cache"
+    (host_cfg_dir / "config.toml").write_text(
+        f'jax_compilation_cache = "on"\njax_compilation_cache_dir = "{host_cache}"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(host_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(host_xdg))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(host_home / ".cache"))
+    monkeypatch.setenv("XTRAX_JAX_CACHE", "on")
+    monkeypatch.setenv("XTRAX_JAX_CACHE_DIR", str(tmp_path / "env_cache"))
+    monkeypatch.setenv("XTRAX_JAX_CACHE_NAMESPACE", "none")
+    monkeypatch.setenv("XTRAX_JAX_CACHE_MIN_COMPILE_SECS", "0.5")
+    monkeypatch.setenv("XTRAX_JAX_CACHE_MIN_ENTRY_BYTES", "1024")
+    monkeypatch.setenv("XTRAX_JAX_CACHE_MAX_BYTES", "1048576")
+    monkeypatch.setenv("JAX_COMPILATION_CACHE_DIR", str(tmp_path / "jax_env_cache"))
+
+    isolated = tmp_path / "isolated"
+    isolated.mkdir()
+    _isolate_jax_cache_env(monkeypatch, isolated)
+
+    with patch("jax.config.update") as update:
+        _initialize_worker_process(None)
+    update.assert_not_called()
+    assert not host_cache.exists()
+    assert not (tmp_path / "env_cache").exists()
+    assert not (tmp_path / "jax_env_cache").exists()
 
 
 def test_verify_and_status_find_nested_units_once(

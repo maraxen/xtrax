@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
+
+import pytest
 
 from xtrax.devtools.gates.added_types_diff import (
     audit_changed_callables,
@@ -104,10 +108,20 @@ def test_audit_changed_callables_reports_violations() -> None:
     assert any("missing annotation" in item for item in violations)
 
 
+def _git_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env.pop("GIT_CONFIG_PARAMETERS", None)
+    env.pop("GIT_CONFIG_COUNT", None)
+    return env
+
+
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", *args],
+        ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
         cwd=repo,
+        env=_git_env(),
         capture_output=True,
         text=True,
         check=False,
@@ -120,6 +134,8 @@ def _init_repo(tmp_path: Path) -> Path:
     _git(repo, "init")
     _git(repo, "config", "user.email", "test@example.com")
     _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "commit.gpgsign", "false")
+    _git(repo, "config", "tag.gpgsign", "false")
     return repo
 
 
@@ -472,6 +488,24 @@ def test_added_types_diff_sweep_src_xtrax_has_no_unlocatable_callables() -> None
     assert unresolvable == []
 
 
+def test_init_repo_ignores_global_gpg_signing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    global_cfg = tmp_path / "global.gitconfig"
+    global_cfg.write_text(
+        "[commit]\n\tgpgsign = true\n[tag]\n\tgpgsign = true\n[gpg]\n\tformat = ssh\n"
+        "[user]\n\tsigningkey = /nonexistent/signing_key.pub\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_cfg))
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'commit.gpgsign=true' 'tag.gpgsign=true'")
+    repo = _init_repo(tmp_path)
+    _write(repo / "README.md", "hi\n")
+    assert _git(repo, "add", ".").returncode == 0
+    commit = _git(repo, "commit", "-m", "init")
+    assert commit.returncode == 0, commit.stderr
+
+
 def test_audit_added_types_diff_cli_passes_on_repo(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
     pkg = repo / "src" / "xtrax"
@@ -484,11 +518,13 @@ def test_audit_added_types_diff_cli_passes_on_repo(tmp_path: Path) -> None:
     )
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "only")
+    env = os.environ.copy()
+    src_path = str(ROOT / "src")
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{src_path}{os.pathsep}{existing_pp}" if existing_pp else src_path
     result = subprocess.run(
         [
-            "uv",
-            "run",
-            "python",
+            sys.executable,
             str(ROOT / "scripts" / "audit_added_types_diff.py"),
             "--repo-root",
             str(repo),
@@ -497,6 +533,7 @@ def test_audit_added_types_diff_cli_passes_on_repo(tmp_path: Path) -> None:
             "--no-emit",
         ],
         cwd=ROOT,
+        env=env,
         capture_output=True,
         text=True,
     )
