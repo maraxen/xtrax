@@ -4,6 +4,7 @@
 Usage:
     uv run --extra plugin python scripts/release_branch.py 0.4.2
     uv run --extra plugin python scripts/release_branch.py 0.4.2 --bump --date 2026-12-07
+    uv run --extra plugin python scripts/release_branch.py 0.4.2 --worktree /tmp/rel-0.4.2 --bump
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import importlib.util
+import os
 import re
 import shutil
 import subprocess
@@ -47,6 +49,7 @@ class ReleaseBranchResult:
     target_sha: str
     bumped: bool = False
     date: str | None = None
+    worktree: Path | None = None
 
 
 def validate_version(version: str) -> str:
@@ -87,6 +90,32 @@ def _validate_ref_name(value: str, flag: str) -> str:
     return value
 
 
+def _validate_worktree_path(worktree: Path | str) -> Path:
+    """Validate and resolve a new ``--worktree`` path before invoking git."""
+    raw = worktree if isinstance(worktree, str) else os.fspath(worktree)
+    if not raw or not raw.strip():
+        raise ReleaseBranchError("--worktree must not be empty")
+    if raw.startswith("-"):
+        raise ValueError(f"--worktree {raw!r} must not start with '-'")
+
+    expanded = Path(raw).expanduser()
+    abs_path = Path(os.path.abspath(expanded))
+    if abs_path.exists() or abs_path.is_symlink():
+        raise ReleaseBranchError(f"Refusing existing --worktree path: {abs_path}")
+
+    resolved = expanded.resolve()
+    if resolved.exists() or resolved.is_symlink():
+        raise ReleaseBranchError(f"Refusing existing --worktree path: {resolved}")
+    for ancestor in (resolved.parent, *resolved.parent.parents):
+        if ancestor.exists() or ancestor.is_symlink():
+            if not ancestor.is_dir():
+                raise ReleaseBranchError(
+                    f"Invalid --worktree parent path (not a directory): {ancestor}"
+                )
+            break
+    return resolved
+
+
 def _run_git(
     args: Sequence[str],
     *,
@@ -101,7 +130,7 @@ def _run_git(
             text=True,
             check=False,
         )
-    return subprocess.run(["git", *args], cwd=repo_root, check=False)
+    return subprocess.run(["git", *args], cwd=repo_root, text=True, check=False)
 
 
 def _require_git_ok(args: Sequence[str], *, repo_root: Path, context: str) -> str:
@@ -210,6 +239,33 @@ def _assert_no_tracking_config(repo_root: Path, branch_name: str) -> None:
             )
 
 
+def _verify_checked_out_branch(
+    checkout_root: Path,
+    branch_name: str,
+    target_label: str,
+    expected_sha: str,
+) -> None:
+    _assert_no_tracking_config(checkout_root, branch_name)
+
+    current = _require_git_ok(
+        ["branch", "--show-current"],
+        repo_root=checkout_root,
+        context="git branch --show-current failed",
+    )
+    if current != branch_name:
+        raise ReleaseBranchError(f"Expected checked-out branch {branch_name!r}, got {current!r}")
+
+    head_sha = _require_git_ok(
+        ["rev-parse", "HEAD"],
+        repo_root=checkout_root,
+        context="git rev-parse HEAD failed",
+    )
+    if head_sha != expected_sha:
+        raise ReleaseBranchError(
+            f"HEAD ({head_sha}) did not move to {target_label} ({expected_sha})"
+        )
+
+
 def _create_and_switch_branch(
     repo_root: Path,
     branch_name: str,
@@ -226,23 +282,23 @@ def _create_and_switch_branch(
         repo_root=repo_root,
         context=f"git switch {branch_name} failed",
     )
-    _assert_no_tracking_config(repo_root, branch_name)
+    _verify_checked_out_branch(repo_root, branch_name, remote_ref, expected_sha)
 
-    current = _require_git_ok(
-        ["branch", "--show-current"],
-        repo_root=repo_root,
-        context="git branch --show-current failed",
-    )
-    if current != branch_name:
-        raise ReleaseBranchError(f"Expected checked-out branch {branch_name!r}, got {current!r}")
 
-    head_sha = _require_git_ok(
-        ["rev-parse", "HEAD"],
+def _create_worktree(
+    repo_root: Path,
+    worktree_path: Path,
+    branch_name: str,
+    target_sha: str,
+) -> None:
+    _require_git_ok(
+        ["worktree", "add", "--no-track", "-b", branch_name, str(worktree_path), target_sha],
         repo_root=repo_root,
-        context="git rev-parse HEAD failed",
+        context=f"git worktree add --no-track -b {branch_name} {worktree_path} {target_sha} failed",
     )
-    if head_sha != expected_sha:
-        raise ReleaseBranchError(f"HEAD ({head_sha}) did not move to {remote_ref} ({expected_sha})")
+    if not worktree_path.is_dir():
+        raise ReleaseBranchError(f"Worktree directory was not created: {worktree_path}")
+    _verify_checked_out_branch(worktree_path, branch_name, target_sha, target_sha)
 
 
 def _replace_once(
@@ -360,26 +416,35 @@ def create_release_branch(
     remote: str = "origin",
     base_branch: str = "main",
     repo_root: Path | None = None,
+    worktree: Path | str | None = None,
 ) -> ReleaseBranchResult:
     """Validate state, cut ``chore/release-<version>``, and optionally bump."""
     clean_version = validate_version(version)
     clean_remote = _validate_ref_name(remote, "--remote")
     clean_base = _validate_ref_name(base_branch, "--base-branch")
     release_date = validate_date(date) if bump or date is not None else None
+    worktree_path = _validate_worktree_path(worktree) if worktree is not None else None
     root = (repo_root or Path.cwd()).resolve()
 
     branch_name = f"chore/release-{clean_version}"
     tag_name = f"v{clean_version}"
 
-    _ensure_clean_tracked_tree(root)
+    if worktree_path is None:
+        _ensure_clean_tracked_tree(root)
     _fetch_base_branch(root, clean_remote, clean_base)
     target_sha = _verify_remote_sync(root, clean_remote, clean_base)
     _ensure_no_collisions(root, clean_remote, branch_name, tag_name)
-    _create_and_switch_branch(root, branch_name, f"{clean_remote}/{clean_base}", target_sha)
+
+    target_root = root
+    if worktree_path is None:
+        _create_and_switch_branch(root, branch_name, f"{clean_remote}/{clean_base}", target_sha)
+    else:
+        _create_worktree(root, worktree_path, branch_name, target_sha)
+        target_root = worktree_path
 
     if bump:
         assert release_date is not None
-        _run_bump_pipeline(root, clean_version, release_date)
+        _run_bump_pipeline(target_root, clean_version, release_date)
 
     return ReleaseBranchResult(
         version=clean_version,
@@ -387,6 +452,7 @@ def create_release_branch(
         target_sha=target_sha,
         bumped=bump,
         date=release_date,
+        worktree=worktree_path,
     )
 
 
@@ -416,6 +482,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=Path("."),
         help="Repository root path (default: current directory)",
     )
+    parser.add_argument(
+        "--worktree",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Create the release branch in a new git worktree at PATH instead of "
+            "switching --repo-root (allows dirty tracked files in --repo-root)"
+        ),
+    )
     return parser
 
 
@@ -430,12 +505,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             remote=args.remote,
             base_branch=args.base_branch,
             repo_root=args.repo_root,
+            worktree=args.worktree,
         )
     except (ReleaseBranchError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
     msg = f"Checked out {result.branch} at {result.target_sha}"
+    if result.worktree is not None:
+        msg += f" in worktree {result.worktree}"
     if result.bumped:
         msg += f" (bumped to {result.version}, date {result.date})"
     print(msg)

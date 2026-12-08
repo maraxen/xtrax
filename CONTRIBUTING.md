@@ -123,6 +123,11 @@ ahead of it.
      stderr), verifies `origin/main` matches `git ls-remote origin refs/heads/main`,
      refuses a dirty tracked tree or colliding branch/tag, and switches to a
      non-tracking `chore/release-X.Y.Z` branch at `origin/main`.
+   - Pass `--worktree <path>` (`just release-branch X.Y.Z --worktree <path>`)
+     to fetch and check branch/tag collisions from the primary checkout without
+     requiring its tracked working tree to be clean (for example, when
+     `.praxia/*.jsonl` has local edits), create a clean worktree at `<path>` on
+     `chore/release-X.Y.Z` at `origin/main`, and run `--bump` inside `<path>`.
    - Pass `--bump` (`just release-branch X.Y.Z --bump`, optionally `--date YYYY-MM-DD`)
      to update all 4 version sites (`src/xtrax/__init__.py`, `CITATION.cff`,
      `.praxia/manifest.toml`, and `_WRITTEN_AGAINST` in
@@ -149,6 +154,11 @@ ahead of it.
    With the tag pushed and the release live, the probe stops invalidating and
    the verdict becomes `READY`. A tag pushed while other blockers are open
    still publishes, because nothing enforces the gate for you
+8. Refresh local agent plugin installs across all surfaces with
+   `just install-plugin-all` (updates Claude Code with `--prune-shadowed`,
+   Antigravity, and the Cursor export at `~/.cisternal/exports/xtrax-cursor`
+   symlinked to `~/.cursor/plugins/local/xtrax`; `just install-plugin` remains
+   for Claude Code alone)
 5. GitHub Actions publishes to **TestPyPI** first, then **PyPI** via OIDC
 
 `workflow_dispatch` on the publish workflow runs build + wheel smoke only; upload

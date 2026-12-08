@@ -373,6 +373,14 @@ audit-port-bridge:
 install-plugin *args:
     uv run --extra plugin xtrax plugin install --prune-shadowed {{args}}
 
+# Install/export the xtrax agent plugin across all supported surfaces
+# (Claude Code, Antigravity, and Cursor).
+install-plugin-all:
+    uv run --extra plugin xtrax plugin install claude --prune-shadowed
+    uv run --extra plugin xtrax plugin install antigravity
+    uv run --extra plugin xtrax plugin export cursor --out ~/.cisternal/exports/xtrax-cursor
+    mkdir -p ~/.cursor/plugins/local && ln -sfn ~/.cisternal/exports/xtrax-cursor ~/.cursor/plugins/local/xtrax
+
 # Preview what install-plugin would do without writing
 dry-run-plugin:
     uv run --extra plugin xtrax plugin install --dry-run
@@ -383,7 +391,8 @@ plugin-snapshot:
     uv run --extra plugin python scripts/generate_plugin_snapshot.py
 
 # Cut a non-tracking chore/release-<version> branch from verified origin/main.
-# Pass --bump (and optionally --date YYYY-MM-DD) to bump all 4 version sites,
-# assemble CHANGELOG.md, and regenerate src/xtrax/agent_plugin.json.
+# Pass --worktree <path> to create a clean worktree (allowing dirty primary
+# checkouts), and --bump (optionally --date YYYY-MM-DD) to bump all 4 version
+# sites, assemble CHANGELOG.md, and regenerate src/xtrax/agent_plugin.json.
 release-branch version *args:
     uv run --extra plugin python scripts/release_branch.py {{version}} {{args}}

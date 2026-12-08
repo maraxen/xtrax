@@ -1,0 +1,2 @@
+- Added `--worktree <path>` to `scripts/release_branch.py` (`ReleaseBranchResult.worktree`, `just release-branch`) to cut and optionally bump `chore/release-<version>` in a clean git worktree while leaving dirty tracked primary checkouts untouched (#3916).
+- Added `just install-plugin-all` in `Justfile` to update Claude Code (`--prune-shadowed`), Antigravity, and Cursor plugin exports/symlinks together while preserving `just install-plugin` (#3919).
