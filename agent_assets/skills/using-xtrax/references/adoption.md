@@ -62,8 +62,42 @@ digest = unit_content_digest("units/d1")  # the same before and after packing
 - Packs written by alynxr's `unit_pack` read through `xtrax.pack`, and the reverse. New packs name `storage.schema = "xtrax.unit_pack/1"`; a reader should check `storage.format == PACK_FORMAT`, not the schema string.
 - On a cluster node without xtrax installed, `xtrax.pack.node_source()` returns the stdlib-only module (Python >= 3.9) to embed in the job script.
 - `UnitJsonAdapter` (`xtrax.run.unit_index_adapters`) indexes `unit.json` units, loose or packed, for `xtrax.run`'s unit index.
+- For preemption-safe commit-then-pack hooks, rebuildable-member provenance (`RebuildableMemberPolicy`), byte-range selective extraction (`plan_member_ranges` / `extract_unit_members`), lock-tolerant arm finalization (`finalize_arm_units`), measured pack cost (`measure_pack_cost`), and unified reading (`UnitReader` / `iter_unit_dirs`), use the `xtrax.pack` lifecycle helpers:
 
-Verify: `src/xtrax/pack/_node.py:424` (`write_unit_record`), `:884` (`pack_unit`), `:649` (`read_unit_member`), `:356` (`unit_content_digest`), `:811` (`local_only_lock_reason`), `:106-110` (`CodecUnavailable`, `LockUnavailable`), `src/xtrax/pack/__init__.py:78` (`node_source`), `src/xtrax/run/unit_index_adapters.py:298`.
+```python
+from xtrax.pack import (
+    PackOnCompletionPolicy,
+    RebuildableMemberPolicy,
+    UnitReader,
+    complete_and_pack_unit,
+    extract_unit_members,
+    finalize_arm_units,
+    is_unit_complete,
+    measure_pack_cost,
+)
+
+policy = PackOnCompletionPolicy(
+    rebuildable_policy=RebuildableMemberPolicy(
+        patterns=("*.a3m",),
+        pack_rebuildables=False,
+        drop_loose=True,
+    ),
+)
+record, cost = complete_and_pack_unit(
+    "units/d1",
+    input_digest="0" * 64,
+    run_id="run-1",
+    policy=policy,
+)
+assert is_unit_complete("units/d1")
+extract_unit_members("units/d1", "pulls/d1", include=("fold/*.json",))
+arm_report = finalize_arm_units("units", fallback_unlocked=False)
+cost_report = measure_pack_cost("units/d1", zstd_level=6)
+reader = UnitReader("units/d1")
+scores = reader.read_json("fold/scores.json")
+```
+
+Verify: `src/xtrax/pack/_node.py:424` (`write_unit_record`), `:884` (`pack_unit`), `:649` (`read_unit_member`), `:356` (`unit_content_digest`), `:811` (`local_only_lock_reason`), `:106-110` (`CodecUnavailable`, `LockUnavailable`), `src/xtrax/pack/__init__.py:116` (`node_source`), `src/xtrax/pack/lifecycle.py:497` (`complete_and_pack_unit`), `:600` (`is_unit_complete`), `:763` (`extract_unit_members`), `:1000` (`finalize_arm_units`), `:1067` (`measure_pack_cost`), `:1120` (`UnitReader`), `src/xtrax/run/unit_index_adapters.py:298`.
 
 ## What xtrax does not provide
 
