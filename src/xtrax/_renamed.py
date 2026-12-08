@@ -1,14 +1,11 @@
-"""Deprecation helpers, and name matching for the #3644 rename (SafeMap -> ChunkedMap).
+"""Deprecation helpers (#6107) and historical note for the #3644 rename (SafeMap -> ChunkedMap).
 
-Two things live here.
+Two things live(d) here.
 
 1. The deprecated `SafeMap` / `SafeMapIterator` / `safe_map` aliases shipped for one release
-   (0.4.0a11) and are removed. Migrate with the ast-grep rules in
-   `codemods/safemap-to-chunkedmap/` (see its README). What remains is the set of strategy
-   class NAMES that name-based matching accepts for a chunked map (stages/topology,
-   export/composer). It still includes the legacy "SafeMap" because a consumer can define its
-   OWN duck-typed class of that name: aminx ships `aminx.tiling.strategy.SafeMap` until its
-   deprecation (aminx debt #2371). Drop it then (xtrax #5680, step 4).
+   (0.4.0a11) and were removed, and legacy `"SafeMap"` name-based strategy matching
+   (`CHUNKED_MAP_NAMES`) was dropped after `aminx #2371` shipped (#5680, step 4). Migrate with
+   the ast-grep rules in `codemods/safemap-to-chunkedmap/` (see its README).
 
 2. `deprecated_getattr`, the shared PEP 562 hook for the #6107 probe release. A name whose
    replacement is a JAX function (`jax.jit`, `checkify`, `jax.distributed.initialize`) cannot
@@ -24,8 +21,6 @@ import sys
 import warnings
 from collections.abc import Callable
 from typing import Any, NamedTuple
-
-CHUNKED_MAP_NAMES = ("ChunkedMap", "SafeMap")
 
 
 class Deprecated(NamedTuple):

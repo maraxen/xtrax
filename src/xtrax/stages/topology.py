@@ -172,9 +172,8 @@ def axis_boundaries_by_name(
     return result
 
 
-# "SafeMap" is the pre-#3644 name, still accepted so a consumer's own duck-typed
-# strategy class of that name keeps matching (see xtrax._renamed).
-_EXPORTABLE_STRATEGIES = ("Vmap", "ChunkedMap", "SafeMap", "Scan", "DedupGather")
+# Strategy class names accepted by `xtrax.export.composer` (legacy "SafeMap" dropped in #5680).
+_EXPORTABLE_STRATEGIES = ("Vmap", "ChunkedMap", "Scan", "DedupGather")
 
 
 def _check_export_boundary(decision: AxisDecisionLike, boundary: AxisBoundaryLike | None) -> bool:
