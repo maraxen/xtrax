@@ -293,9 +293,7 @@ _MODULE_HEADER_RE = re.compile(rf"^(module\s+)@({_MLIR_SYM})", re.MULTILINE)
 _FUNC_DECL_RE = re.compile(
     rf"\bfunc\.func\b(?:\s+(?:public|private|nested))?\s+@(?P<sym>{_MLIR_SYM})"
 )
-_MLIR_TOKEN_RE = re.compile(
-    rf'@(?P<sym>{_MLIR_SYM})(?![A-Za-z0-9_$.])|"(?:[^"\\]|\\.)*"'
-)
+_MLIR_TOKEN_RE = re.compile(rf'@(?P<sym>{_MLIR_SYM})(?![A-Za-z0-9_$.])|"(?:[^"\\]|\\.)*"')
 
 _EXTERNAL_PRIMITIVES = frozenset({"pure_callback", "io_callback", "custom_call", "ffi_call"})
 
@@ -433,9 +431,7 @@ def _extract_external_body(eqn: Any) -> "dict[str, str | None] | None":  # noqa:
         target = _callable_qualname(fn_obj)
     else:
         raw_target = (
-            params.get("call_target_name")
-            or params.get("target_name")
-            or params.get("name")
+            params.get("call_target_name") or params.get("target_name") or params.get("name")
         )
         target = str(raw_target) if raw_target is not None else None
     return {"primitive": prim_name, "target": target}
@@ -609,9 +605,7 @@ def compare_code_keys(
     dict_a = dict(scope_a)
     dict_b = dict(scope_b)
     if dict_a != dict_b:
-        diff_fields = sorted(
-            k for k in set(dict_a) | set(dict_b) if dict_a.get(k) != dict_b.get(k)
-        )
+        diff_fields = sorted(k for k in set(dict_a) | set(dict_b) if dict_a.get(k) != dict_b.get(k))
         return {
             "status": "incomparable",
             "reason": f"scope_mismatch:{','.join(diff_fields)}",

@@ -318,9 +318,7 @@ def test_external_bodies_recorded_for_pure_callback_io_callback_and_ffi_call() -
         return io_callback(host_io, jax.ShapeDtypeStruct(x.shape, x.dtype), x)
 
     def fn_ffi(x: jax.Array) -> jax.Array:
-        return jax.ffi.ffi_call(
-            "my_external_kernel", jax.ShapeDtypeStruct(x.shape, x.dtype)
-        )(x)
+        return jax.ffi.ffi_call("my_external_kernel", jax.ShapeDtypeStruct(x.shape, x.dtype))(x)
 
     x = jax.ShapeDtypeStruct((4,), jnp.float32)
 
@@ -348,12 +346,8 @@ def test_external_bodies_recorded_for_pure_callback_io_callback_and_ffi_call() -
 
 def test_compare_code_keys_marks_different_jax_version_incomparable() -> None:
     k1 = code_key(_f_base, (_X, _W))
-    k_other_jax = dataclasses.replace(
-        k1, scope={**k1.scope, "jax_version": "0.10.0"}
-    )
-    k_other_device = dataclasses.replace(
-        k1, scope={**k1.scope, "device_kind": "NVIDIA H100"}
-    )
+    k_other_jax = dataclasses.replace(k1, scope={**k1.scope, "jax_version": "0.10.0"})
+    k_other_device = dataclasses.replace(k1, scope={**k1.scope, "device_kind": "NVIDIA H100"})
     k_other_vjp = code_key(_f_base, (_X, _W), include_vjp=True)
 
     cmp_same = compare_code_keys(k1, k1)
@@ -388,9 +382,7 @@ def test_bathos_code_key_entry_point_registered_and_callable(
     assert ep_table["xtrax"] == "xtrax.telemetry.ir:code_key_provider"
 
     eps = [
-        ep
-        for ep in importlib.metadata.entry_points(group="bathos.code_key")
-        if ep.name == "xtrax"
+        ep for ep in importlib.metadata.entry_points(group="bathos.code_key") if ep.name == "xtrax"
     ]
     if not eps:
         # Shared venv editable metadata may point at another worktree; verify
