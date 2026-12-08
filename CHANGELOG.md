@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- new entries: add a file under changelog.d/ -->
 
+## [0.4.1b13] - 2026-12-08
+
+### Added
+
+- Added the `clean_room` provenance relationship to `xtrax.provenance` (`RELATIONSHIPS`, `Provenance`) (`#294`).
+- Added WP46 canonical `code_key` support (`CodeKey`, `canonicalise_stablehlo`, `code_key`, `code_key_provider`, `compare_code_keys`) in `xtrax.telemetry.ir` / `xtrax.telemetry` and registered the `bathos.code_key` entry point (`#296`).
+- Added first-class pack-on-completion lifecycle orchestration (`xtrax.pack.lifecycle`: `PackOnCompletionPolicy`, `RebuildableMemberPolicy`, `PackCostReport`, `ArmFinalizeReport`, `ArmUnitOutcome`, `MemberByteRange`, `UnitReader`, `complete_and_pack_unit`, `is_unit_complete`, `select_pack_members`, `plan_member_ranges`, `extract_unit_members`, `finalize_arm_units`, `measure_pack_cost`, `iter_unit_dirs`, `glob_unit_members`) with rebuildable-member provenance, single-handle byte-range selective extraction, `LockUnavailable`-tolerant arm finalization, unified loose/packed reading, and updated adoption guidance (`#3397`, `#6965`).
+- Added CI test-summary and fail-closed `::error` annotation reporting (`scripts/ci_test_summary.py`) across `.github/workflows/ci.yml` pytest, coverage-DAG, and audit jobs (`#3545`, `#6966`).
+- Added `just release-branch VERSION` and `scripts/release_branch.py` to cut non-tracking release branches from freshly fetched and remote-verified `origin/main` with explicit `HEAD` verification and optional `--bump` release preparation (`#3546`, `#6967`).
+- Added Pallas-aware shape-class ordering and per-unit compile telemetry (`xtrax.run.shape_classes`: `CompileKey`, `FallbackShapeKey`, `GroupedUnits`, `CompileTelemetry`, `CompileClassSummary`, `op_compile_key`, `group_units_by_key`, `restore_manifest_order`, `measure_unit_compile_telemetry`, `summarize_compile_classes`, `assert_zero_recompile_after_first_unit`) and excluded sidecar `compile_telemetry` (`write_eval_stamp`, `read_eval_stamp_telemetry`) from all stamp and artifact content digests (`#3514`, `#6959`).
+- Added generic multi-axis bucketing (`ladder_rung` with overflow and block-alignment precedence, host-side NumPy `pad_to_rung`), trailing `block_alignment` on `Op` / `op(...)` (`xtrax.kernel_seam`, leaving `AxisSpec` untouched), and `verify_masked_padding_parity` / `MaskedPaddingParityResult` (`xtrax.testing.kernel_parity`, re-exported from `xtrax.testing`) verifying prefix parity and zero tail weight leak across both kernel and reference paths (`#3513`, `#6960`).
+- Updated shipped agent skills (`xtrax-probing`, `xtrax-optimizing`, `xtrax-activation-parity`, `using-xtrax` + `references/op.md` & `references/length-bucketing.md`) for compile-counter discoverability, closure-over-model recompile avoidance, reassociation-vs-leak parity checks, `jax.debug.callback` capture rules, and Pallas block-aligned bucketing/parity (`#3512`, `#6961`).
+
 ## [0.4.1b12] - 2026-12-06
 
 ### Added
