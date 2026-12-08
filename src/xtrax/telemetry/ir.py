@@ -486,28 +486,46 @@ def _analyze_jaxpr(closed_jaxpr: Any) -> "tuple[str, tuple[dict[str, str | None]
     return hasher.hexdigest(), tuple(externals)
 
 
+def _jax_backends_initialized() -> bool:
+    """Return True if JAX backends are initialized, or when xla_bridge is absent."""
+    xla_bridge = sys.modules.get("jax._src.xla_bridge")
+    if xla_bridge is None:
+        return True
+    init_fn = getattr(xla_bridge, "backends_are_initialized", None)
+    if callable(init_fn):
+        return bool(init_fn())
+    return bool(getattr(xla_bridge, "_backends", None))
+
+
 def _current_scope() -> "dict[str, str]":
     jax_mod = sys.modules.get("jax")
     if jax_mod is None:
         return {}
-    jaxlib_mod = sys.modules.get("jaxlib")
-    if jaxlib_mod is None:
-        import jaxlib
-
-        jaxlib_mod = jaxlib
-
-    backend = jax_mod.default_backend()
     try:
-        devices = jax_mod.devices()
-        device_kind = str(devices[0].device_kind) if devices else str(backend)
-    except Exception:  # noqa: BLE001 - fallback when backend init has no devices
-        device_kind = str(backend)
-    return {
-        "jax_version": str(jax_mod.__version__),
-        "jaxlib_version": str(jaxlib_mod.__version__),
-        "backend": str(backend),
-        "device_kind": device_kind,
-    }
+        jax_version = str(jax_mod.__version__)
+        jaxlib_mod = sys.modules.get("jaxlib")
+        jaxlib_version = str(jaxlib_mod.__version__) if jaxlib_mod is not None else "unknown"
+        if not _jax_backends_initialized():
+            return {
+                "jax_version": jax_version,
+                "jaxlib_version": jaxlib_version,
+                "backend": "uninitialized",
+                "device_kind": "uninitialized",
+            }
+        backend = str(jax_mod.default_backend())
+        try:
+            devices = jax_mod.devices()
+            device_kind = str(devices[0].device_kind) if devices else backend
+        except Exception:  # noqa: BLE001 - fallback when backend init has no devices
+            device_kind = backend
+        return {
+            "jax_version": jax_version,
+            "jaxlib_version": jaxlib_version,
+            "backend": backend,
+            "device_kind": device_kind,
+        }
+    except Exception:  # noqa: BLE001 - scope capture must never raise
+        return {}
 
 
 def _wrap_vjp(fn: Any, args: "tuple[Any, ...]") -> "tuple[Any, tuple[Any, ...]]":  # noqa: ANN401
@@ -701,18 +719,37 @@ def _has_torch_origin(obj: Any) -> bool:  # noqa: ANN401
     return isinstance(type_mod, str) and type_mod.split(".")[0] == "torch"
 
 
+_MAX_UNWRAP_STEPS = 64
+
+
 def _is_non_jax_torch_target(entrypoint: Any, shapes: Any) -> bool:  # noqa: ANN401
-    target = entrypoint
+    target_stack: list[Any] = [entrypoint]
     seen_targets: set[int] = set()
-    while isinstance(target, functools.partial) and id(target) not in seen_targets:
-        seen_targets.add(id(target))
-        if any(_has_torch_origin(v) for v in target.args) or any(
-            _has_torch_origin(v) for v in target.keywords.values()
-        ):
+    steps = 0
+    while target_stack and steps < _MAX_UNWRAP_STEPS:
+        target = target_stack.pop()
+        if target is None:
+            continue
+        target_id = id(target)
+        if target_id in seen_targets:
+            continue
+        seen_targets.add(target_id)
+        steps += 1
+
+        if _has_torch_origin(target):
             return True
-        target = target.func
-    if _has_torch_origin(target):
-        return True
+
+        if isinstance(target, functools.partial):
+            if any(_has_torch_origin(v) for v in target.args) or any(
+                _has_torch_origin(v) for v in target.keywords.values()
+            ):
+                return True
+            target_stack.append(target.func)
+
+        for attr in ("__self__", "__func__", "__wrapped__"):
+            inner = getattr(target, attr, None)
+            if inner is not None and inner is not target:
+                target_stack.append(inner)
 
     stack: list[Any] = [shapes]
     seen_nodes: set[int] = set()
