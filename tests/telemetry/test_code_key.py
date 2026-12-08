@@ -408,8 +408,32 @@ def test_bathos_code_key_entry_point_registered_and_callable(
     data = provider(_f_base, (_X, _W))
     assert isinstance(data, dict)
     assert data["status"] == "complete"
+    assert data["graph_key"] == data["key"]
+    assert data["graph_key"] == data["implementation_sha256"]
     assert len(data["implementation_sha256"]) == 64
     json.dumps(data)
+
+    # Bathos stdlib descriptor shapes + kwargs hydration (D6 <-> WP46 contract).
+    fn_1d = jax.jit(lambda x: x * 2.0 + 1.0)
+    direct = code_key(fn_1d, (jnp.zeros((3,), dtype=jnp.float32),))
+    hydrated = provider(fn_1d, {"args": [{"shape": [3], "dtype": "float32"}], "kwargs": {}})
+    assert hydrated["status"] == "complete"
+    assert hydrated["graph_key"] == direct.key
+    assert hydrated["constants_digest"] == direct.constants_digest
+
+    fn_kw = jax.jit(lambda x, scale: x * scale)
+    direct_kw = code_key(
+        fn_kw, (jnp.zeros((3,), dtype=jnp.float32), jnp.zeros((3,), dtype=jnp.float32))
+    )
+    hydrated_kw = provider(
+        fn_kw,
+        {
+            "args": [{"shape": [3], "dtype": "float32"}],
+            "kwargs": {"scale": {"shape": [3], "dtype": "float32"}},
+        },
+    )
+    assert hydrated_kw["status"] == "complete"
+    assert hydrated_kw["graph_key"] == direct_kw.key
 
     # Provider degrades to structured dict on untraceable input rather than crashing.
     bad = provider(lambda _x: (_ for _ in ()).throw(RuntimeError("boom")), (_X,))

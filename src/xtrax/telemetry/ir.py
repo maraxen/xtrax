@@ -321,6 +321,7 @@ class CodeKey(Mapping[str, Any]):
         return {
             "status": self.status,
             "key": self.key,
+            "graph_key": self.key,
             "implementation_sha256": self.key,
             "stablehlo_digest": self.stablehlo_digest,
             "constants_digest": self.constants_digest,
@@ -639,6 +640,51 @@ def compare_code_keys(
     }
 
 
+def _hydrate_shape_node(value: Any) -> Any:  # noqa: ANN401
+    """Convert bathos ``{"shape": [...], "dtype": "..."}`` descriptors to ``ShapeDtypeStruct``."""
+    import jax
+    import jax.numpy as jnp
+
+    if isinstance(value, Mapping):
+        if set(value.keys()) == {"shape", "dtype"} and isinstance(value["dtype"], str):
+            raw_shape = value["shape"]
+            if isinstance(raw_shape, (list, tuple)) and all(
+                isinstance(d, int) and not isinstance(d, bool) for d in raw_shape
+            ):
+                return jax.ShapeDtypeStruct(tuple(raw_shape), jnp.dtype(value["dtype"]))
+        return {k: _hydrate_shape_node(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_hydrate_shape_node(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_hydrate_shape_node(v) for v in value)
+    return value
+
+
+def _hydrate_bathos_shapes(entrypoint: Any, shapes: Any) -> "tuple[Any, Any]":  # noqa: ANN401
+    """Accept bathos stdlib ``{"args": [...], "kwargs": {...}}`` descriptors or raw args."""
+    if (
+        isinstance(shapes, Mapping)
+        and "args" in shapes
+        and isinstance(shapes["args"], (list, tuple))
+        and set(shapes.keys()) <= {"args", "kwargs"}
+    ):
+        hydrated_args = tuple(_hydrate_shape_node(a) for a in shapes["args"])
+        raw_kwargs = shapes.get("kwargs") or {}
+        if isinstance(raw_kwargs, Mapping) and raw_kwargs:
+            kw_keys = tuple(str(k) for k in raw_kwargs)
+            kw_vals = tuple(_hydrate_shape_node(v) for v in raw_kwargs.values())
+            n_pos = len(hydrated_args)
+
+            def _kw_wrapper(*combined_args: Any) -> Any:  # noqa: ANN401
+                pos = combined_args[:n_pos]
+                kw = dict(zip(kw_keys, combined_args[n_pos:], strict=True))
+                return entrypoint(*pos, **kw)
+
+            return _kw_wrapper, hydrated_args + kw_vals
+        return entrypoint, hydrated_args
+    return entrypoint, shapes
+
+
 def code_key_provider(
     entrypoint: Any,  # noqa: ANN401
     shapes: Any = (),  # noqa: ANN401
@@ -647,12 +693,14 @@ def code_key_provider(
 ) -> "dict[str, Any]":
     """Entry-point provider for ``bathos.code_key`` returning plain serialisable data."""
     try:
-        return code_key(entrypoint, shapes, include_vjp=include_vjp).to_dict()
+        resolved_entry, resolved_shapes = _hydrate_bathos_shapes(entrypoint, shapes)
+        return code_key(resolved_entry, resolved_shapes, include_vjp=include_vjp).to_dict()
     except Exception as exc:  # noqa: BLE001 - provider degrades to structured dict
         return {
             "status": "failed",
             "reason": f"{type(exc).__name__}: {exc}",
             "key": None,
+            "graph_key": None,
             "implementation_sha256": None,
             "stablehlo_digest": None,
             "constants_digest": None,
