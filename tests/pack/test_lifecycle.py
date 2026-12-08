@@ -620,3 +620,94 @@ def test_consumer_simulations_alynxr_aminx_and_demistify(tmp_path: Path) -> None
     assert UnitReader(demist_unit, record_name=stamp_name).read_json("tiles/counts.json") == {
         "n": 42
     }
+
+
+def test_extract_unit_members_refuses_symlinked_destination_paths(tmp_path: Path) -> None:
+    unit = tmp_path / "u_sym"
+    _populate_fold_unit(unit)
+    complete_and_pack_unit(unit, input_digest="in-sym", run_id="r1")
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    # 1. Symlinked parent directory inside dest_dir.
+    dest_parent_sym = tmp_path / "dest_parent_sym"
+    dest_parent_sym.mkdir()
+    (dest_parent_sym / "fold").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(pack.UnitPackRefused) as exc_parent:
+        extract_unit_members(unit, dest_parent_sym, include=("fold/*.json",))
+    assert exc_parent.value.rid == "R-U2"
+    assert not (outside / "scores.json").exists()
+
+    # 2. Symlinked dest_dir itself.
+    dest_root_sym = tmp_path / "dest_root_sym"
+    dest_root_sym.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(pack.UnitPackRefused) as exc_root:
+        extract_unit_members(unit, dest_root_sym, include=("fold/*.json",))
+    assert exc_root.value.rid == "R-U2"
+
+    # 3. Pre-existing symlinked target file.
+    secret = outside / "secret.json"
+    secret.write_text('{"keep": true}', encoding="utf-8")
+    dest_target_sym = tmp_path / "dest_target_sym"
+    (dest_target_sym / "fold").mkdir(parents=True)
+    (dest_target_sym / "fold" / "scores.json").symlink_to(secret)
+    with pytest.raises(pack.UnitPackRefused) as exc_target:
+        extract_unit_members(unit, dest_target_sym, include=("fold/*.json",))
+    assert exc_target.value.rid == "R-U2"
+    assert secret.read_text(encoding="utf-8") == '{"keep": true}'
+
+
+def test_lock_unavailable_during_packed_rebuildable_annotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reb_policy = RebuildableMemberPolicy(patterns=("*.a3m",), pack_rebuildables=True)
+
+    def _fail_second_lock() -> Any:
+        calls = {"n": 0}
+
+        def _reason(_p: Any) -> str | None:
+            calls["n"] += 1
+            return None if calls["n"] == 1 else "/mnt is nfs with local_lock=all"
+
+        return _reason
+
+    # 1. complete_and_pack_unit keeps committed pack valid and records lock_unavailable=True.
+    u_complete = tmp_path / "u_complete"
+    _populate_fold_unit(u_complete)
+    monkeypatch.setattr(_node, "local_only_lock_reason", _fail_second_lock())
+    rec, rep = complete_and_pack_unit(
+        u_complete,
+        input_digest="in-ann-1",
+        run_id="r1",
+        policy=PackOnCompletionPolicy(
+            rebuildable_policy=reb_policy,
+            tolerate_lock_unavailable=True,
+        ),
+    )
+    assert rep is not None
+    assert rep.packed is True
+    assert rep.lock_unavailable is True
+    assert pack.is_packed(u_complete, rec)
+    assert pack.unit_content_digest(u_complete) == rec["content_digest"]
+
+    # 2. measure_pack_cost keeps committed pack valid and records lock_unavailable=True.
+    u_cost = tmp_path / "u_cost"
+    _populate_fold_unit(u_cost)
+    pack.write_unit_record(u_cost, input_digest="in-ann-2", run_id="r1")
+    monkeypatch.setattr(_node, "local_only_lock_reason", _fail_second_lock())
+    cost_rep = measure_pack_cost(u_cost, rebuildable_policy=reb_policy)
+    assert cost_rep.packed is True
+    assert cost_rep.lock_unavailable is True
+    assert pack.is_packed(u_cost)
+
+    # 3. finalize_arm_units records lock_unavailable outcome and keeps committed pack valid.
+    arm = tmp_path / "arm_ann"
+    u_arm = arm / "u1"
+    _populate_fold_unit(u_arm)
+    pack.write_unit_record(u_arm, input_digest="in-ann-3", run_id="r1")
+    monkeypatch.setattr(_node, "local_only_lock_reason", _fail_second_lock())
+    arm_rep = finalize_arm_units(arm, rebuildable_policy=reb_policy, fallback_unlocked=False)
+    assert arm_rep.lock_unavailable_count == 1
+    assert arm_rep.outcomes[0].status == "lock_unavailable"
+    assert pack.is_packed(u_arm)

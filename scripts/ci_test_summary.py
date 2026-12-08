@@ -290,9 +290,11 @@ def _collect_failure_messages(
     messages.extend(_collect_coverage_failures(coverage, has_prior_failures=bool(messages)))
     if exit_code != 0:
         exit_msg = f"Step failed with exit code {exit_code}"
+        has_missing_or_invalid_junit = junit is not None and bool(junit.parse_errors)
+        has_missing_or_invalid_cov = coverage is not None and coverage.parse_error is not None
         if not messages:
             messages.append(exit_msg)
-        elif coverage is not None and coverage.parse_error is not None:
+        elif has_missing_or_invalid_junit or has_missing_or_invalid_cov:
             messages.insert(0, exit_msg)
     return messages
 

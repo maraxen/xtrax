@@ -429,3 +429,39 @@ def test_justfile_and_contributing_document_release_branch() -> None:
     contributing = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
     assert "just release-branch" in contributing
     assert "--bump" in contributing
+
+
+@pytest.mark.parametrize(
+    ("flag", "bad_value"),
+    [
+        ("--remote", "-evil"),
+        ("--remote", "--upload-pack=evil"),
+        ("--base-branch", "-bad"),
+        ("--base-branch", "--exec=evil"),
+    ],
+)
+def test_leading_dash_remote_or_base_branch_rejected_before_git(
+    tmp_path: Path, flag: str, bad_value: str
+) -> None:
+    _, work, _ = _setup_bare_and_clone(tmp_path)
+    marker = tmp_path / "git-was-invoked"
+    shim_env = _write_git_shim(
+        tmp_path,
+        f'touch "{marker}"\necho "unexpected git invocation: $*" >&2\nexit 99',
+    )
+
+    proc = _run_cli(work, "0.4.2", f"{flag}={bad_value}", env=shim_env)
+    assert proc.returncode != 0
+    assert "error" in proc.stderr.lower()
+    assert not marker.exists()
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import release_branch
+
+        kwargs = {"remote": bad_value} if flag == "--remote" else {"base_branch": bad_value}
+        with pytest.raises(ValueError, match="must not start with '-'"):
+            release_branch.create_release_branch("0.4.2", repo_root=work, **kwargs)
+    finally:
+        sys.path.pop(0)
+    assert not marker.exists()

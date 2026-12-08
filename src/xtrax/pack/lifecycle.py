@@ -494,6 +494,36 @@ def _commit_or_resume_record(
     return record
 
 
+def _pack_and_annotate(
+    unit_dir: PathLike,
+    *,
+    level: int,
+    min_members: int,
+    record_name: str,
+    check: Callable[[PathLike, dict[str, Any], str], None] | None,
+    lock: bool,
+    rebuildable_policy: RebuildableMemberPolicy | None,
+) -> dict[str, Any]:
+    updated = pack_unit(
+        unit_dir,
+        level=level,
+        min_members=min_members,
+        record_name=record_name,
+        check=check,
+        lock=lock,
+    )
+    if is_packed(unit_dir, updated) and (
+        rebuildable_policy is not None or updated.get("rebuildable_members")
+    ):
+        return _annotate_packed_rebuildables(
+            unit_dir,
+            rebuildable_policy,
+            record_name=record_name,
+            lock=lock,
+        )
+    return updated
+
+
 def complete_and_pack_unit(
     unit_dir: PathLike,
     *,
@@ -528,22 +558,24 @@ def complete_and_pack_unit(
 
     start_time = time.perf_counter()
     try:
-        updated = pack_unit(
+        updated = _pack_and_annotate(
             unit_dir,
             level=active.level,
             min_members=active.min_members,
             record_name=active.record_name,
             check=active.check,
             lock=active.lock,
+            rebuildable_policy=active.rebuildable_policy,
         )
     except LockUnavailable:
         if not active.tolerate_lock_unavailable:
             raise
+        latest = _node._read_record(unit_dir, active.record_name) or record
         builder = (
-            _build_packed_cost_report if is_packed(unit_dir, record) else _build_loose_cost_report
+            _build_packed_cost_report if is_packed(unit_dir, latest) else _build_loose_cost_report
         )
-        return record, builder(
-            unit_dir, active.level, start_time, record, active.record_name, lock_unavailable=True
+        return latest, builder(
+            unit_dir, active.level, start_time, latest, active.record_name, lock_unavailable=True
         )
 
     if not is_packed(unit_dir, updated):
@@ -551,13 +583,6 @@ def complete_and_pack_unit(
             unit_dir, active.level, start_time, updated, active.record_name, lock_unavailable=False
         )
 
-    if active.rebuildable_policy is not None or updated.get("rebuildable_members"):
-        updated = _annotate_packed_rebuildables(
-            unit_dir,
-            active.rebuildable_policy,
-            record_name=active.record_name,
-            lock=active.lock,
-        )
     return updated, _build_packed_cost_report(
         unit_dir, active.level, start_time, updated, active.record_name
     )
@@ -754,7 +779,11 @@ def plan_member_ranges(
 def _write_extracted_file(dest_root: Path, relpath: str, data: bytes) -> Path:
     if not is_plain_relpath(relpath):
         raise UnitPackRefused("R-U2", f"{relpath!r}: invalid member relative path")
+    if dest_root.is_symlink() or not _node._no_symlinked_parent(dest_root, relpath):
+        raise UnitPackRefused("R-U2", f"{relpath!r}: destination parent is a symlink")
     out_path = dest_root.joinpath(*relpath.split("/"))
+    if out_path.is_symlink():
+        raise UnitPackRefused("R-U2", f"{relpath!r}: destination target is a symlink")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _node._write_bytes_atomic(out_path, data)
     return out_path
@@ -778,6 +807,8 @@ def extract_unit_members(
     """
     _node._excluded_names(record_name)
     dest_root = Path(dest_dir)
+    if dest_root.is_symlink():
+        raise UnitPackRefused("R-U2", f"{dest_root}: destination directory is a symlink")
     dest_root.mkdir(parents=True, exist_ok=True)
     record = _node._read_record(unit_dir, record_name)
 
@@ -911,19 +942,16 @@ def _run_pack_for_finalize(
             unit_path, rebuildable_policy, record_name, lock=lock
         )
     had_loose = bool(collect_loose_members(unit_path, record_name)) if was_packed else True
-    result = pack_unit(
+    result = _pack_and_annotate(
         unit_path,
         level=level,
         min_members=min_members,
         record_name=record_name,
         check=check,
         lock=lock,
+        rebuildable_policy=rebuildable_policy,
     )
     now_packed = is_packed(unit_path, result)
-    if now_packed and (rebuildable_policy is not None or result.get("rebuildable_members")):
-        _annotate_packed_rebuildables(
-            unit_path, rebuildable_policy, record_name=record_name, lock=lock
-        )
 
     if was_packed:
         status = "swept" if (had_loose or pruned_bytes > 0) else "already_packed"
@@ -1092,28 +1120,27 @@ def measure_pack_cost(
             _node.write_json_atomic(os.path.join(unit_dir, record_name), record)
 
     try:
-        updated = pack_unit(
+        updated = _pack_and_annotate(
             unit_dir,
             level=zstd_level,
             min_members=min_members,
             record_name=record_name,
             check=check,
             lock=lock,
+            rebuildable_policy=rebuildable_policy,
         )
     except LockUnavailable:
-        return _build_loose_cost_report(
-            unit_dir, zstd_level, start_time, record, record_name, lock_unavailable=True
+        latest = _node._read_record(unit_dir, record_name) or record
+        builder = (
+            _build_packed_cost_report if is_packed(unit_dir, latest) else _build_loose_cost_report
         )
+        return builder(unit_dir, zstd_level, start_time, latest, record_name, lock_unavailable=True)
 
     if not is_packed(unit_dir, updated):
         return _build_loose_cost_report(
             unit_dir, zstd_level, start_time, updated, record_name, lock_unavailable=False
         )
 
-    if rebuildable_policy is not None or updated.get("rebuildable_members"):
-        updated = _annotate_packed_rebuildables(
-            unit_dir, rebuildable_policy, record_name=record_name, lock=lock
-        )
     return _build_packed_cost_report(unit_dir, zstd_level, start_time, updated, record_name)
 
 

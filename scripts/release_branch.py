@@ -80,6 +80,8 @@ def validate_date(date_str: str | None) -> str:
 
 
 def _validate_ref_name(value: str, flag: str) -> str:
+    if value.startswith("-"):
+        raise ValueError(f"{flag} {value!r} must not start with '-'")
     if not value or any(ch.isspace() for ch in value) or ".." in value:
         raise ReleaseBranchError(f"{flag} {value!r} is not a valid git ref component")
     return value
@@ -429,7 +431,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             base_branch=args.base_branch,
             repo_root=args.repo_root,
         )
-    except ReleaseBranchError as exc:
+    except (ReleaseBranchError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 

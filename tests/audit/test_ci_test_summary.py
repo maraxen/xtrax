@@ -210,6 +210,20 @@ def test_error_annotation_escaping_and_cap(tmp_path: Path) -> None:
     )
     assert result.annotations[2] == ("::error title=Step%3A X%2C 100%25::... and 3 more failure(s)")
 
+    assert cts.escape_gha_data("100%\r\nline") == "100%25%0D%0Aline"
+    row = cts.format_markdown_row(cts.evaluate_step(step="A | B\r\nC", exit_code=0))
+    assert row == "| A \\| B C | — | — | — | — | PASS |"
+
+    one_ann = cts.evaluate_step(
+        step="One",
+        junit_paths=[xml_path],
+        exit_code=0,
+        max_annotations=1,
+    )
+    assert one_ann.annotations == (
+        "::error title=One::5 failure(s); first: t::test_0 (failure): 50%25 failed%0Aline0",
+    )
+
 
 def test_fail_closed_on_junit_failures_despite_zero_exit_code(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
@@ -246,6 +260,18 @@ def test_fail_closed_on_missing_or_malformed_xml(tmp_path: Path) -> None:
     assert res_bad.ok is False
     assert res_bad.exit_code == 1
     assert any("Invalid JUnit XML report" in ann for ann in res_bad.annotations)
+
+    res_missing_nz = cts.evaluate_step(step="MissingXMLNZ", junit_paths=[missing], exit_code=2)
+    assert res_missing_nz.ok is False
+    assert res_missing_nz.exit_code == 2
+    assert any("Step failed with exit code 2" in ann for ann in res_missing_nz.annotations)
+    assert any("Missing JUnit XML report" in ann for ann in res_missing_nz.annotations)
+
+    res_bad_nz = cts.evaluate_step(step="BadXMLNZ", junit_paths=[bad_xml], exit_code=3)
+    assert res_bad_nz.ok is False
+    assert res_bad_nz.exit_code == 3
+    assert any("Step failed with exit code 3" in ann for ann in res_bad_nz.annotations)
+    assert any("Invalid JUnit XML report" in ann for ann in res_bad_nz.annotations)
 
 
 def test_missing_coverage_report_with_nonzero_exit_still_emits_error(tmp_path: Path) -> None:
