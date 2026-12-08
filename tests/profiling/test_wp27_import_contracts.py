@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from scripts.audit_bathos_independence import find_dynamic_bathos_imports
+
 ROOT = Path(__file__).resolve().parents[2]
 PYPROJECT_PATH = ROOT / "pyproject.toml"
 ALLOWED_CLAIMS_PATHS = frozenset(
@@ -26,8 +28,10 @@ def _find_duplicate_claims_violations(repo_root: Path) -> list[str]:
     violations: list[str] = []
     for path in sorted(repo_root.rglob("*.py")):
         rel = path.relative_to(repo_root).as_posix()
-        parts = path.parts
-        if ".venv" in parts or ".git" in parts or "__pycache__" in parts:
+        rel_parts = path.relative_to(repo_root).parts
+        if any(
+            skip in rel_parts for skip in (".venv", ".git", "__pycache__", ".claude", ".worktrees")
+        ):
             continue
         if path.name == "claims.py" and rel not in ALLOWED_CLAIMS_PATHS:
             violations.append(f"unexpected claims.py outside canonical paths: {rel}")
@@ -190,17 +194,171 @@ def test_claims_type_checking_points_to_cisternal_core() -> None:
     assert "from xtrax.profiling.record import ProbeRecord" not in text
 
 
-def test_cross_repo_delegates_to_cisternal_core_when_importable() -> None:
+def test_cross_repo_delegates_to_cisternal_core_when_importable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     if importlib.util.find_spec("cisternal_core") is None:
         pytest.skip("cisternal_core not installed in offline CI environment")
 
-    import cisternal_core.probe.claims as cc_claims
-    import cisternal_core.probe.record as cc_record
+    import dataclasses
+    from types import SimpleNamespace
 
+    import cisternal_core.probe.claims as cc_claims  # ty: ignore[unresolved-import]
+    import cisternal_core.probe.record as cc_record  # ty: ignore[unresolved-import]
+    import jax
+
+    import xtrax.profiling.bench as x_bench
     import xtrax.profiling.claims as x_claims
     import xtrax.profiling.record as x_record
 
     assert x_claims.assert_claim_supported is cc_claims.assert_claim_supported
     assert x_claims.ClaimValidityError is cc_claims.ClaimValidityError
     assert x_claims.ClaimClass is cc_claims.ClaimClass
-    assert x_record.ProbeRecord is cc_record.ProbeRecord
+    assert issubclass(x_record.ProbeRecord, cc_record.ProbeRecord)
+
+    assert [f.name for f in dataclasses.fields(x_record.ProbeRecord)] == [
+        f.name for f in dataclasses.fields(cc_record.ProbeRecord)
+    ]
+
+    rec0 = x_record.ProbeRecord(probe_id="t", stage=0, n_atoms=10, platform="cpu")
+    assert type(rec0) is x_record.ProbeRecord
+    assert isinstance(rec0, cc_record.ProbeRecord)
+    assert rec0.jax_version == x_record.capture_jax_version()
+    assert rec0.jax_version != "none"
+    assert rec0.jaxlib_version == x_record.capture_jaxlib_version()
+    assert rec0.jaxlib_version != "none"
+    assert rec0.x64_enabled == x_record.capture_x64_enabled()
+    assert rec0.device_kind == x_record.capture_device_kind()
+
+    pos_rec = x_record.ProbeRecord("t-pos", 0, 10, "cpu")
+    assert type(pos_rec) is x_record.ProbeRecord
+    assert pos_rec.jax_version != "none"
+    assert pos_rec.jaxlib_version != "none"
+
+    rec = x_record.ProbeRecord(probe_id="p1", stage=1, n_atoms=10, platform="cpu")
+    assert isinstance(rec, cc_record.ProbeRecord)
+    assert rec.jax_version == x_record.capture_jax_version()
+    assert rec.jax_version != "none"
+    assert rec.jaxlib_version == x_record.capture_jaxlib_version()
+    assert rec.jaxlib_version != "none"
+    assert rec.x64_enabled == x_record.capture_x64_enabled()
+    assert rec.device_kind == x_record.capture_device_kind()
+
+    restored = x_record.ProbeRecord.from_json(rec.to_json())
+    assert type(restored) is x_record.ProbeRecord
+    assert restored == rec
+
+    restored_dict = x_record.ProbeRecord.from_dict(rec.to_dict())
+    assert type(restored_dict) is x_record.ProbeRecord
+    assert restored_dict == rec
+
+    monkeypatch.setattr(
+        jax,
+        "devices",
+        lambda: [SimpleNamespace(platform="gpu", device_kind="NVIDIA H200")],
+    )
+    direct_stage2 = x_record.ProbeRecord(
+        probe_id="direct_stage2", stage=2, n_atoms=100, platform="gpu"
+    )
+    assert type(direct_stage2) is x_record.ProbeRecord
+    assert isinstance(direct_stage2, cc_record.ProbeRecord)
+    assert direct_stage2.device_kind == "h200"
+    assert direct_stage2.jax_version != "none"
+    assert direct_stage2.jaxlib_version != "none"
+
+    plan = x_bench.BenchRecordPlan(
+        probe_id="bench_stage2",
+        stage=2,
+        n_atoms=100,
+        platform="gpu",
+        metrics={"mean_ms": 1.0},
+        config={},
+    )
+    stage2_rec = x_bench.record_from_plan(plan)
+    assert type(stage2_rec) is x_record.ProbeRecord
+    assert isinstance(stage2_rec, cc_record.ProbeRecord)
+    assert stage2_rec.device_kind == "h200"
+
+
+def test_no_dynamic_bathos_imports_in_xtrax_core_and_liveness_nc(tmp_path: Path) -> None:
+    """AST-level dynamic-import guard + positive/negative liveness controls."""
+    src_root = ROOT / "src" / "xtrax"
+    assert find_dynamic_bathos_imports(src_root, root=ROOT) == []
+
+    # Positive controls: bathos_adapters and unrelated dynamic imports must pass.
+    pkg = tmp_path / "src" / "xtrax"
+    (pkg / "bathos_adapters").mkdir(parents=True)
+    (pkg / "telemetry").mkdir(parents=True)
+    (pkg / "bathos_adapters" / "__init__.py").write_text(
+        'import importlib\nimportlib.import_module("bathos.query")\n',
+        encoding="utf-8",
+    )
+    (pkg / "telemetry" / "clean.py").write_text(
+        'import importlib\nimportlib.import_module("json")\n'
+        'importlib.import_module("bathos_adapters")\n',
+        encoding="utf-8",
+    )
+    assert find_dynamic_bathos_imports(pkg, root=tmp_path) == []
+
+    # Negative controls: each dynamic bathos import spelling in core must fail.
+    nc_cases = {
+        "nc_import_module.py": 'import importlib\nimportlib.import_module("bathos")\n',
+        "nc_import_module_sub.py": (
+            'import importlib\nimportlib.import_module("bathos.campaigns")\n'
+        ),
+        "nc_dunder_import.py": '__import__("bathos.query")\n',
+        "nc_aliased_importlib.py": 'import importlib as il\nil.import_module("bathos")\n',
+        "nc_from_import_module.py": (
+            'from importlib import import_module as im\nim("bathos.parity")\n'
+        ),
+        "nc_package_kwarg.py": (
+            'import importlib\nimportlib.import_module(".sub", package="bathos")\n'
+        ),
+        "nc_local_alias_var.py": (
+            'import importlib as il\ndef f():\n    il.import_module("bathos.catalog")\n'
+        ),
+    }
+    for filename, code in nc_cases.items():
+        case_dir = tmp_path / filename.removesuffix(".py") / "src" / "xtrax" / "telemetry"
+        case_dir.mkdir(parents=True)
+        (case_dir / filename).write_text(code, encoding="utf-8")
+        hits = find_dynamic_bathos_imports(
+            tmp_path / filename.removesuffix(".py") / "src" / "xtrax",
+            root=tmp_path / filename.removesuffix(".py"),
+        )
+        assert len(hits) == 1, f"expected 1 dynamic-import violation for {filename}, got {hits}"
+        assert hits[0].pattern_label == "bathos-dynamic-import"
+
+
+def test_record_ring3_closeout_marker_excludes_permanent_jax_helpers() -> None:
+    """# REMOVE AT RING 3 CLOSEOUT must scope ONLY the offline pre-PyPI fallback."""
+    record_path = ROOT / "src" / "xtrax" / "profiling" / "record.py"
+    text = record_path.read_text(encoding="utf-8")
+    begin_marker = "# --- BEGIN REMOVE AT RING 3 CLOSEOUT"
+    end_marker = "# --- END REMOVE AT RING 3 CLOSEOUT"
+    assert begin_marker in text
+    assert end_marker in text
+    before, rest = text.split(begin_marker, 1)
+    fallback_block, after = rest.split(end_marker, 1)
+
+    for permanent_helper in (
+        "def _capture_x64_enabled(",
+        "def _capture_jax_version(",
+        "def _capture_jaxlib_version(",
+        "def _capture_device_kind(",
+    ):
+        assert permanent_helper in before
+        assert permanent_helper not in fallback_block
+
+    for fallback_item in (
+        "def _capture_timestamp(",
+        "def _capture_xla_flags(",
+        "def _normalize_device_kind(",
+        "class ProbeRecord:",
+        "def _decode_fields(",
+    ):
+        assert fallback_item in fallback_block
+
+    assert "class ProbeRecord(_cc_record.ProbeRecord):" in after
+    assert "capture_device_kind = _capture_device_kind" in after
+    assert "capture_jax_version = _capture_jax_version" in after

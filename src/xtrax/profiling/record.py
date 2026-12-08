@@ -49,9 +49,8 @@ from typing import TYPE_CHECKING, Any
 
 from xtrax.profiling.claims import CONTRACT_VERSION, ClaimValidityError
 
-_cc_record: Any = None
 try:
-    import cisternal_core.probe.record as _cc_record  # ty: ignore[unresolved-import]
+    _cc_record: Any = importlib.import_module("cisternal_core.probe.record")
 except ImportError:
     _cc_record = None
 
@@ -647,10 +646,26 @@ def _capture_jaxlib_version() -> str:
     return jaxlib.__version__
 
 
-# REMOVE AT RING 3 CLOSEOUT: offline fallback below is retained ONLY while
-# cisternal-core 0.1.0 is not yet published on PyPI (WP27). When cisternal_core
-# is importable at runtime, the block at the bottom delegates ProbeRecord and
-# stdlib helpers to cisternal_core.probe.record.
+def _capture_device_kind() -> str | None:
+    """Auto-detect device_kind from the running JAX environment.
+
+    Returns None on CPU (or if no devices are visible) -- callers on Stage
+    0/1 (CPU-only) never need a device_kind; Stage 2+ construction requires
+    one, so an unset value there fails __post_init__ rather than silently
+    stamping a wrong platform's hardware string.
+    """
+    import jax
+
+    devices = jax.devices()
+    if not devices or getattr(devices[0], "platform", None) != "gpu":
+        return None
+    return _normalize_device_kind(getattr(devices[0], "device_kind", "unknown"))
+
+
+# --- BEGIN REMOVE AT RING 3 CLOSEOUT: offline fallback below is retained ONLY
+# while cisternal-core 0.1.0 is not yet published on PyPI (WP27). When
+# cisternal_core is importable at runtime, the block below delegates
+# ProbeRecord and stdlib helpers to cisternal_core.probe.record.
 def _capture_timestamp() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -678,22 +693,6 @@ def _normalize_device_kind(raw: str) -> str:
             lowered = lowered[len(prefix) :]
             break
     return "_".join(lowered.split())
-
-
-def _capture_device_kind() -> str | None:
-    """Auto-detect device_kind from the running JAX environment.
-
-    Returns None on CPU (or if no devices are visible) -- callers on Stage
-    0/1 (CPU-only) never need a device_kind; Stage 2+ construction requires
-    one, so an unset value there fails __post_init__ rather than silently
-    stamping a wrong platform's hardware string.
-    """
-    import jax
-
-    devices = jax.devices()
-    if not devices or getattr(devices[0], "platform", None) != "gpu":
-        return None
-    return _normalize_device_kind(getattr(devices[0], "device_kind", "unknown"))
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -1052,8 +1051,21 @@ def _decode_fields(d: dict[str, Any]) -> dict[str, Any]:
     return d
 
 
+# --- END REMOVE AT RING 3 CLOSEOUT ---
+
+
 if not TYPE_CHECKING and _cc_record is not None:
-    ProbeRecord = _cc_record.ProbeRecord
+
+    @dataclasses.dataclass(frozen=True)
+    class ProbeRecord(_cc_record.ProbeRecord):
+        """xtrax ProbeRecord subclass delegating schema/validation to cisternal_core."""
+
+        git_sha: str = dataclasses.field(default_factory=_capture_git_sha)
+        x64_enabled: bool = dataclasses.field(default_factory=_capture_x64_enabled)
+        jax_version: str = dataclasses.field(default_factory=_capture_jax_version)
+        jaxlib_version: str = dataclasses.field(default_factory=_capture_jaxlib_version)
+        device_kind: str | None = dataclasses.field(default_factory=_capture_device_kind)
+
     _capture_timestamp = _cc_record._capture_timestamp
     _capture_xla_flags = _cc_record._capture_xla_flags
     _decode_fields = _cc_record._decode_fields
