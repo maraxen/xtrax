@@ -29,12 +29,27 @@ __provenance__ = {
 }
 
 import enum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from xtrax.profiling.record import ProbeRecord
+    try:
+        from cisternal_core.probe.record import ProbeRecord  # ty: ignore[unresolved-import]
+    except ImportError:
+        from typing import Any as ProbeRecord
 
+_cc_claims: Any = None
+try:
+    import cisternal_core.probe.claims as _cc_claims  # ty: ignore[unresolved-import]
+except ImportError:
+    _cc_claims = None
+
+# REMOVE AT RING 3 CLOSEOUT: offline fallback below is retained ONLY while
+# cisternal-core 0.1.0 is not yet published on PyPI (WP27). When cisternal_core
+# is importable at runtime, the block at the bottom delegates every symbol to
+# cisternal_core.probe.claims.
 CONTRACT_VERSION = "3.0"
+PROBE_CONTRACT_VERSION = CONTRACT_VERSION
+probe_contract_version = CONTRACT_VERSION
 
 # A deliberate cheap linear proxy, not a derived bound -- see the spec's P1
 # note on SCALE_EXTRAPOLATION_LIMIT for the known false-pass case (the real
@@ -319,3 +334,20 @@ def assert_claim_supported(
                     "XLA_FLAGS differences alone produced a 1170x throughput "
                     "change on that project's Blackwell nodes)"
                 )
+
+
+if not TYPE_CHECKING and _cc_claims is not None:
+    CONTRACT_VERSION = _cc_claims.CONTRACT_VERSION
+    PROBE_CONTRACT_VERSION = _cc_claims.PROBE_CONTRACT_VERSION
+    probe_contract_version = _cc_claims.probe_contract_version
+    SCALE_EXTRAPOLATION_LIMIT = _cc_claims.SCALE_EXTRAPOLATION_LIMIT
+    _UNANIMITY_FIELDS = _cc_claims._UNANIMITY_FIELDS
+    ClaimValidityError = _cc_claims.ClaimValidityError
+    ClaimClass = _cc_claims.ClaimClass
+    _reject_unverifiable_git_sha = _cc_claims._reject_unverifiable_git_sha
+    REQUIRED_METRICS = _cc_claims.REQUIRED_METRICS
+    permitted_claims = _cc_claims.permitted_claims
+    select_sources = _cc_claims.select_sources
+    paired_configs = _cc_claims.paired_configs
+    _reject_diagnostic_end_to_end = _cc_claims._reject_diagnostic_end_to_end
+    assert_claim_supported = _cc_claims.assert_claim_supported

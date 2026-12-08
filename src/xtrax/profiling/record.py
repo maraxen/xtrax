@@ -45,9 +45,15 @@ import stat
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from xtrax.profiling.claims import CONTRACT_VERSION, ClaimValidityError
+
+_cc_record: Any = None
+try:
+    import cisternal_core.probe.record as _cc_record  # ty: ignore[unresolved-import]
+except ImportError:
+    _cc_record = None
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _PROVENANCE_FILENAME = ".myxcel_provenance.json"
@@ -621,10 +627,6 @@ def _capture_git_sha(repo_root: Path | None = None) -> str:
     return _capture_myxcel_provenance_stdlib(root)
 
 
-def _capture_timestamp() -> str:
-    return datetime.now(UTC).isoformat()
-
-
 def _capture_x64_enabled() -> bool:
     import jax
 
@@ -643,6 +645,14 @@ def _capture_jaxlib_version() -> str:
     import jaxlib
 
     return jaxlib.__version__
+
+
+# REMOVE AT RING 3 CLOSEOUT: offline fallback below is retained ONLY while
+# cisternal-core 0.1.0 is not yet published on PyPI (WP27). When cisternal_core
+# is importable at runtime, the block at the bottom delegates ProbeRecord, schema,
+# and stdlib helpers to cisternal_core.probe.record.
+def _capture_timestamp() -> str:
+    return datetime.now(UTC).isoformat()
 
 
 def _capture_xla_flags() -> str:
@@ -902,6 +912,11 @@ class ProbeRecord:
                     f"bucket_capacity ({self.bucket_capacity})"
                 )
 
+    @property
+    def probe_contract_version(self) -> str:
+        """Alias for ``contract_version`` (Spec 261123 §3.15.4)."""
+        return self.contract_version
+
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
 
@@ -939,6 +954,16 @@ class ProbeRecord:
             raise ClaimValidityError(
                 f"ProbeRecord JSON must decode to an object, got {type(raw).__name__}"
             )
+
+        if "probe_contract_version" in raw:
+            alias_ver = raw.pop("probe_contract_version")
+            if "contract_version" in raw and raw["contract_version"] != alias_ver:
+                raise ClaimValidityError(
+                    f"ProbeRecord JSON contract_version ({raw['contract_version']!r}) and "
+                    f"probe_contract_version ({alias_ver!r}) disagree"
+                )
+            if "contract_version" not in raw:
+                raw["contract_version"] = alias_ver
 
         fields = {f.name: f for f in dataclasses.fields(cls)}
         field_names = set(fields)
@@ -1025,6 +1050,93 @@ def _decode_fields(d: dict[str, Any]) -> dict[str, Any]:
     if scopes is not None:
         d["scopes"] = {k: (tuple(v) if v is not None else None) for k, v in scopes.items()}
     return d
+
+
+PROBE_RECORD_JSON_SCHEMA: dict[str, Any] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "https://cisternal.dev/schemas/probe_record.v3.json",
+    "title": "Cisternal-Core ProbeRecord Schema (contract v3.0)",
+    "type": "object",
+    "required": [
+        "probe_id",
+        "stage",
+        "n_atoms",
+        "platform",
+        "git_sha",
+        "timestamp",
+        "x64_enabled",
+        "jax_version",
+        "jaxlib_version",
+        "xla_flags",
+        "device_kind",
+        "metrics",
+        "config",
+    ],
+    "additionalProperties": False,
+    "properties": {
+        "probe_id": {"type": "string"},
+        "stage": {"type": "integer", "enum": [0, 1, 2, 3]},
+        "n_atoms": {"type": "integer", "minimum": 1},
+        "platform": {"type": "string", "enum": ["cpu", "gpu"]},
+        "git_sha": {"type": "string"},
+        "timestamp": {"type": "string"},
+        "x64_enabled": {"type": "boolean"},
+        "jax_version": {"type": "string"},
+        "jaxlib_version": {"type": "string"},
+        "xla_flags": {"type": "string"},
+        "device_kind": {"type": ["string", "null"]},
+        "metrics": {
+            "type": "object",
+            "additionalProperties": {"type": "number"},
+        },
+        "scopes": {
+            "type": ["object", "null"],
+            "additionalProperties": {
+                "oneOf": [
+                    {"type": "null"},
+                    {
+                        "type": "array",
+                        "prefixItems": [
+                            {"type": "number", "minimum": 0},
+                            {"type": "integer", "minimum": 1},
+                        ],
+                        "minItems": 2,
+                        "maxItems": 2,
+                    },
+                ]
+            },
+        },
+        "config": {
+            "type": "object",
+            "additionalProperties": {"type": "string"},
+        },
+        "attribution_method": {
+            "type": ["object", "null"],
+            "additionalProperties": {"type": "string", "enum": ["named_scope", "op_name"]},
+        },
+        "contract_version": {"type": "string", "default": CONTRACT_VERSION},
+        "probe_contract_version": {"type": "string", "default": CONTRACT_VERSION},
+        "num_replicas": {"type": "integer", "minimum": 1, "default": 1},
+        "replica_id": {"type": ["integer", "null"], "minimum": 0, "default": None},
+        "bucket_index": {"type": ["integer", "null"], "minimum": 0, "default": None},
+        "bucket_capacity": {"type": ["integer", "null"], "minimum": 1, "default": None},
+    },
+}
+
+
+def probe_record_json_schema() -> dict[str, Any]:
+    """Return a copy of the JSON Schema governing ``ProbeRecord``."""
+    return json.loads(json.dumps(PROBE_RECORD_JSON_SCHEMA))
+
+
+if not TYPE_CHECKING and _cc_record is not None:
+    PROBE_RECORD_JSON_SCHEMA = _cc_record.PROBE_RECORD_JSON_SCHEMA
+    ProbeRecord = _cc_record.ProbeRecord
+    _capture_timestamp = _cc_record._capture_timestamp
+    _capture_xla_flags = _cc_record._capture_xla_flags
+    _decode_fields = _cc_record._decode_fields
+    _normalize_device_kind = _cc_record._normalize_device_kind
+    probe_record_json_schema = _cc_record.probe_record_json_schema
 
 
 # --- Public provenance-capture seam -----------------------------------------

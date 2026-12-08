@@ -1,0 +1,1 @@
+- Delegate `xtrax.profiling.claims` and `xtrax.profiling.record` (`ProbeRecord`) to `cisternal_core.probe` when importable, rename the `controller` extra to `bathos`, and forbid `bathos` across core `xtrax` packages via `import-linter` (WP27).

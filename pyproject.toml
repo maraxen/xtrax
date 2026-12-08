@@ -136,11 +136,10 @@ onnx = [
 # includes commit 8651a3b fixing the EventPipeline.shutdown() queue-drain race.
 plugin = [ "cisternal>=0.1.8",]
 authoring-smoke = [ "outlines>=1.0", "transformers>=4.40", "torch>=2.0",]
-# Capped at <0.20 when tier4_controller made CI depend on this extra (>=0.19.0
-# provides bathos.parity for controller/profiling_bathos.py). An uncapped alpha
-# means an unrelated bathos release can turn the board red, and this repo already
-# treats that as debt (#3641 makes the same argument for jax).
-controller = [ "bathos>=0.19.0,<0.20",]
+# WP27: renamed from `controller` to `bathos` (keeps CI resolvable against PyPI
+# while allowing 0.20/0.21; tier4_controller uses this extra for controller/profiling_bathos.py).
+# Core xtrax modules remain forbidden from importing bathos via [tool.importlinter].
+bathos = [ "bathos>=0.19.0,<0.22",]
 all = [
   "xtrax[training]",
   "xtrax[dev]",
@@ -325,10 +324,19 @@ source_modules = ["xtrax.categorical"]
 forbidden_modules = ["xtrax.inference", "xtrax.export", "xtrax.eda", "xtrax.devtools"]
 
 [[tool.importlinter.contracts]]
-name = "Core telemetry must not import bathos"
+name = "Core xtrax packages must not import bathos"
 type = "forbidden"
-source_modules = ["xtrax.telemetry"]
+# WP27: all xtrax core packages/modules must stay free of bathos; only the
+# planned Wave 3 WP08 adapter package (xtrax.bathos_adapters) is excluded.
+source_modules = ["xtrax"]
 forbidden_modules = ["bathos"]
+ignore_imports = [
+    "xtrax.bathos_adapters -> bathos",
+    "xtrax.bathos_adapters.** -> bathos",
+    "xtrax.bathos_adapters -> bathos.**",
+    "xtrax.bathos_adapters.** -> bathos.**",
+]
+unmatched_ignore_imports_alerting = "none"
 
 [tool.port]
 target = "port/port_target.toml"

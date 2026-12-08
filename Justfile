@@ -312,10 +312,10 @@ audit-coverage-tier2:
 # ty over controller/ needs the -c override: [tool.ty.src] include is scoped to
 # "src/**/*.py", which filters controller/ out before the CLI path is consulted, so a
 # bare `ty check controller/` prints "WARN No python files found" and then "All checks
-# passed!" -- a green that means nothing. The controller extra is required too, or the
+# passed!" -- a green that means nothing. The bathos extra is required too, or the
 # bathos imports resolve to 10 spurious unresolved-import errors.
 audit-controller-types:
-    uv run --extra dev --extra io --extra controller ty check -c 'src.include=["controller/**/*.py"]' controller/
+    uv run --extra dev --extra io --extra bathos ty check -c 'src.include=["controller/**/*.py"]' controller/
 
 audit-coverage-tier4: audit-controller-types
     uv run python scripts/audit_coverage_dag.py --tier tier4_controller --enforce tier4_controller

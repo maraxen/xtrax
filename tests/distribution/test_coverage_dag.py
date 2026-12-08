@@ -101,14 +101,14 @@ def test_load_coverage_dag_reads_committed_toml() -> None:
     assert tier0.measure_coverage is False
 
     # tier4 measures controller/, a tree tier1 cannot see: tier1's coverage_packages
-    # is ("xtrax",) and controller/ lives outside src/. The `controller` extra is
+    # is ("xtrax",) and controller/ lives outside src/. The `bathos` extra is
     # load-bearing rather than incidental -- without bathos installed,
     # test_bathos_library_wrappers_integration.py skips at collection time and the
     # wrappers it covers read as untested.
     tier4 = dag.tiers[4]
     assert tier4.measure_coverage is True
     assert tier4.coverage_packages == ("controller",)
-    assert "controller" in tier4.uv_sync_extras
+    assert "bathos" in tier4.uv_sync_extras
     assert tier4.pytest_args[0] == "tests/controller/"
     assert tier4.enforce_line_pct == 90.0
     assert tier4.enforce_branch_pct == 80.0
