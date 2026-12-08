@@ -37,17 +37,17 @@ def _block_bathos_imports(monkeypatch):
 def test_resolve_bathos_provenance_raises_when_bathos_absent(monkeypatch):
     _block_bathos_imports(monkeypatch)
 
-    with pytest.raises(ImportError, match=r"Install xtrax\[controller\]"):
+    with pytest.raises(ImportError, match=r"Install xtrax\[bathos\]"):
         resolve_bathos_provenance("run-abc")
 
 
 def test_parity_helpers_raise_when_bathos_absent(monkeypatch, tmp_path):
     _block_bathos_imports(monkeypatch)
 
-    with pytest.raises(ImportError, match=r"Install xtrax\[controller\]"):
+    with pytest.raises(ImportError, match=r"Install xtrax\[bathos\]"):
         map_invariant_to_bathos_spec(InvariantClass.STRUCTURAL)
 
-    with pytest.raises(ImportError, match=r"Install xtrax\[controller\]"):
+    with pytest.raises(ImportError, match=r"Install xtrax\[bathos\]"):
         export_probe_cell_evidence(
             tmp_path,
             lambda x: x,

@@ -29,6 +29,8 @@ __provenance__ = {
 }
 
 import enum
+import importlib
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -36,10 +38,11 @@ if TYPE_CHECKING:
         from cisternal_core.probe.record import ProbeRecord  # ty: ignore[unresolved-import]
     except ImportError:
         from typing import Any as ProbeRecord
+else:
+    ProbeRecord = Any
 
-_cc_claims: Any = None
 try:
-    import cisternal_core.probe.claims as _cc_claims  # ty: ignore[unresolved-import]
+    _cc_claims: Any = importlib.import_module("cisternal_core.probe.claims")
 except ImportError:
     _cc_claims = None
 
@@ -80,7 +83,7 @@ class ClaimClass(enum.Enum):
     END_TO_END = "end_to_end"
 
 
-def _reject_unverifiable_git_sha(sources: list["ProbeRecord"], claim: ClaimClass) -> None:
+def _reject_unverifiable_git_sha(sources: Sequence["ProbeRecord"], claim: ClaimClass) -> None:
     for r in sources:
         if (
             not r.git_sha.strip()
@@ -134,7 +137,9 @@ def permitted_claims(record: "ProbeRecord") -> set[ClaimClass]:
     return claims
 
 
-def select_sources(records: list["ProbeRecord"], claim: ClaimClass) -> list["ProbeRecord"]:
+def select_sources[RecordT: ProbeRecord](
+    records: Sequence[RecordT], claim: ClaimClass
+) -> list[RecordT]:
     """Return the records that back `claim`: metric-keyed, then stage-maximal.
 
     Fail-closed: raises ClaimValidityError (never returns an empty list),
@@ -182,13 +187,13 @@ def select_sources(records: list["ProbeRecord"], claim: ClaimClass) -> list["Pro
     return sources
 
 
-def paired_configs(
-    records: list["ProbeRecord"],
+def paired_configs[RecordT: ProbeRecord](
+    records: Sequence[RecordT],
     claim: ClaimClass,
     *,
     axis: str,
     hold_fixed: tuple[str, ...],
-) -> list[tuple["ProbeRecord", "ProbeRecord"]]:
+) -> list[tuple[RecordT, RecordT]]:
     """Pairs of select_sources(records, claim) differing only on `axis`.
 
     Groups by the `hold_fixed` config keys; within each group, returns one
@@ -202,7 +207,7 @@ def paired_configs(
     pair as a pass.
     """
     sources = select_sources(records, claim)
-    groups: dict[tuple[str, ...], dict[str, list[ProbeRecord]]] = {}
+    groups: dict[tuple[str, ...], dict[str, list[RecordT]]] = {}
     for r in sources:
         missing_hold = [k for k in hold_fixed if k not in r.config]
         if missing_hold:
@@ -221,7 +226,7 @@ def paired_configs(
         by_axis = groups.setdefault(key, {})
         by_axis.setdefault(r.config[axis], []).append(r)
 
-    pairs: list[tuple[ProbeRecord, ProbeRecord]] = []
+    pairs: list[tuple[RecordT, RecordT]] = []
     for by_axis in groups.values():
         axis_values = sorted(by_axis.keys())
         if len(axis_values) < 2:
@@ -234,7 +239,7 @@ def paired_configs(
     return pairs
 
 
-def _reject_diagnostic_end_to_end(sources: list["ProbeRecord"]) -> None:
+def _reject_diagnostic_end_to_end(sources: Sequence["ProbeRecord"]) -> None:
     """Reject diagnostic (e.g. cmdbuf=off) records from END_TO_END claims."""
     bad = [
         f"{r.probe_id!r} (diagnostic_mode={r.config.get('diagnostic_mode')!r})"
@@ -249,7 +254,7 @@ def _reject_diagnostic_end_to_end(sources: list["ProbeRecord"]) -> None:
 
 
 def assert_claim_supported(
-    records: list["ProbeRecord"],
+    records: Sequence["ProbeRecord"],
     claim: ClaimClass,
     *,
     target_n_atoms: int | None = None,

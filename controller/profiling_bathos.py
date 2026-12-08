@@ -2,7 +2,7 @@
 
 Lives exclusively under ``controller/`` so ``src/xtrax/`` keeps zero imports
 or runtime coupling to ``bathos``. All ``bathos`` imports are deferred to call
-time so this module stays importable when ``xtrax[controller]`` is absent.
+time so this module stays importable when ``xtrax[bathos]`` is absent.
 """
 
 import math
@@ -32,13 +32,13 @@ def resolve_bathos_provenance(run_id: str, *, catalog_dir: str = "") -> dict[str
         is not found).
 
     Raises:
-        ImportError: When ``bathos`` (``xtrax[controller]``) is not installed.
+        ImportError: When ``bathos`` (``xtrax[bathos]``) is not installed.
     """
     try:
         import bathos.config
         import bathos.query
     except ImportError as exc:
-        raise ImportError("Install xtrax[controller] to query bathos catalog") from exc
+        raise ImportError("Install xtrax[bathos] to query bathos catalog") from exc
 
     env_dir = os.environ.get("BTH_CATALOG_DIR", "").strip()
     if catalog_dir.strip():
@@ -66,7 +66,7 @@ def _import_bathos_schema() -> Any:
     try:
         import bathos.parity.schema as bathos_schema
     except ImportError as exc:
-        raise ImportError("Install xtrax[controller] to map invariants onto bathos.parity") from exc
+        raise ImportError("Install xtrax[bathos] to map invariants onto bathos.parity") from exc
     return bathos_schema
 
 
@@ -76,9 +76,7 @@ def _import_bathos_evidence_modules() -> tuple[Any, Any]:
         import bathos.parity.compared_call as bathos_compared_call
         import bathos.parity.evidence as bathos_evidence
     except ImportError as exc:
-        raise ImportError(
-            "Install xtrax[controller] to export bathos.parity cell evidence"
-        ) from exc
+        raise ImportError("Install xtrax[bathos] to export bathos.parity cell evidence") from exc
     return bathos_compared_call, bathos_evidence
 
 
