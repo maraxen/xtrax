@@ -280,7 +280,7 @@ jobs:
     # under src/. A controller/**-only filter would have sat out the commit that
     # introduced it, which is the one shape of change this gate exists to catch.
     #
-    # tier4 is its own tier rather than a widening of tier1 because the `controller`
+    # tier4 is its own tier rather than a widening of tier1 because the `bathos`
     # extra pulls bathos and ~62 transitive packages; tier1 stays lean and this job
     # pays that cost alone.
     runs-on: ubuntu-latest
@@ -294,8 +294,8 @@ jobs:
       - name: Install just
         run: uv tool install rust-just
 
-      - name: Install dependencies with the controller extra
-        run: uv sync --extra dev --extra io --extra controller
+      - name: Install dependencies with the bathos extra
+        run: uv sync --extra dev --extra io --extra bathos
 
       - name: Controller tests, types, and coverage gate
         run: |

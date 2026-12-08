@@ -30,15 +30,204 @@ indented, aliased -- see `tests/audit/test_bathos_independence_gate.py`'s regres
 from __future__ import annotations
 
 import argparse
+import ast
 import re
 import sys
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from audit_compiler_boundary import ROOT, scan  # noqa: E402
+from audit_compiler_boundary import ROOT, BoundaryViolation, scan  # noqa: E402
 
 DEFAULT_TARGET = ROOT / "src" / "xtrax"
+_EXCLUDED_DYNAMIC_REL_PREFIXES: tuple[str, ...] = (
+    "src/xtrax/bathos_adapters/",
+    "xtrax/bathos_adapters/",
+)
+_EXCLUDED_DYNAMIC_REL_FILES: frozenset[str] = frozenset(
+    {
+        "src/xtrax/bathos_adapters.py",
+        "xtrax/bathos_adapters.py",
+    }
+)
+
+
+def _is_bathos_module_name(name: str) -> bool:
+    return name == "bathos" or name.startswith("bathos.")
+
+
+def _eval_static_str(node: ast.AST, str_vars: dict[str, str]) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name) and node.id in str_vars:
+        return str_vars[node.id]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _eval_static_str(node.left, str_vars)
+        right = _eval_static_str(node.right, str_vars)
+        if left is not None and right is not None:
+            return left + right
+        if left is not None and _is_bathos_module_name(left):
+            return left
+    if isinstance(node, ast.JoinedStr) and node.values:
+        parts: list[str] = []
+        for val in node.values:
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                parts.append(val.value)
+            else:
+                prefix = "".join(parts)
+                return prefix if _is_bathos_module_name(prefix) else None
+        return "".join(parts)
+    return None
+
+
+class _DynamicBathosImportVisitor(ast.NodeVisitor):
+    """AST visitor catching importlib/__import__ dynamic imports of bathos."""
+
+    def __init__(self, rel_path: str, lines: list[str]) -> None:
+        self._rel_path = rel_path
+        self._lines = lines
+        self.violations: list[BoundaryViolation] = []
+        self._scopes: list[dict[str, Any]] = [self._new_scope()]
+
+    @staticmethod
+    def _new_scope() -> dict[str, Any]:
+        return {
+            "importlib_aliases": set(),
+            "import_module_aliases": set(),
+            "builtins_aliases": set(),
+            "dunder_import_aliases": {"__import__"},
+            "str_vars": {},
+        }
+
+    def _collect(self, key: str) -> set[str]:
+        merged: set[str] = set()
+        for scope in self._scopes:
+            merged.update(scope[key])
+        return merged
+
+    def _collect_str_vars(self) -> dict[str, str]:
+        merged: dict[str, str] = {}
+        for scope in self._scopes:
+            merged.update(scope["str_vars"])
+        return merged
+
+    def _push_scope(self, node: ast.AST) -> None:
+        self._scopes.append(self._new_scope())
+        self.generic_visit(node)
+        self._scopes.pop()
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._push_scope(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._push_scope(node)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self._push_scope(node)
+
+    def visit_Import(self, node: ast.Import) -> None:
+        scope = self._scopes[-1]
+        for alias in node.names:
+            top = alias.name.split(".", 1)[0]
+            bound = alias.asname or top
+            if alias.name == "importlib" or (top == "importlib" and alias.asname is None):
+                scope["importlib_aliases"].add(bound)
+            elif alias.name == "builtins" or (top == "builtins" and alias.asname is None):
+                scope["builtins_aliases"].add(bound)
+        self.generic_visit(node)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        scope = self._scopes[-1]
+        if node.level == 0 and node.module == "importlib":
+            for alias in node.names:
+                if alias.name == "import_module":
+                    scope["import_module_aliases"].add(alias.asname or alias.name)
+        elif node.level == 0 and node.module == "builtins":
+            for alias in node.names:
+                if alias.name == "__import__":
+                    scope["dunder_import_aliases"].add(alias.asname or alias.name)
+        self.generic_visit(node)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        val = _eval_static_str(node.value, self._collect_str_vars())
+        if val is not None:
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    self._scopes[-1]["str_vars"][target.id] = val
+        self.generic_visit(node)
+
+    def _is_dynamic_import_call(self, node: ast.Call) -> tuple[bool, bool]:
+        """Return (is_import_call, accepts_package_kw)."""
+        func = node.func
+        if isinstance(func, ast.Name):
+            if func.id in self._collect("import_module_aliases"):
+                return True, True
+            if func.id in self._collect("dunder_import_aliases"):
+                return True, False
+        elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            if func.attr == "import_module" and func.value.id in self._collect("importlib_aliases"):
+                return True, True
+            if func.attr == "__import__" and func.value.id in self._collect("builtins_aliases"):
+                return True, False
+        return False, False
+
+    def visit_Call(self, node: ast.Call) -> None:
+        is_call, accepts_package = self._is_dynamic_import_call(node)
+        if is_call:
+            str_vars = self._collect_str_vars()
+            candidates: list[ast.AST] = []
+            if node.args:
+                candidates.append(node.args[0])
+            if accepts_package and len(node.args) >= 2:
+                candidates.append(node.args[1])
+            for kw in node.keywords:
+                if kw.arg == "name" or (accepts_package and kw.arg == "package"):
+                    candidates.append(kw.value)
+            for candidate in candidates:
+                resolved = _eval_static_str(candidate, str_vars)
+                if resolved is not None and _is_bathos_module_name(resolved):
+                    line_idx = node.lineno - 1
+                    line_text = (
+                        self._lines[line_idx].strip() if 0 <= line_idx < len(self._lines) else ""
+                    )
+                    self.violations.append(
+                        BoundaryViolation(
+                            path=self._rel_path,
+                            line_number=node.lineno,
+                            pattern_label="bathos-dynamic-import",
+                            line_text=line_text,
+                        )
+                    )
+                    break
+        self.generic_visit(node)
+
+
+def find_dynamic_bathos_imports(
+    target: Path,
+    *,
+    root: Path = ROOT,
+    excluded_rel_prefixes: tuple[str, ...] = _EXCLUDED_DYNAMIC_REL_PREFIXES,
+    excluded_rel_files: frozenset[str] = _EXCLUDED_DYNAMIC_REL_FILES,
+) -> list[BoundaryViolation]:
+    """Scan Python files under ``target`` for AST dynamic imports of ``bathos``."""
+    violations: list[BoundaryViolation] = []
+    for path in sorted(target.rglob("*.py")):
+        rel = path.relative_to(root).as_posix() if path.is_relative_to(root) else path.as_posix()
+        if any(part in {".venv", ".git", "__pycache__"} for part in path.parts):
+            continue
+        if rel in excluded_rel_files or any(rel.startswith(pref) for pref in excluded_rel_prefixes):
+            continue
+        source = path.read_text(encoding="utf-8")
+        try:
+            tree = ast.parse(source, filename=str(path))
+        except SyntaxError:
+            continue
+        visitor = _DynamicBathosImportVisitor(rel, source.splitlines())
+        visitor.visit(tree)
+        violations.extend(visitor.violations)
+    return violations
+
 
 FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -71,6 +260,7 @@ def main(argv: list[str] | None = None) -> int:
 
     target = Path(args.target)
     violations = scan(target, root=ROOT, allowlist=ALLOWLIST, patterns=FORBIDDEN_PATTERNS)
+    violations.extend(find_dynamic_bathos_imports(target, root=ROOT))
 
     if violations:
         for v in violations:

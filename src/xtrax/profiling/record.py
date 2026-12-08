@@ -45,9 +45,14 @@ import stat
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from xtrax.profiling.claims import CONTRACT_VERSION, ClaimValidityError
+
+try:
+    _cc_record: Any = importlib.import_module("cisternal_core.probe.record")
+except ImportError:
+    _cc_record = None
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _PROVENANCE_FILENAME = ".myxcel_provenance.json"
@@ -621,10 +626,6 @@ def _capture_git_sha(repo_root: Path | None = None) -> str:
     return _capture_myxcel_provenance_stdlib(root)
 
 
-def _capture_timestamp() -> str:
-    return datetime.now(UTC).isoformat()
-
-
 def _capture_x64_enabled() -> bool:
     import jax
 
@@ -643,6 +644,30 @@ def _capture_jaxlib_version() -> str:
     import jaxlib
 
     return jaxlib.__version__
+
+
+def _capture_device_kind() -> str | None:
+    """Auto-detect device_kind from the running JAX environment.
+
+    Returns None on CPU (or if no devices are visible) -- callers on Stage
+    0/1 (CPU-only) never need a device_kind; Stage 2+ construction requires
+    one, so an unset value there fails __post_init__ rather than silently
+    stamping a wrong platform's hardware string.
+    """
+    import jax
+
+    devices = jax.devices()
+    if not devices or getattr(devices[0], "platform", None) != "gpu":
+        return None
+    return _normalize_device_kind(getattr(devices[0], "device_kind", "unknown"))
+
+
+# --- BEGIN REMOVE AT RING 3 CLOSEOUT: offline fallback below is retained ONLY
+# while cisternal-core 0.1.0 is not yet published on PyPI (WP27). When
+# cisternal_core is importable at runtime, the block below delegates
+# ProbeRecord and stdlib helpers to cisternal_core.probe.record.
+def _capture_timestamp() -> str:
+    return datetime.now(UTC).isoformat()
 
 
 def _capture_xla_flags() -> str:
@@ -668,22 +693,6 @@ def _normalize_device_kind(raw: str) -> str:
             lowered = lowered[len(prefix) :]
             break
     return "_".join(lowered.split())
-
-
-def _capture_device_kind() -> str | None:
-    """Auto-detect device_kind from the running JAX environment.
-
-    Returns None on CPU (or if no devices are visible) -- callers on Stage
-    0/1 (CPU-only) never need a device_kind; Stage 2+ construction requires
-    one, so an unset value there fails __post_init__ rather than silently
-    stamping a wrong platform's hardware string.
-    """
-    import jax
-
-    devices = jax.devices()
-    if not devices or getattr(devices[0], "platform", None) != "gpu":
-        return None
-    return _normalize_device_kind(getattr(devices[0], "device_kind", "unknown"))
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -902,6 +911,11 @@ class ProbeRecord:
                     f"bucket_capacity ({self.bucket_capacity})"
                 )
 
+    @property
+    def probe_contract_version(self) -> str:
+        """Alias for ``contract_version`` (Spec 261123 §3.15.4)."""
+        return self.contract_version
+
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
 
@@ -939,6 +953,16 @@ class ProbeRecord:
             raise ClaimValidityError(
                 f"ProbeRecord JSON must decode to an object, got {type(raw).__name__}"
             )
+
+        if "probe_contract_version" in raw:
+            alias_ver = raw.pop("probe_contract_version")
+            if "contract_version" in raw and raw["contract_version"] != alias_ver:
+                raise ClaimValidityError(
+                    f"ProbeRecord JSON contract_version ({raw['contract_version']!r}) and "
+                    f"probe_contract_version ({alias_ver!r}) disagree"
+                )
+            if "contract_version" not in raw:
+                raw["contract_version"] = alias_ver
 
         fields = {f.name: f for f in dataclasses.fields(cls)}
         field_names = set(fields)
@@ -1025,6 +1049,27 @@ def _decode_fields(d: dict[str, Any]) -> dict[str, Any]:
     if scopes is not None:
         d["scopes"] = {k: (tuple(v) if v is not None else None) for k, v in scopes.items()}
     return d
+
+
+# --- END REMOVE AT RING 3 CLOSEOUT ---
+
+
+if not TYPE_CHECKING and _cc_record is not None:
+
+    @dataclasses.dataclass(frozen=True)
+    class ProbeRecord(_cc_record.ProbeRecord):
+        """xtrax ProbeRecord subclass delegating schema/validation to cisternal_core."""
+
+        git_sha: str = dataclasses.field(default_factory=_capture_git_sha)
+        x64_enabled: bool = dataclasses.field(default_factory=_capture_x64_enabled)
+        jax_version: str = dataclasses.field(default_factory=_capture_jax_version)
+        jaxlib_version: str = dataclasses.field(default_factory=_capture_jaxlib_version)
+        device_kind: str | None = dataclasses.field(default_factory=_capture_device_kind)
+
+    _capture_timestamp = _cc_record._capture_timestamp
+    _capture_xla_flags = _cc_record._capture_xla_flags
+    _decode_fields = _cc_record._decode_fields
+    _normalize_device_kind = _cc_record._normalize_device_kind
 
 
 # --- Public provenance-capture seam -----------------------------------------

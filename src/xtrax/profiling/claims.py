@@ -29,12 +29,30 @@ __provenance__ = {
 }
 
 import enum
-from typing import TYPE_CHECKING
+import importlib
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from xtrax.profiling.record import ProbeRecord
+    try:
+        from cisternal_core.probe.record import ProbeRecord  # ty: ignore[unresolved-import]
+    except ImportError:
+        from typing import Any as ProbeRecord
+else:
+    ProbeRecord = Any
 
+try:
+    _cc_claims: Any = importlib.import_module("cisternal_core.probe.claims")
+except ImportError:
+    _cc_claims = None
+
+# REMOVE AT RING 3 CLOSEOUT: offline fallback below is retained ONLY while
+# cisternal-core 0.1.0 is not yet published on PyPI (WP27). When cisternal_core
+# is importable at runtime, the block at the bottom delegates every symbol to
+# cisternal_core.probe.claims.
 CONTRACT_VERSION = "3.0"
+PROBE_CONTRACT_VERSION = CONTRACT_VERSION
+probe_contract_version = CONTRACT_VERSION
 
 # A deliberate cheap linear proxy, not a derived bound -- see the spec's P1
 # note on SCALE_EXTRAPOLATION_LIMIT for the known false-pass case (the real
@@ -65,7 +83,7 @@ class ClaimClass(enum.Enum):
     END_TO_END = "end_to_end"
 
 
-def _reject_unverifiable_git_sha(sources: list["ProbeRecord"], claim: ClaimClass) -> None:
+def _reject_unverifiable_git_sha(sources: Sequence["ProbeRecord"], claim: ClaimClass) -> None:
     for r in sources:
         if (
             not r.git_sha.strip()
@@ -119,7 +137,9 @@ def permitted_claims(record: "ProbeRecord") -> set[ClaimClass]:
     return claims
 
 
-def select_sources(records: list["ProbeRecord"], claim: ClaimClass) -> list["ProbeRecord"]:
+def select_sources[RecordT: ProbeRecord](
+    records: Sequence[RecordT], claim: ClaimClass
+) -> list[RecordT]:
     """Return the records that back `claim`: metric-keyed, then stage-maximal.
 
     Fail-closed: raises ClaimValidityError (never returns an empty list),
@@ -167,13 +187,13 @@ def select_sources(records: list["ProbeRecord"], claim: ClaimClass) -> list["Pro
     return sources
 
 
-def paired_configs(
-    records: list["ProbeRecord"],
+def paired_configs[RecordT: ProbeRecord](
+    records: Sequence[RecordT],
     claim: ClaimClass,
     *,
     axis: str,
     hold_fixed: tuple[str, ...],
-) -> list[tuple["ProbeRecord", "ProbeRecord"]]:
+) -> list[tuple[RecordT, RecordT]]:
     """Pairs of select_sources(records, claim) differing only on `axis`.
 
     Groups by the `hold_fixed` config keys; within each group, returns one
@@ -187,7 +207,7 @@ def paired_configs(
     pair as a pass.
     """
     sources = select_sources(records, claim)
-    groups: dict[tuple[str, ...], dict[str, list[ProbeRecord]]] = {}
+    groups: dict[tuple[str, ...], dict[str, list[RecordT]]] = {}
     for r in sources:
         missing_hold = [k for k in hold_fixed if k not in r.config]
         if missing_hold:
@@ -206,7 +226,7 @@ def paired_configs(
         by_axis = groups.setdefault(key, {})
         by_axis.setdefault(r.config[axis], []).append(r)
 
-    pairs: list[tuple[ProbeRecord, ProbeRecord]] = []
+    pairs: list[tuple[RecordT, RecordT]] = []
     for by_axis in groups.values():
         axis_values = sorted(by_axis.keys())
         if len(axis_values) < 2:
@@ -219,7 +239,7 @@ def paired_configs(
     return pairs
 
 
-def _reject_diagnostic_end_to_end(sources: list["ProbeRecord"]) -> None:
+def _reject_diagnostic_end_to_end(sources: Sequence["ProbeRecord"]) -> None:
     """Reject diagnostic (e.g. cmdbuf=off) records from END_TO_END claims."""
     bad = [
         f"{r.probe_id!r} (diagnostic_mode={r.config.get('diagnostic_mode')!r})"
@@ -234,7 +254,7 @@ def _reject_diagnostic_end_to_end(sources: list["ProbeRecord"]) -> None:
 
 
 def assert_claim_supported(
-    records: list["ProbeRecord"],
+    records: Sequence["ProbeRecord"],
     claim: ClaimClass,
     *,
     target_n_atoms: int | None = None,
@@ -319,3 +339,20 @@ def assert_claim_supported(
                     "XLA_FLAGS differences alone produced a 1170x throughput "
                     "change on that project's Blackwell nodes)"
                 )
+
+
+if not TYPE_CHECKING and _cc_claims is not None:
+    CONTRACT_VERSION = _cc_claims.CONTRACT_VERSION
+    PROBE_CONTRACT_VERSION = _cc_claims.PROBE_CONTRACT_VERSION
+    probe_contract_version = _cc_claims.probe_contract_version
+    SCALE_EXTRAPOLATION_LIMIT = _cc_claims.SCALE_EXTRAPOLATION_LIMIT
+    _UNANIMITY_FIELDS = _cc_claims._UNANIMITY_FIELDS
+    ClaimValidityError = _cc_claims.ClaimValidityError
+    ClaimClass = _cc_claims.ClaimClass
+    _reject_unverifiable_git_sha = _cc_claims._reject_unverifiable_git_sha
+    REQUIRED_METRICS = _cc_claims.REQUIRED_METRICS
+    permitted_claims = _cc_claims.permitted_claims
+    select_sources = _cc_claims.select_sources
+    paired_configs = _cc_claims.paired_configs
+    _reject_diagnostic_end_to_end = _cc_claims._reject_diagnostic_end_to_end
+    assert_claim_supported = _cc_claims.assert_claim_supported
