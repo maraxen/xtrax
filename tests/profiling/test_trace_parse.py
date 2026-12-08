@@ -15,9 +15,13 @@ real-trace leg stays covered end to end by the prolix suite.
 from __future__ import annotations
 
 from xtrax.profiling.trace import (
+    ScopeAttribution,
     parse_dispatch_counts,
     parse_scopes,
+    parse_scopes_with_provenance,
     scope_map_from_hlo_text,
+    scope_map_with_provenance,
+    summarize_attribution_provenance,
 )
 
 # --- synthetic leg: parse_scopes -------------------------------------------
@@ -263,3 +267,183 @@ def test_blocks_with_labels_empty_and_close_only_input():
 
     assert _blocks_with_labels("", frozenset({"x"})) == {}
     assert _blocks_with_labels("}\n}\n", frozenset({"x"})) == {}
+
+
+# --- #5177: trace attribution provenance companion APIs --------------------
+
+
+def test_scope_attribution_dataclass_invariants():
+    import dataclasses
+
+    import pytest
+
+    direct = ScopeAttribution(label="inner_a", path="direct_op_name")
+    empty = ScopeAttribution(label=None, path=None)
+    assert direct.label == "inner_a"
+    assert empty.path is None
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        direct.label = "other"  # type: ignore[misc]
+
+    with pytest.raises(ValueError, match="None when label is None"):
+        ScopeAttribution(label=None, path="direct_op_name")
+
+    with pytest.raises(ValueError, match="ScopeAttribution.path"):
+        ScopeAttribution(label="inner_a", path=None)
+
+    with pytest.raises((ValueError, TypeError)):
+        ScopeAttribution(label="inner_a", path="unknown_path")  # type: ignore[arg-type]
+
+
+def _provenance_hlo_all_three_paths() -> str:
+    return """
+%fused_comp (p: f32[4]) -> f32[4] {
+  %a1 = f32[4] add(%p, %p), metadata={op_name="jit(f)/scope_vote/add1"}
+  %a2 = f32[4] add(%a1, %p), metadata={op_name="jit(f)/scope_vote/add2"}
+  ROOT %b1 = f32[4] multiply(%a2, %p), metadata={op_name="jit(f)/scope_other/mul"}
+}
+
+%direct_comp (p: f32[4]) -> f32[4] {
+  ROOT %direct_op = f32[4] add(%p, %p), metadata={op_name="jit(f)/scope_direct/add"}
+}
+
+%unlabeled_comp (p: f32[4]) -> f32[4] {
+  ROOT %raw = f32[4] negate(%p)
+}
+
+ENTRY %main.1 (x: f32[4]) -> f32[4] {
+  %inline_fused (q: f32[4]) -> f32[4] {
+    %s1 = f32[4] sin(%q), metadata={op_name="jit(f)/scope_brace/sin"}
+    %s2 = f32[4] cos(%s1), metadata={op_name="jit(f)/scope_brace/cos"}
+    ROOT %s3 = f32[4] negate(%s2), metadata={op_name="jit(f)/scope_other/neg"}
+  }
+  %inline_unlabeled (q: f32[4]) -> f32[4] {
+    ROOT %u1 = f32[4] bitcast(%q)
+  }
+  %x = f32[4] parameter(0)
+  %comp_fusion = f32[4] fusion(%x), kind=kLoop, calls=%fused_comp
+  %brace_fusion = f32[4] fusion(%x), kind=kLoop, calls=%inline_fused
+  %own_op_fusion = f32[4] fusion(%x), kind=kLoop, calls=%inline_unlabeled, metadata={op_name="jit(f)/scope_direct/fuse"}
+  ROOT %unlabeled_fusion = f32[4] fusion(%x), kind=kLoop, calls=%inline_unlabeled
+}
+"""
+
+
+def test_scope_map_with_provenance_distinguishes_all_three_paths():
+    hlo = _provenance_hlo_all_three_paths()
+    known = frozenset({"scope_direct", "scope_vote", "scope_brace", "scope_other"})
+    prov = scope_map_with_provenance(hlo, known)
+    plain = scope_map_from_hlo_text(hlo, known)
+
+    # 100% backward compatibility with scope_map_from_hlo_text
+    assert list(plain.keys()) == list(prov.keys())
+    assert plain == {k: v.label for k, v in prov.items()}
+
+    # Direct op_name path (instruction + fusion own op_name fallback)
+    assert prov["a1"] == ScopeAttribution("scope_vote", "direct_op_name")
+    assert prov["direct_op"] == ScopeAttribution("scope_direct", "direct_op_name")
+    assert prov["own_op_fusion"] == ScopeAttribution("scope_direct", "direct_op_name")
+
+    # Computation majority vote path (split computation + fusion calling split computation)
+    assert prov["fused_comp"] == ScopeAttribution("scope_vote", "computation_majority_vote")
+    assert prov["comp_fusion"] == ScopeAttribution("scope_vote", "computation_majority_vote")
+
+    # Brace-scan fallback path (inline block + fusion calling inline block)
+    assert prov["inline_fused"] == ScopeAttribution("scope_brace", "brace_scan_fallback")
+    assert prov["brace_fusion"] == ScopeAttribution("scope_brace", "brace_scan_fallback")
+
+    # Unlabeled entries carry None for both label and path
+    assert prov["unlabeled_comp"] == ScopeAttribution(None, None)
+    assert prov["unlabeled_fusion"] == ScopeAttribution(None, None)
+
+
+def test_parse_scopes_with_provenance_matches_parse_scopes_and_counts_paths():
+    hlo = _provenance_hlo_all_three_paths()
+    known = frozenset({"scope_direct", "scope_vote", "scope_brace", "scope_other"})
+    prov_map = scope_map_with_provenance(hlo, known)
+    plain_map = scope_map_from_hlo_text(hlo, known)
+
+    events = [
+        {"ph": "X", "name": "direct_op", "dur": 100.0, "args": {"hlo_op": "direct_op"}},
+        {"ph": "X", "name": "own_op_fusion", "dur": 200.0, "args": {"hlo_op": "own_op_fusion"}},
+        {"ph": "X", "name": "comp_fusion", "dur": 300.0, "args": {"hlo_op": "comp_fusion"}},
+        {"ph": "X", "name": "brace_fusion", "dur": 400.0, "args": {"hlo_op": "brace_fusion"}},
+        # Same label ("scope_vote") also hit via direct op_name ("a1")
+        {"ph": "X", "name": "a1", "dur": 50.0, "args": {"hlo_op": "a1"}},
+        # Excluded events
+        {"ph": "X", "name": "end: direct_op", "dur": 1.0, "args": {"hlo_op": "direct_op"}},
+        {
+            "ph": "X",
+            "name": "unlabeled_fusion",
+            "dur": 99.0,
+            "args": {"hlo_op": "unlabeled_fusion"},
+        },
+        {"ph": "M", "name": "direct_op", "dur": 99.0, "args": {"hlo_op": "direct_op"}},
+    ]
+
+    scopes_prov, path_counts = parse_scopes_with_provenance(events, prov_map)
+    scopes_plain = parse_scopes(events, plain_map)
+    assert scopes_prov == scopes_plain
+    assert scopes_prov == {
+        "scope_direct": (100.0 / 1e6 + 200.0 / 1e6, 2),
+        "scope_vote": (300.0 / 1e6 + 50.0 / 1e6, 2),
+        "scope_brace": (400.0 / 1e6, 1),
+    }
+    assert path_counts == {
+        "scope_direct": {"direct_op_name": 2},
+        "scope_vote": {"computation_majority_vote": 1, "direct_op_name": 1},
+        "scope_brace": {"brace_scan_fallback": 1},
+    }
+
+    # Passing a legacy dict[str, str | None] to parse_scopes_with_provenance still works
+    scopes_from_plain, plain_path_counts = parse_scopes_with_provenance(events, plain_map)
+    assert scopes_from_plain == scopes_plain
+    assert plain_path_counts == {}
+
+
+def test_summarize_attribution_provenance_and_probe_record_vocabulary():
+    import pytest
+
+    from xtrax.profiling.claims import ClaimValidityError
+    from xtrax.profiling.record import ProbeRecord
+
+    counts = {
+        "scope_direct": {"direct_op_name": 2},
+        "scope_vote": {"direct_op_name": 1, "computation_majority_vote": 3},
+        "scope_tie": {"brace_scan_fallback": 2, "computation_majority_vote": 2},
+        "scope_empty": {},
+    }
+    summary = summarize_attribution_provenance(counts)
+    assert summary == {
+        "scope_direct": "direct_op_name",
+        "scope_vote": "computation_majority_vote:3,direct_op_name:1",
+        "scope_tie": "brace_scan_fallback:2,computation_majority_vote:2",
+    }
+
+    # ProbeRecord.config carries provenance while ProbeRecord.attribution_method
+    # stays strictly within ("named_scope", "op_name").
+    cfg = summarize_attribution_provenance(counts, prefix="attribution_provenance.")
+    rec = ProbeRecord(
+        probe_id="prov-check",
+        stage=0,
+        n_atoms=100,
+        platform="cpu",
+        scopes={"scope_direct": (1e-4, 2), "scope_vote": (3e-4, 4)},
+        attribution_method={"scope_direct": "named_scope", "scope_vote": "named_scope"},
+        config=cfg,
+    )
+    assert rec.config["attribution_provenance.scope_direct"] == "direct_op_name"
+    assert (
+        rec.config["attribution_provenance.scope_vote"]
+        == "computation_majority_vote:3,direct_op_name:1"
+    )
+
+    with pytest.raises(ClaimValidityError, match="named_scope"):
+        ProbeRecord(
+            probe_id="prov-invalid",
+            stage=0,
+            n_atoms=100,
+            platform="cpu",
+            scopes={"scope_direct": (1e-4, 2)},
+            attribution_method={"scope_direct": "direct_op_name"},
+        )

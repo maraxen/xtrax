@@ -55,8 +55,10 @@ import gzip
 import json
 import math
 import re
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeGuard
+from typing import Any, Literal, TypeGuard
 
 # Return types may be tuples with spaces, e.g. `(s32[], f32[8])`. `\S+`
 # dropped those ENTRY computations, so the fusion instruction a CPU trace
@@ -228,6 +230,128 @@ def _blocks_with_labels(hlo_text: str, known_labels: frozenset[str]) -> dict[str
     return votes
 
 
+_AttributionPath = Literal[
+    "direct_op_name",
+    "computation_majority_vote",
+    "brace_scan_fallback",
+]
+_ATTRIBUTION_PATHS: tuple[str, ...] = (
+    "direct_op_name",
+    "computation_majority_vote",
+    "brace_scan_fallback",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ScopeAttribution:
+    """Resolved scope label paired with the attribution path that produced it.
+
+    Attributes:
+        label: Resolved scope label, or ``None`` when no known scope matched.
+        path: Resolution path (``"direct_op_name"``,
+            ``"computation_majority_vote"``, or ``"brace_scan_fallback"``),
+            or ``None`` when ``label`` is ``None``.
+    """
+
+    label: str | None
+    path: _AttributionPath | None
+
+    def __post_init__(self) -> None:
+        """Validate consistency between ``label`` and ``path``."""
+        if self.label is None and self.path is not None:
+            raise ValueError("ScopeAttribution.path must be None when label is None")
+        if self.label is not None and self.path not in _ATTRIBUTION_PATHS:
+            raise ValueError(
+                f"ScopeAttribution.path must be one of {_ATTRIBUTION_PATHS} "
+                f"when label is set, got {self.path!r}"
+            )
+
+
+def _resolve_instruction_scopes(
+    computations: dict[str, list[str]],
+    known_labels: frozenset[str],
+    result: dict[str, ScopeAttribution],
+) -> None:
+    """Populate ``result`` with direct instruction-level ``_resolve_scope`` hits."""
+    for lines in computations.values():
+        for line in lines:
+            m = _INSTR_NAME_RE.match(line)
+            if not m:
+                continue
+            instr_name = m.group(2)
+            if instr_name in result:
+                continue
+            label = _resolve_scope(instr_name, lines, computations, known_labels)
+            result[instr_name] = ScopeAttribution(
+                label=label,
+                path="direct_op_name" if label is not None else None,
+            )
+
+
+def _vote_computation_scopes(
+    computations: dict[str, list[str]],
+    known_labels: frozenset[str],
+    result: dict[str, ScopeAttribution],
+) -> None:
+    """Populate ``result`` with computation-level majority votes."""
+    for comp_name, lines in computations.items():
+        if comp_name in result:
+            continue
+        votes = _scope_votes(lines, computations, known_labels)
+        if votes:
+            result[comp_name] = ScopeAttribution(
+                label=_majority_label(votes),
+                path="computation_majority_vote",
+            )
+        else:
+            result[comp_name] = ScopeAttribution(label=None, path=None)
+
+
+def _vote_block_scopes(
+    hlo_text: str,
+    known_labels: frozenset[str],
+    result: dict[str, ScopeAttribution],
+) -> dict[str, list[str]]:
+    """Populate ``result`` from inline brace-scan votes and return raw block votes."""
+    try:
+        block_votes = _blocks_with_labels(hlo_text, known_labels)
+    except Exception:  # noqa: BLE001 -- best-effort enrichment; core map stands
+        return {}
+    for block_name, vlist in block_votes.items():
+        if block_name in result or not vlist:
+            continue
+        result[block_name] = ScopeAttribution(
+            label=_majority_label(vlist),
+            path="brace_scan_fallback",
+        )
+    return block_votes
+
+
+def scope_map_with_provenance(
+    hlo_text: str, known_labels: frozenset[str]
+) -> dict[str, ScopeAttribution]:
+    """Map every instruction/computation name in ``hlo_text`` to scope + path provenance.
+
+    Shares the exact resolution rules of :func:`scope_map_from_hlo_text`,
+    recording which resolution path produced each entry:
+
+    - ``"direct_op_name"``: direct instruction ``_resolve_scope`` hits and a
+      fusion instruction's own ``op_name`` fallback.
+    - ``"computation_majority_vote"``: computation body majority votes and
+      fusion callee computation majority votes.
+    - ``"brace_scan_fallback"``: inline brace-scan block votes and fusion
+      callee block votes when the callee was not split as a top-level
+      computation.
+    """
+    computations = _split_computations(hlo_text)
+    result: dict[str, ScopeAttribution] = {}
+    _resolve_instruction_scopes(computations, known_labels, result)
+    _vote_computation_scopes(computations, known_labels, result)
+    block_votes = _vote_block_scopes(hlo_text, known_labels, result)
+    _attribute_fusion_instructions(hlo_text, computations, known_labels, block_votes, result)
+    return result
+
+
 def scope_map_from_hlo_text(hlo_text: str, known_labels: frozenset[str]) -> dict[str, str | None]:
     """Map every instruction name (in every computation) to its scope.
 
@@ -249,72 +373,9 @@ def scope_map_from_hlo_text(hlo_text: str, known_labels: frozenset[str]) -> dict
     to the majority named_scope of its callee's instructions, or to its own
     ``op_name`` when that body carries none.
     """
-    computations = _split_computations(hlo_text)
-    result: dict[str, str | None] = {}
-    for lines in computations.values():
-        for line in lines:
-            m = _INSTR_NAME_RE.match(line)
-            if not m:
-                continue
-            instr_name = m.group(2)
-            if instr_name in result:
-                continue
-            result[instr_name] = _resolve_scope(instr_name, lines, computations, known_labels)
-
-    # Computation-level entries (first external GPU dogfood, 2026-08-25):
-    # executed trace events name FUSED computations ("copy_bitcast_fusion.4",
-    # "ynn_fusion.11"), never their inner instructions -- so without these
-    # entries, real-model traces attribute NOTHING even though every inner
-    # instruction carries op_name metadata. Resolve each computation from its
-    # own body: deepest-known-label of the first instruction that yields one.
-    # A computation mixing several labels keeps its first hit (exclusive-time
-    # attribution to a dominant scope beats dropping the row entirely); fully
-    # unlabeled bodies map to None exactly as instructions do.
-    for comp_name, lines in computations.items():
-        if comp_name in result:
-            continue
-        votes: list[str] = []
-        for line in lines:
-            m = _OP_NAME_RE.search(line)
-            if m:
-                cand = _deepest_known_label(m.group(1), known_labels)
-                if cand is not None:
-                    votes.append(cand)
-                    continue
-            mm = _INSTR_NAME_RE.match(line)
-            if mm:
-                cand = _resolve_scope(mm.group(2), lines, computations, known_labels)
-                if cand is not None:
-                    votes.append(cand)
-        # Majority vote across the body's instructions: HLO emission order is
-        # not semantic, so first-hit attribution would be order-fragile. A
-        # tie resolves deterministically to the earliest-inserted label.
-        if votes:
-            counts: dict[str, int] = {}
-            for v in votes:
-                counts[v] = counts.get(v, 0) + 1
-            label = max(counts.items(), key=lambda kv: kv[1])[0]
-        else:
-            label = None
-        result[comp_name] = label
-    # Named-block votes (brace-stack scan above): covers inline fused bodies
-    # that _split_computations cannot see. Majority per block, ties to first
-    # inserted -- same policy as instruction-level resolution.
-    try:
-        block_votes = _blocks_with_labels(hlo_text, known_labels)
-    except Exception:  # noqa: BLE001 -- best-effort enrichment; core map stands
-        block_votes = {}
-    for block_name, vlist in block_votes.items():
-        if block_name in result:
-            continue
-        if vlist:
-            counts: dict[str, int] = {}
-            for v in vlist:
-                counts[v] = counts.get(v, 0) + 1
-            result[block_name] = max(counts.items(), key=lambda kv: kv[1])[0]
-
-    _attribute_fusion_instructions(hlo_text, computations, known_labels, block_votes, result)
-    return result
+    return {
+        name: attr.label for name, attr in scope_map_with_provenance(hlo_text, known_labels).items()
+    }
 
 
 def _majority_label(votes: list[str]) -> str:
@@ -347,12 +408,37 @@ def _scope_votes(
     return votes
 
 
+def _resolve_fusion_attribution(
+    line: str,
+    computations: dict[str, list[str]],
+    known_labels: frozenset[str],
+    block_votes: dict[str, list[str]],
+) -> ScopeAttribution | None:
+    """Resolve one fusion instruction line to a ``ScopeAttribution`` or ``None``."""
+    calls_match = _CALLS_RE.search(line)
+    callee = calls_match.group(1) if calls_match else None
+    callee_lines = computations.get(callee) if callee else None
+    if callee_lines:
+        votes = _scope_votes(callee_lines, computations, known_labels)
+        if votes:
+            return ScopeAttribution(label=_majority_label(votes), path="computation_majority_vote")
+    elif callee is not None:
+        votes = list(block_votes.get(callee, ()))
+        if votes:
+            return ScopeAttribution(label=_majority_label(votes), path="brace_scan_fallback")
+    op_match = _OP_NAME_RE.search(line)
+    own = _deepest_known_label(op_match.group(1), known_labels) if op_match else None
+    if own is not None:
+        return ScopeAttribution(label=own, path="direct_op_name")
+    return None
+
+
 def _attribute_fusion_instructions(
     hlo_text: str,
     computations: dict[str, list[str]],
     known_labels: frozenset[str],
     block_votes: dict[str, list[str]],
-    result: dict[str, str | None],
+    result: dict[str, ScopeAttribution],
 ) -> None:
     """Key each fusion instruction by its fused body's named scope.
 
@@ -367,24 +453,96 @@ def _attribute_fusion_instructions(
         if name_match is None or _FUSION_OPCODE_RE.search(line) is None:
             continue
         instr_name = name_match.group(2)
-        calls_match = _CALLS_RE.search(line)
-        callee = calls_match.group(1) if calls_match else None
-        callee_lines = computations.get(callee) if callee else None
-        if callee_lines:
-            votes = _scope_votes(callee_lines, computations, known_labels)
-        elif callee is not None:
-            votes = list(block_votes.get(callee, ()))
-        else:
-            votes = []
-        if votes:
-            result[instr_name] = _majority_label(votes)
-            continue
-        op_match = _OP_NAME_RE.search(line)
-        own = _deepest_known_label(op_match.group(1), known_labels) if op_match else None
-        if own is not None:
-            result[instr_name] = own
+        attr = _resolve_fusion_attribution(line, computations, known_labels, block_votes)
+        if attr is not None:
+            result[instr_name] = attr
         elif instr_name not in result:
-            result[instr_name] = None
+            result[instr_name] = ScopeAttribution(label=None, path=None)
+
+
+def _extract_scoped_event(
+    event: dict[str, Any],
+    scope_map: Mapping[str, ScopeAttribution | str | None],
+) -> tuple[str, _AttributionPath | None, float] | None:
+    """Return ``(label, path, dur_seconds)`` for one qualifying trace event."""
+    if event.get("ph") != "X":
+        return None
+    name = event.get("name", "")
+    if isinstance(name, str) and name.startswith("end: "):
+        return None
+    args = event.get("args")
+    if not isinstance(args, dict):
+        return None
+    hlo_op = args.get("hlo_op")
+    if hlo_op is None:
+        return None
+    entry = scope_map.get(hlo_op)
+    if entry is None:
+        return None
+    if isinstance(entry, ScopeAttribution):
+        if entry.label is None:
+            return None
+        label = entry.label
+        path: _AttributionPath | None = entry.path
+    else:
+        label = entry
+        path = None
+    return label, path, float(event.get("dur", 0.0)) / 1e6
+
+
+def parse_scopes_with_provenance(
+    trace_events: list[dict[str, Any]],
+    scope_map: Mapping[str, ScopeAttribution | str | None],
+) -> tuple[dict[str, tuple[float, int]], dict[str, dict[str, int]]]:
+    """Attribute executed wall-clock time to named_scope labels with provenance.
+
+    Returns ``(scopes, path_counts_by_label)`` where ``scopes`` matches
+    :func:`parse_scopes` identically and ``path_counts_by_label[label]``
+    tallies executed event counts per attribution path (``"direct_op_name"``,
+    ``"computation_majority_vote"``, ``"brace_scan_fallback"``). Plain string
+    entries in ``scope_map`` still populate ``scopes`` without fabricating path
+    counts.
+    """
+    totals: dict[str, list[float]] = {}
+    path_counts: dict[str, dict[str, int]] = {}
+    for event in trace_events:
+        resolved = _extract_scoped_event(event, scope_map)
+        if resolved is None:
+            continue
+        label, path, dur_seconds = resolved
+        bucket = totals.setdefault(label, [0.0, 0])
+        bucket[0] += dur_seconds
+        bucket[1] = bucket[1] + 1
+        if path is not None:
+            counts = path_counts.setdefault(label, {})
+            counts[path] = counts.get(path, 0) + 1
+    scopes = {label: (float(seconds), int(count)) for label, (seconds, count) in totals.items()}
+    return scopes, path_counts
+
+
+def summarize_attribution_provenance(
+    path_counts_by_label: Mapping[str, Mapping[str, int]],
+    *,
+    prefix: str = "",
+) -> dict[str, str]:
+    """Summarize per-label attribution path counts into string config entries.
+
+    Suitable for stamping into ``ProbeRecord.config`` or diagnostic JSON
+    without altering ``ProbeRecord.attribution_method`` (which stays strictly
+    within ``("named_scope", "op_name")``).
+    """
+    summary: dict[str, str] = {}
+    for label, counts in path_counts_by_label.items():
+        positive = [(path, count) for path, count in counts.items() if count > 0]
+        if not positive:
+            continue
+        positive.sort(key=lambda item: (-item[1], item[0]))
+        if len(positive) == 1:
+            value = positive[0][0]
+        else:
+            value = ",".join(f"{path}:{count}" for path, count in positive)
+        summary[f"{prefix}{label}"] = value
+    return summary
 
 
 def parse_scopes(
@@ -403,27 +561,8 @@ def parse_scopes(
     work) and whose ``args["hlo_op"]`` resolves to a known label via
     ``scope_map`` are counted.
     """
-    totals: dict[str, list[float]] = {}
-    for event in trace_events:
-        if event.get("ph") != "X":
-            continue
-        name = event.get("name", "")
-        if isinstance(name, str) and name.startswith("end: "):
-            continue
-        args = event.get("args")
-        if not isinstance(args, dict):
-            continue
-        hlo_op = args.get("hlo_op")
-        if hlo_op is None:
-            continue
-        label = scope_map.get(hlo_op)
-        if label is None:
-            continue
-        dur_seconds = float(event.get("dur", 0.0)) / 1e6
-        bucket = totals.setdefault(label, [0.0, 0])
-        bucket[0] += dur_seconds
-        bucket[1] = bucket[1] + 1
-    return {label: (float(seconds), int(count)) for label, (seconds, count) in totals.items()}
+    scopes, _ = parse_scopes_with_provenance(trace_events, scope_map)
+    return scopes
 
 
 def parse_hlo_op_times(
