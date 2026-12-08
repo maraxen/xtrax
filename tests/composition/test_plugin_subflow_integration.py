@@ -1,4 +1,4 @@
-"""First-consumer SubFlow integration test (T3-04, AC-X4, backlog id 3042, O-1).
+"""First-consumer SubFlow integration test (T3-04, AC-X4, backlog id 3042, O-1; #4583).
 
 De-risks xtrax being the first installed `[[plugin.workflows]]` consumer (open
 question Q4: SubFlow prefixing untested in production). A temp ``~/.praxia`` is
@@ -9,32 +9,32 @@ parent/child pair, isolated from and never wired into the real repo-root
 is still named "xtrax": the export prefix must match the literal AC-X4 target
 name ``xtrax_port_repair``.
 
-This module also carries the decoy-description fixture reused by AC-P4 (T3-12):
-the parent template's ``description`` field embeds the child's bare name
-("port_repair") as ordinary prose, unrelated to the real SubFlow ref in the
-``sub_flow`` node's ``template:`` field. AC-P4 now exists: authors write bare
-sibling names and export rewrites only that dest ``template:`` field to the
-prefixed form (`xtrax_port_repair`). PM-3's failure mode is a naive
-string-substitution rewrite that also corrupts the decoy description. The
-child template itself remains a byte-identical copy.
+In ``praxia 0.2.0``:
+- ``praxia plugin install`` (``crates/praxia-workflows/src/writer.rs`` D6/T5) no
+  longer copies workflow YAML files into ``~/.praxia/workflows/``; instead,
+  ``FsTemplateRegistry`` reads registered plugins' declared workflows in place
+  from ``~/.praxia/plugins.toml`` under ``<plugin>_<name>`` (``tier = "plugin"``),
+  and ``exported_files._global`` records no ``.yaml`` workflow copies (``[]`` for
+  a workflow-only plugin).
+- Load-time qualification (``crates/praxia-workflows/src/template_registry.rs``
+  ``qualify_plugin_sibling_subflows``, commit ``197c1ea71`` / ``#5562``, fixing
+  upstream ``#4582``) rewrites bare sibling ``sub_flow`` node ``template:`` refs
+  to ``<plugin>_<name>`` in memory after YAML load, leaving on-disk source files,
+  unrelated prose fields (PM-3 decoy description), and ``contract_hash`` intact.
 
-The `plugins.toml` schema asserted below (PM-5) was verified two ways, not
-guessed: (1) read directly from praxia's own source --
-`crates/praxia-workflows/src/registry.rs::PluginRegistryEntry` and
-`crates/praxia-workflows/src/plugin_cli.rs::{read,write}_registry_raw` (top-level
-`[plugins]` table, one `[plugins.<name>]` sub-table per plugin with `path`,
-`hashes` (BTreeMap keyed by scope target, `_global` present today), and
-`exported_files` (BTreeMap keyed by scope target, `_global` present today)) --
-and (2) cross-checked against this machine's real, currently-installed
-`~/.praxia/plugins.toml` (a live multi-plugin registry file, not xtrax-specific).
+The `plugins.toml` schema asserted below (PM-5) is grounded directly in praxia's
+real source (`crates/praxia-workflows/src/registry.rs::PluginRegistryEntry`,
+`crates/praxia-workflows/src/plugin_cli.rs::{read,write}_registry_raw`, and
+`crates/praxia-workflows/src/writer.rs::export_plugin`).
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 import subprocess
-import tempfile
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -55,13 +55,27 @@ CHILD_PREFIXED_NAME = f"{PLUGIN_NAME}_{CHILD_BARE_NAME}"
 DECOY_SUBSTRING = CHILD_BARE_NAME  # "port_repair" -- deliberately embedded in prose
 
 
+def _isolated_env(home_dir: Path) -> dict[str, str]:
+    """Build a subprocess env pointing both HOME and PRAXIA_HOME at `home_dir`."""
+    env = {**os.environ, "HOME": str(home_dir), "PRAXIA_HOME": str(home_dir)}
+    praxia_bin = os.environ.get("PRAXIA_BIN") or shutil.which("praxia")
+    if praxia_bin:
+        env["PATH"] = (
+            str(Path(praxia_bin).expanduser().resolve().parent) + os.pathsep + env.get("PATH", "")
+        )
+    return env
+
+
+def _sha256_hex(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def _load_fixture_manifest() -> dict[str, Any]:
     return tomllib.loads(FIXTURE_MANIFEST_PATH.read_text(encoding="utf-8"))
 
 
 def _find_subflow_node(parsed_yaml: dict[str, Any]) -> dict[str, Any]:
-    yaml_mod = pytest.importorskip("yaml")
-    del yaml_mod  # only need the importorskip guard; parsed_yaml is passed in
+    pytest.importorskip("yaml")
     sub_flow_nodes = [n for n in parsed_yaml["nodes"] if n.get("kind") == "sub_flow"]
     assert len(sub_flow_nodes) == 1, (
         f"expected exactly one sub_flow node in {parsed_yaml.get('name')!r}, "
@@ -70,24 +84,53 @@ def _find_subflow_node(parsed_yaml: dict[str, Any]) -> dict[str, Any]:
     return sub_flow_nodes[0]
 
 
-def _resolve_subflow_child(workflows_dir: Path, child_template_name: str) -> Path:
-    """Mirror praxia's real FsTemplateRegistry tier-2 resolution rule.
+def _resolve_workflow_via_which(env: dict[str, str], template_name: str) -> dict[str, Any]:
+    """Resolve `template_name` via `praxia workflow which <name> --json`.
 
-    `template_registry.rs::FsTemplateRegistry::resolve` looks up `<dir>/<name>.yaml`
-    in `~/.praxia/workflows/` (tier 2) among other tiers. Raises a loud,
-    template-naming AssertionError (never a silent False) if the child is
-    missing -- this is the AC-X4 "Fast/loud: unresolved ref -> test fails
-    naming the missing prefixed template" behavior, made independently
-    testable (see test_loud_failure_names_the_missing_prefixed_template below).
+    Raises a loud, template-naming AssertionError (never a silent False) if the
+    template fails to resolve or fails load-integrity validation (AC-X4
+    fast/loud failure mode).
     """
-    candidate = workflows_dir / f"{child_template_name}.yaml"
-    assert candidate.is_file(), (
-        f"SubFlow child template {child_template_name!r} did NOT resolve at the "
-        f"real FsTemplateRegistry tier-2 path {candidate} -- the parent template's "
-        f"sub_flow node references this exact prefixed name and cannot dispatch "
-        f"it if the file is missing. (AC-X4 fast/loud failure mode.)"
+    result = subprocess.run(
+        ["praxia", "workflow", "which", template_name, "--json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    return candidate
+    assert result.returncode == 0, (
+        f"Template {template_name!r} did NOT resolve via `praxia workflow which` "
+        f"(exit {result.returncode}): stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    payload = json.loads(result.stdout)
+    winner = payload.get("winner")
+    assert isinstance(winner, dict), (
+        f"Template {template_name!r} returned no winner in `praxia workflow which`: {payload!r}"
+    )
+    assert winner.get("valid") is True, (
+        f"Template {template_name!r} failed load-integrity validation: {winner!r}"
+    )
+    return winner
+
+
+def _dump_contracts(env: dict[str, str], template_name: str) -> dict[str, Any]:
+    """Resolve and inspect `template_name` via `praxia rig-run --dump-contracts`.
+
+    Exercises `FsTemplateRegistry::for_workspace` -> `resolve()`, including
+    load-time `qualify_plugin_sibling_subflows` (#5562 / #4582).
+    """
+    result = subprocess.run(
+        ["praxia", "rig-run", "--dump-contracts", template_name],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, (
+        f"`praxia rig-run --dump-contracts {template_name}` failed (exit "
+        f"{result.returncode}): stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    return json.loads(result.stdout)
 
 
 # ---------------------------------------------------------------------------
@@ -109,22 +152,22 @@ def test_fixture_manifest_declares_parent_and_child() -> None:
 
 
 class TestAcP43054:
-    """AC-P4 / T3-12 (mandate 3054): authors write bare SubFlow names; export
-    rewrites dest ``template:`` to the prefixed form.
+    """AC-P4 / T3-12 (mandate 3054): authors write bare SubFlow names; praxia
+    qualifies sibling refs to the prefixed form at template load time.
     """
 
-    def test_fixture_parent_authors_subflow_ref_in_post_install_prefixed_form(
+    def test_fixture_parent_authors_subflow_ref_in_bare_form(
         self,
     ) -> None:
-        """AC-P4 now exists: authors write the bare sibling name; export
-        rewrites dest. The fixture must author ``template: port_repair``.
+        """Authors write the bare sibling name; `FsTemplateRegistry::resolve`
+        qualifies it to the prefixed form at load time.
         """
         yaml = pytest.importorskip("yaml")
         parsed = yaml.safe_load(PARENT_SOURCE_PATH.read_text(encoding="utf-8"))
         sub_flow_node = _find_subflow_node(parsed)
         assert sub_flow_node["template"] == CHILD_BARE_NAME, (
             f"fixture parent's sub_flow node must author the bare child name "
-            f"{CHILD_BARE_NAME!r} (AC-P4 rewrites dest to {CHILD_PREFIXED_NAME!r}), "
+            f"{CHILD_BARE_NAME!r} (load-time rewrite qualifies to {CHILD_PREFIXED_NAME!r}), "
             f"got {sub_flow_node['template']!r}"
         )
 
@@ -141,9 +184,6 @@ def test_fixture_decoy_description_contains_unrelated_child_name_substring() -> 
         f"decoy fixture missing: parent description must contain the bare "
         f"child-name substring {DECOY_SUBSTRING!r} as unrelated prose"
     )
-    # The decoy occurrence must be the BARE name, never the prefixed ref form --
-    # otherwise this isn't testing what PM-3 describes (an unrelated field that
-    # happens to contain the child name, distinct from the real SubFlow ref slot).
     assert CHILD_PREFIXED_NAME not in description, (
         f"decoy description must not already contain the prefixed form "
         f"{CHILD_PREFIXED_NAME!r} -- that would make it indistinguishable from "
@@ -151,14 +191,14 @@ def test_fixture_decoy_description_contains_unrelated_child_name_substring() -> 
     )
 
 
-def test_loud_failure_names_the_missing_prefixed_template() -> None:
-    """Fast/loud (AC-X4): prove `_resolve_subflow_child` actually raises, with
-    the missing template's name in the message, when resolution fails --
-    exercised deterministically without needing to break the real install.
+@pytest.mark.skipif(shutil.which("praxia") is None, reason="praxia CLI not installed")
+def test_loud_failure_names_the_missing_prefixed_template(tmp_path: Path) -> None:
+    """Fast/loud (AC-X4): prove `_resolve_workflow_via_which` actually raises,
+    with the missing template's name in the message, when resolution fails.
     """
-    with tempfile.TemporaryDirectory() as empty_dir:
-        with pytest.raises(AssertionError, match=CHILD_PREFIXED_NAME):
-            _resolve_subflow_child(Path(empty_dir), CHILD_PREFIXED_NAME)
+    env = _isolated_env(tmp_path)
+    with pytest.raises(AssertionError, match=CHILD_PREFIXED_NAME):
+        _resolve_workflow_via_which(env, CHILD_PREFIXED_NAME)
 
 
 # ---------------------------------------------------------------------------
@@ -169,18 +209,11 @@ def test_loud_failure_names_the_missing_prefixed_template() -> None:
 @pytest.fixture(scope="module")
 def real_install(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     """Runs the REAL `praxia plugin install` CLI once against the fixture
-    plugin, into an isolated, disposable temp HOME. Never touches the real
-    `~/.praxia` on this machine (HOME is overridden for the subprocess only).
+    plugin, into an isolated, disposable temp HOME/PRAXIA_HOME. Never touches
+    the real `~/.praxia` on this machine.
     """
     tmp_home = tmp_path_factory.mktemp("t3_04_home")
-    env = {**os.environ, "HOME": str(tmp_home)}
-    # Pin PATH to PRAXIA_BIN's directory (or the first `praxia` on PATH) so a
-    # stale later PATH entry cannot win. Do not hardcode a machine-local path.
-    praxia_bin = os.environ.get("PRAXIA_BIN") or shutil.which("praxia")
-    if praxia_bin:
-        env["PATH"] = (
-            str(Path(praxia_bin).expanduser().resolve().parent) + os.pathsep + env.get("PATH", "")
-        )
+    env = _isolated_env(tmp_home)
     result = subprocess.run(
         ["praxia", "plugin", "install", str(FIXTURE_DIR)],
         env=env,
@@ -196,6 +229,7 @@ def real_install(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     plugins_toml_path = tmp_home / ".praxia/plugins.toml"
     return {
         "tmp_home": tmp_home,
+        "env": env,
         "workflows_dir": workflows_dir,
         "plugins_toml_path": plugins_toml_path,
     }
@@ -205,96 +239,90 @@ def real_install(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
 def test_child_resolves_via_post_install_prefixed_name(
     real_install: dict[str, Any],
 ) -> None:
+    env: dict[str, str] = real_install["env"]
     workflows_dir: Path = real_install["workflows_dir"]
-    child_path = _resolve_subflow_child(workflows_dir, CHILD_PREFIXED_NAME)
-    assert child_path.read_text(encoding="utf-8") == CHILD_SOURCE_PATH.read_text(
-        encoding="utf-8"
-    ), "installed child template must be byte-identical to its authored source"
+
+    # praxia 0.2.0 (D6/T5) reads registered plugin workflows in place; it must
+    # not copy workflow files into ~/.praxia/workflows/.
+    assert not (workflows_dir / f"{CHILD_PREFIXED_NAME}.yaml").exists()
+    assert not (workflows_dir / f"{PARENT_PREFIXED_NAME}.yaml").exists()
+
+    winner = _resolve_workflow_via_which(env, CHILD_PREFIXED_NAME)
+    assert winner["tier"] == "plugin", f"expected plugin tier, got {winner!r}"
+    assert Path(winner["origin"]).resolve() == CHILD_SOURCE_PATH.resolve()
+    assert winner["sha256"] == f"sha256:{_sha256_hex(CHILD_SOURCE_PATH)}"
+
+    dump = _dump_contracts(env, CHILD_PREFIXED_NAME)
+    assert dump["template"] == CHILD_PREFIXED_NAME
+    assert dump["node_count"] == 1
+    assert dump["contract_hash"] == _sha256_hex(CHILD_SOURCE_PATH)
 
 
 @pytest.mark.skipif(shutil.which("praxia") is None, reason="praxia CLI not installed")
-@pytest.mark.xfail(
-    reason=(
-        "blocked on upstream praxia bug #4582 (plugin install does not rewrite "
-        "bare sub_flow refs to prefixed name); tracked as xtrax debt #4583"
-    ),
-    strict=True,
-)
 def test_parent_dispatches_child_via_prefixed_subflow_ref(
     real_install: dict[str, Any],
 ) -> None:
-    """Success (AC-X4): "parent resolves + dispatches child." The installed
-    parent's sub_flow node is proven to reference an actually-resolvable
-    prefixed template -- i.e. is wired to dispatch it, per the real
-    FsTemplateRegistry tier-2 (`~/.praxia/workflows/<name>.yaml`) resolution
-    rule read directly from template_registry.rs.
+    """Success (AC-X4): parent resolves via the registered-plugin tier and its
+    sub_flow node is qualified at load time (`#5562` / `#4582`) to reference the
+    actually-resolvable prefixed child template.
     """
-    workflows_dir: Path = real_install["workflows_dir"]
-    parent_path = workflows_dir / f"{PARENT_PREFIXED_NAME}.yaml"
-    assert parent_path.is_file(), (
-        f"installed parent template {PARENT_PREFIXED_NAME!r} not found at {parent_path}"
-    )
+    env: dict[str, str] = real_install["env"]
 
-    yaml = pytest.importorskip("yaml")
-    parsed_parent = yaml.safe_load(parent_path.read_text(encoding="utf-8"))
-    sub_flow_node = _find_subflow_node(parsed_parent)
-    referenced_child_name = sub_flow_node["template"]
+    parent_winner = _resolve_workflow_via_which(env, PARENT_PREFIXED_NAME)
+    assert parent_winner["tier"] == "plugin", f"expected plugin tier, got {parent_winner!r}"
+    assert Path(parent_winner["origin"]).resolve() == PARENT_SOURCE_PATH.resolve()
 
-    # This is the actual dispatch proof: resolve the exact name the installed
-    # parent references, using the real tier-2 resolution rule. Fast/loud
-    # naming the missing prefixed template if it doesn't resolve.
-    _resolve_subflow_child(workflows_dir, referenced_child_name)
+    dump = _dump_contracts(env, PARENT_PREFIXED_NAME)
+    subflow_nodes = [n for n in dump["nodes"] if n.get("kind") == "subflow"]
+    assert len(subflow_nodes) == 1, f"expected 1 subflow node, got {dump['nodes']!r}"
+    referenced_child_name = subflow_nodes[0]["subflow_template"]
     assert referenced_child_name == CHILD_PREFIXED_NAME, (
-        f"installed parent's sub_flow node must reference {CHILD_PREFIXED_NAME!r}, "
+        f"loaded parent's sub_flow node must reference {CHILD_PREFIXED_NAME!r}, "
         f"got {referenced_child_name!r}"
     )
+
+    # Prove the exact resolved subflow_template name itself resolves via praxia.
+    child_winner = _resolve_workflow_via_which(env, referenced_child_name)
+    assert Path(child_winner["origin"]).resolve() == CHILD_SOURCE_PATH.resolve()
 
 
 @pytest.mark.skipif(shutil.which("praxia") is None, reason="praxia CLI not installed")
 def test_decoy_description_survives_export_unmodified(
     real_install: dict[str, Any],
 ) -> None:
-    """PM-3 regression guard, reused by AC-P4/T3-12: the unrelated prose
-    substring must be equal pre/post export. AC-P4 rewrites only the SubFlow
-    ``template:`` field on dest (the parent is no longer a byte-identical
-    copy); this assertion catches an over-broad rewrite that corrupts
-    non-ref fields.
+    """PM-3 regression guard: `praxia plugin install` leaves source YAML
+    untouched (no copied/mutated parent YAML in ~/.praxia/workflows/), and
+    load-time sibling qualification rewrites only the SubFlow `template:` slot
+    while preserving `contract_hash`.
     """
+    env: dict[str, str] = real_install["env"]
     workflows_dir: Path = real_install["workflows_dir"]
-    parent_path = workflows_dir / f"{PARENT_PREFIXED_NAME}.yaml"
-    installed_text = parent_path.read_text(encoding="utf-8")
-    source_text = PARENT_SOURCE_PATH.read_text(encoding="utf-8")
+
+    assert not (workflows_dir / f"{PARENT_PREFIXED_NAME}.yaml").exists()
 
     yaml = pytest.importorskip("yaml")
-    installed_description = yaml.safe_load(installed_text)["description"]
-    source_description = yaml.safe_load(source_text)["description"]
+    parsed_source = yaml.safe_load(PARENT_SOURCE_PATH.read_text(encoding="utf-8"))
+    source_description = parsed_source["description"]
+    assert DECOY_SUBSTRING in source_description
+    assert CHILD_PREFIXED_NAME not in source_description
+    assert _find_subflow_node(parsed_source)["template"] == CHILD_BARE_NAME
 
-    assert installed_description == source_description, (
-        "decoy description was modified by export -- expected description "
-        "equality (AC-P4 rewrites only the SubFlow template: field); if this "
-        "fires, the rewrite is over-broad and corrupting unrelated fields "
-        "(exactly the PM-3 failure mode)"
+    dump = _dump_contracts(env, PARENT_PREFIXED_NAME)
+    assert dump["contract_hash"] == _sha256_hex(PARENT_SOURCE_PATH), (
+        "load-time sub_flow qualification must preserve contract_hash without "
+        "mutating unrelated fields"
     )
-    assert DECOY_SUBSTRING in installed_description, (
-        f"decoy substring {DECOY_SUBSTRING!r} missing from installed description "
-        f"-- fixture regressed"
-    )
-    assert CHILD_PREFIXED_NAME not in installed_description, (
-        f"decoy description was over-rewritten to contain the prefixed form "
-        f"{CHILD_PREFIXED_NAME!r} -- this is exactly the PM-3 corruption failure "
-        f"mode (a naive substring rewrite touching an unrelated prose field)"
-    )
+    subflow_nodes = [n for n in dump["nodes"] if n.get("kind") == "subflow"]
+    assert subflow_nodes[0]["subflow_template"] == CHILD_PREFIXED_NAME
 
 
 @pytest.mark.skipif(shutil.which("praxia") is None, reason="praxia CLI not installed")
 def test_installed_plugins_toml_matches_realistic_schema(
     real_install: dict[str, Any],
 ) -> None:
-    """PM-5 gate: the plugins.toml schema fixtured here is grounded in praxia's
-    real source (registry.rs::PluginRegistryEntry, plugin_cli.rs's
-    read/write_registry_raw) and cross-checked against this machine's actual
-    ~/.praxia/plugins.toml. Fails loud -- never passes by echo -- if the
-    installed schema differs from what's fixtured below.
+    """PM-5 gate: asserts the real `praxia 0.2.0` plugins.toml schema
+    (registry.rs::PluginRegistryEntry, plugin_cli.rs::write_registry_raw,
+    writer.rs::export_plugin). Fails loud if the installed schema drifts.
     """
     plugins_toml_path: Path = real_install["plugins_toml_path"]
     assert plugins_toml_path.is_file(), f"missing {plugins_toml_path}"
@@ -313,10 +341,6 @@ def test_installed_plugins_toml_matches_realistic_schema(
     )
     entry = plugins[PLUGIN_NAME]
 
-    # PluginRegistryEntry's real field set (registry.rs): path, enabled, scope,
-    # hashes, exported_files. enabled/scope are Option<..> and absent-by-default
-    # on fresh install (never serialized when None by toml::Value::try_from),
-    # so a fresh install's on-disk entry is exactly {path, hashes, exported_files}.
     known_fields = {"path", "enabled", "scope", "hashes", "exported_files"}
     unexpected = set(entry.keys()) - known_fields
     assert not unexpected, (
@@ -334,6 +358,9 @@ def test_installed_plugins_toml_matches_realistic_schema(
 
     assert isinstance(entry["path"], str) and entry["path"], (
         f"[plugins.{PLUGIN_NAME}].path must be a non-empty string, got {entry['path']!r}"
+    )
+    assert Path(entry["path"]).resolve() == FIXTURE_DIR.resolve(), (
+        f"[plugins.{PLUGIN_NAME}].path must point to {FIXTURE_DIR.resolve()}, got {entry['path']!r}"
     )
 
     hashes = entry["hashes"]
@@ -354,16 +381,8 @@ def test_installed_plugins_toml_matches_realistic_schema(
         f"'_global' key, got {exported_files!r}"
     )
     exported_global = exported_files["_global"]
-    assert isinstance(exported_global, list) and len(exported_global) == 2, (
-        f"[plugins.{PLUGIN_NAME}.exported_files._global] must list exactly the "
-        f"2 fixture workflow exports (flow_parent + port_repair), got "
-        f"{exported_global!r}"
-    )
-    exported_basenames = {Path(p).name for p in exported_global}
-    assert exported_basenames == {
-        f"{PARENT_PREFIXED_NAME}.yaml",
-        f"{CHILD_PREFIXED_NAME}.yaml",
-    }, (
-        f"[plugins.{PLUGIN_NAME}.exported_files._global] basenames "
-        f"{exported_basenames} do not match the expected prefixed exports"
+    assert exported_global == [], (
+        f"[plugins.{PLUGIN_NAME}.exported_files._global] must be empty in praxia 0.2.0 "
+        f"(D6/T5: plugin workflows are resolved in place, not copied to ~/.praxia/workflows/), "
+        f"got {exported_global!r}"
     )

@@ -1,6 +1,5 @@
-"""#3644: SafeMap -> ChunkedMap. The old names were deprecated aliases for one release
-(0.4.0a11) and are removed (#5680). Name-based strategy matching still accepts the legacy
-"SafeMap" for consumers' own duck-typed classes (aminx debt #2371)."""
+"""#3644: SafeMap -> ChunkedMap. The old names and legacy "SafeMap" strategy name matching
+have been removed (#5680)."""
 
 from __future__ import annotations
 
@@ -81,14 +80,25 @@ def test_new_names_do_not_warn():
         from xtrax.tiling import ChunkedMapIterator  # noqa: F401
 
 
-def test_name_matching_accepts_a_consumers_duck_typed_safemap_class():
-    """aminx defines its own class named `SafeMap`; name-based matching must still
-    recognise it until aminx deprecates it (aminx debt #2371; xtrax #5680 step 4)."""
-    from xtrax._renamed import CHUNKED_MAP_NAMES
+def test_name_matching_drops_legacy_safemap_and_keeps_chunked_map():
+    """Legacy 'SafeMap' strategy name matching was dropped once aminx #2371 shipped (#5680)."""
+    import xtrax._renamed
+    from xtrax.export.composer import UnsupportedStrategyError, compose_single_axis
     from xtrax.stages.topology import _EXPORTABLE_STRATEGIES
 
-    assert "SafeMap" in CHUNKED_MAP_NAMES and "ChunkedMap" in CHUNKED_MAP_NAMES
-    assert {"SafeMap", "ChunkedMap"} <= set(_EXPORTABLE_STRATEGIES)
+    assert not hasattr(xtrax._renamed, "CHUNKED_MAP_NAMES")
+    assert "SafeMap" not in _EXPORTABLE_STRATEGIES
+    assert "ChunkedMap" in _EXPORTABLE_STRATEGIES
+
+    class SafeMap:
+        batch_size = 2
+
+    class _Decision:
+        def __init__(self, strategy: object) -> None:
+            self.strategy = strategy
+
+    with pytest.raises(UnsupportedStrategyError, match="'SafeMap'"):
+        compose_single_axis(lambda x: x, _Decision(SafeMap()))
 
 
 def test_chunked_map_behaves_like_the_old_function():

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -21,20 +23,32 @@ ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = ROOT / "distribution" / "coverage_hygiene.toml"
 
 
+def _git_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env.pop("GIT_CONFIG_PARAMETERS", None)
+    env.pop("GIT_CONFIG_COUNT", None)
+    return env
+
+
+def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
+        cwd=repo_root,
+        env=_git_env(),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
 def _init_git_repo(repo_root: Path) -> None:
-    subprocess.run(["git", "init"], cwd=repo_root, check=True, capture_output=True)
-    subprocess.run(
-        ["git", "config", "user.email", "test@example.com"],
-        cwd=repo_root,
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        ["git", "config", "user.name", "Test User"],
-        cwd=repo_root,
-        check=True,
-        capture_output=True,
-    )
+    _git(repo_root, "init")
+    _git(repo_root, "config", "user.email", "test@example.com")
+    _git(repo_root, "config", "user.name", "Test User")
+    _git(repo_root, "config", "commit.gpgsign", "false")
+    _git(repo_root, "config", "tag.gpgsign", "false")
 
 
 def _write_config(repo_root: Path) -> Path:
@@ -123,13 +137,8 @@ def test_audit_coverage_hygiene_passes_clean_tmp_repo(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     (tmp_path / "README.md").write_text("# ok\n", encoding="utf-8")
-    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
-    subprocess.run(
-        ["git", "commit", "-m", "init"],
-        cwd=tmp_path,
-        check=True,
-        capture_output=True,
-    )
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "init")
 
     config_path = _write_config(tmp_path)
     passed, failures = audit_coverage_hygiene(
@@ -149,24 +158,9 @@ def test_audit_coverage_hygiene_fails_on_tracked_coverage_artifact(
         encoding="utf-8",
     )
     (tmp_path / ".coverage").write_text("stale\n", encoding="utf-8")
-    subprocess.run(
-        ["git", "add", ".gitignore"],
-        cwd=tmp_path,
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        ["git", "add", "-f", ".coverage"],
-        cwd=tmp_path,
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        ["git", "commit", "-m", "bad coverage"],
-        cwd=tmp_path,
-        check=True,
-        capture_output=True,
-    )
+    _git(tmp_path, "add", ".gitignore")
+    _git(tmp_path, "add", "-f", ".coverage")
+    _git(tmp_path, "commit", "-m", "bad coverage")
 
     config_path = _write_config(tmp_path)
     passed, failures = audit_coverage_hygiene(
@@ -183,13 +177,8 @@ def test_audit_coverage_hygiene_fails_on_missing_gitignore_pattern(
     _init_git_repo(tmp_path)
     (tmp_path / ".gitignore").write_text(".coverage\n", encoding="utf-8")
     (tmp_path / "README.md").write_text("# ok\n", encoding="utf-8")
-    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
-    subprocess.run(
-        ["git", "commit", "-m", "init"],
-        cwd=tmp_path,
-        check=True,
-        capture_output=True,
-    )
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "init")
 
     config_path = _write_config(tmp_path)
     passed, failures = audit_coverage_hygiene(
@@ -201,9 +190,28 @@ def test_audit_coverage_hygiene_fails_on_missing_gitignore_pattern(
     assert any("missing required coverage pattern: '.coverage_html/'" in item for item in failures)
 
 
+def test_init_git_repo_ignores_global_gpg_signing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    global_cfg = tmp_path / "global.gitconfig"
+    global_cfg.write_text(
+        "[commit]\n\tgpgsign = true\n[tag]\n\tgpgsign = true\n[gpg]\n\tformat = ssh\n"
+        "[user]\n\tsigningkey = /nonexistent/signing_key.pub\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_cfg))
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'commit.gpgsign=true' 'tag.gpgsign=true'")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "README.md").write_text("# ok\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+
+
 def test_script_subprocess_on_repo_exits_zero() -> None:
     result = subprocess.run(
-        ["uv", "run", "python", "scripts/audit_coverage_hygiene.py"],
+        [sys.executable, "scripts/audit_coverage_hygiene.py"],
         cwd=ROOT,
         capture_output=True,
         text=True,
