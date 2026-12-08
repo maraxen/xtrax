@@ -6,6 +6,7 @@ Uses real JAX tracing and StableHLO lowering (no mocks for JAX lowering or hashi
 from __future__ import annotations
 
 import dataclasses
+import functools
 import importlib.metadata
 import json
 import subprocess
@@ -22,6 +23,7 @@ from jax.experimental import io_callback
 
 from xtrax.telemetry.ir import (
     CodeKey,
+    _current_scope,
     canonicalise_stablehlo,
     code_key,
     code_key_provider,
@@ -457,3 +459,272 @@ def test_telemetry_ir_import_does_not_pull_bathos_or_jax_at_import_time() -> Non
         env=env,
     )
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_code_key_provider_and_scope_do_not_import_jax_when_absent_subprocess() -> None:
+    """NC8 (Spec §3.15.3 / f9bd6541 P0 #2): pure PyTorch/NumPy workers stay JAX-free."""
+    script = """
+import json
+import sys
+import numpy as np
+from xtrax.telemetry.ir import _current_scope, code_key_provider
+
+assert "jax" not in sys.modules
+assert "jaxlib" not in sys.modules
+
+# 1. Pure NumPy / Python callable with bathos stdlib shape descriptor.
+def np_fn(x):
+    return np.tanh(x)
+
+res_desc = code_key_provider(
+    np_fn, {"args": [{"shape": [4], "dtype": "float32"}], "kwargs": {}}
+)
+assert "jax" not in sys.modules, "code_key_provider imported jax on descriptor path"
+assert "jaxlib" not in sys.modules
+assert res_desc["status"] == "not_applicable"
+assert res_desc["key"] is None
+assert res_desc["graph_key"] is None
+assert res_desc["implementation_sha256"] is None
+assert res_desc["scope"] == {}
+json.dumps(res_desc)
+
+# 2. Pure NumPy callable with live NumPy array.
+res_live = code_key_provider(np_fn, (np.zeros(4, dtype=np.float32),))
+assert "jax" not in sys.modules, "code_key_provider imported jax on live numpy path"
+assert "jaxlib" not in sys.modules
+assert res_live["status"] == "not_applicable"
+assert res_live["scope"] == {}
+
+# 3. Failing non-JAX callable when jax is not imported.
+def failing_fn(_x):
+    raise RuntimeError("pure worker error")
+
+res_fail = code_key_provider(failing_fn, (object(),))
+assert "jax" not in sys.modules, "code_key_provider imported jax on failure path"
+assert "jaxlib" not in sys.modules
+assert res_fail["status"] == "not_applicable"
+assert res_fail["scope"] == {}
+
+# 4. _current_scope() directly when jax is absent from sys.modules.
+assert _current_scope() == {}
+assert "jax" not in sys.modules
+assert "jaxlib" not in sys.modules
+"""
+    env = {"PYTHONPATH": str(ROOT / "src")}
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_code_key_provider_and_scope_skip_jax_devices_when_jax_absent_or_torch_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    def _forbidden_devices() -> list[object]:
+        calls.append("devices")
+        raise AssertionError("jax.devices() must not be called")
+
+    def _forbidden_backend() -> str:
+        calls.append("default_backend")
+        raise AssertionError("jax.default_backend() must not be called")
+
+    monkeypatch.setattr(jax, "devices", _forbidden_devices)
+    monkeypatch.setattr(jax, "default_backend", _forbidden_backend)
+
+    # 1. Torch-style descriptor and torch-module callable even when jax is already imported.
+    FakeTorchModule = type(
+        "FakeTorchModule",
+        (),
+        {"__module__": "torch.nn.modules.linear", "__call__": lambda self, x: x},
+    )
+    res_torch_mod = code_key_provider(
+        FakeTorchModule(), {"args": [{"shape": [4], "dtype": "float32"}], "kwargs": {}}
+    )
+    assert res_torch_mod["status"] == "not_applicable"
+    assert res_torch_mod["scope"] == {}
+    assert calls == []
+
+    res_torch_dtype = code_key_provider(
+        lambda x: x, {"args": [{"shape": [4], "dtype": "torch.float32"}], "kwargs": {}}
+    )
+    assert res_torch_dtype["status"] == "not_applicable"
+    assert res_torch_dtype["scope"] == {}
+    assert calls == []
+
+    # 2. When jax is absent from sys.modules, _current_scope() and code_key_provider stay inert.
+    monkeypatch.delitem(sys.modules, "jax", raising=False)
+    assert _current_scope() == {}
+    res_no_jax = code_key_provider(lambda x: x + 1, (np.zeros(4, dtype=np.float32),))
+    assert res_no_jax["status"] == "not_applicable"
+    assert res_no_jax["scope"] == {}
+    assert "jax" not in sys.modules
+    assert calls == []
+
+
+def test_code_key_preserves_full_scope_when_jax_runs() -> None:
+    key = code_key(_f_base, (_X, _W))
+    assert set(key.scope) == {"jax_version", "jaxlib_version", "backend", "device_kind"}
+    assert key.scope["jax_version"] == jax.__version__
+
+    payload = code_key_provider(_f_base, (_X, _W))
+    assert payload["status"] == "complete"
+    assert set(payload["scope"]) == {"jax_version", "jaxlib_version", "backend", "device_kind"}
+
+
+def test_code_key_provider_detects_wrapped_bound_and_mixed_torch_targets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    def _forbidden_devices() -> list[object]:
+        calls.append("devices")
+        raise AssertionError("jax.devices() must not be called")
+
+    def _forbidden_backend() -> str:
+        calls.append("default_backend")
+        raise AssertionError("jax.default_backend() must not be called")
+
+    monkeypatch.setattr(jax, "devices", _forbidden_devices)
+    monkeypatch.setattr(jax, "default_backend", _forbidden_backend)
+
+    FakeTorchModule = type(
+        "FakeTorchModule",
+        (),
+        {
+            "__module__": "torch.nn.modules.linear",
+            "forward": lambda self, x: x,
+            "__call__": lambda self, x: x,
+        },
+    )
+    FakeTorchTensor = type("FakeTorchTensor", (), {"__module__": "torch"})
+
+    class _Wrapper:
+        def __init__(self, inner: object) -> None:
+            self.__wrapped__ = inner
+
+        def __call__(self, x: object) -> object:
+            return x
+
+        def invoke(self, x: object) -> object:
+            return x
+
+    class _BuiltinLikeMethod:
+        __module__ = None
+
+        def __init__(self, self_obj: object) -> None:
+            self.__self__ = self_obj
+
+        def __call__(self, x: object) -> object:
+            return x
+
+    torch_mod = FakeTorchModule()
+    torch_tensor = FakeTorchTensor()
+    plain_shapes = {"args": [{"shape": [4], "dtype": "float32"}], "kwargs": {}}
+
+    # (a) functools.partial(Wrapper(torch_fn)), __wrapped__, bound methods, builtin-like __self__
+    targets = [
+        functools.partial(_Wrapper(torch_mod)),
+        _Wrapper(_Wrapper(torch_mod.forward)),
+        torch_mod.forward,
+        _Wrapper(torch_mod).invoke,
+        _BuiltinLikeMethod(torch_tensor),
+    ]
+    for target in targets:
+        res = code_key_provider(target, plain_shapes)
+        assert res["status"] == "not_applicable", f"expected not_applicable for {target!r}"
+        assert res["scope"] == {}
+
+    # Cycle in __wrapped__ must terminate cleanly without hitting RecursionError.
+    w1 = _Wrapper(None)
+    w2 = _Wrapper(w1)
+    w1.__wrapped__ = w2
+    assert calls == []
+
+    # (b) Mixed descriptors: float32 alongside torch.float32 in args and kwargs.
+    mixed_args = {
+        "args": [
+            {"shape": [4], "dtype": "float32"},
+            {"shape": [4], "dtype": "torch.float32"},
+        ],
+        "kwargs": {},
+    }
+    res_mixed_args = code_key_provider(lambda x, y: x, mixed_args)
+    assert res_mixed_args["status"] == "not_applicable"
+    assert res_mixed_args["scope"] == {}
+
+    mixed_kwargs = {
+        "args": [{"shape": [4], "dtype": "float32"}],
+        "kwargs": {"weight": {"shape": [4], "dtype": "torch.float32"}},
+    }
+    res_mixed_kwargs = code_key_provider(lambda x, weight: x, mixed_kwargs)
+    assert res_mixed_kwargs["status"] == "not_applicable"
+    assert res_mixed_kwargs["scope"] == {}
+    assert calls == []
+
+    monkeypatch.undo()
+    res_cycle = code_key_provider(w1, (object(),))
+    assert res_cycle["status"] == "failed"
+
+
+def test_current_scope_and_provider_do_not_initialize_uninitialized_jax_backend_subprocess() -> (
+    None
+):
+    """P0 #1: jax in sys.modules with uninitialized backends stays uninitialized & never crashes."""
+    script = """
+import os
+import sys
+import jax
+from xtrax.telemetry.ir import _current_scope, code_key_provider
+
+xb = sys.modules["jax._src.xla_bridge"]
+assert xb.backends_are_initialized() is False
+
+# 1. _current_scope() must not initialize backends even under JAX_PLATFORMS=cuda (no CUDA).
+scope = _current_scope()
+assert xb.backends_are_initialized() is False, "backend was initialized by _current_scope()"
+assert scope["jax_version"] == jax.__version__
+assert scope["backend"] == "uninitialized"
+assert scope["device_kind"] == "uninitialized"
+
+# 2. Failing code_key_provider() must return status='failed' without initializing or raising.
+def failing_fn(_x):
+    raise RuntimeError("boom before lower")
+
+res = code_key_provider(failing_fn, (object(),))
+assert xb.backends_are_initialized() is False, "backend initialized on failing provider"
+assert res["status"] == "failed"
+assert "boom before lower" in res["reason"]
+assert res["scope"]["backend"] == "uninitialized"
+
+# 3. Even if default_backend() raises when backends appear initialized,
+# _current_scope() must catch it and never raise.
+xb.backends_are_initialized = lambda: True
+res_broken_backend = code_key_provider(
+    lambda x: jax.numpy.tanh(x),
+    {"args": [{"shape": [4], "dtype": "float32"}], "kwargs": {}},
+)
+assert res_broken_backend["status"] == "failed"
+assert res_broken_backend["scope"] == {}
+"""
+    env = {"PYTHONPATH": str(ROOT / "src"), "JAX_PLATFORMS": "cuda"}
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_current_scope_does_not_import_jaxlib_when_missing_from_sys_modules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delitem(sys.modules, "jaxlib", raising=False)
+    scope = _current_scope()
+    assert "jaxlib" not in sys.modules
+    assert scope.get("jaxlib_version") == "unknown"

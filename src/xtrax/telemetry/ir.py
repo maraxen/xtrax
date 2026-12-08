@@ -26,10 +26,12 @@ could not serialise it -- but the gap is recorded as an ``IRRef`` with
 ``mode="skipped"`` and a reason, never omitted.
 """
 
+import functools
 import hashlib
 import json
 import os
 import re
+import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -484,22 +486,46 @@ def _analyze_jaxpr(closed_jaxpr: Any) -> "tuple[str, tuple[dict[str, str | None]
     return hasher.hexdigest(), tuple(externals)
 
 
-def _current_scope() -> "dict[str, str]":
-    import jax
-    import jaxlib
+def _jax_backends_initialized() -> bool:
+    """Return True if JAX backends are initialized, or when xla_bridge is absent."""
+    xla_bridge = sys.modules.get("jax._src.xla_bridge")
+    if xla_bridge is None:
+        return True
+    init_fn = getattr(xla_bridge, "backends_are_initialized", None)
+    if callable(init_fn):
+        return bool(init_fn())
+    return bool(getattr(xla_bridge, "_backends", None))
 
-    backend = jax.default_backend()
+
+def _current_scope() -> "dict[str, str]":
+    jax_mod = sys.modules.get("jax")
+    if jax_mod is None:
+        return {}
     try:
-        devices = jax.devices()
-        device_kind = str(devices[0].device_kind) if devices else str(backend)
-    except Exception:  # noqa: BLE001 - fallback when backend init has no devices
-        device_kind = str(backend)
-    return {
-        "jax_version": str(jax.__version__),
-        "jaxlib_version": str(jaxlib.__version__),
-        "backend": str(backend),
-        "device_kind": device_kind,
-    }
+        jax_version = str(jax_mod.__version__)
+        jaxlib_mod = sys.modules.get("jaxlib")
+        jaxlib_version = str(jaxlib_mod.__version__) if jaxlib_mod is not None else "unknown"
+        if not _jax_backends_initialized():
+            return {
+                "jax_version": jax_version,
+                "jaxlib_version": jaxlib_version,
+                "backend": "uninitialized",
+                "device_kind": "uninitialized",
+            }
+        backend = str(jax_mod.default_backend())
+        try:
+            devices = jax_mod.devices()
+            device_kind = str(devices[0].device_kind) if devices else backend
+        except Exception:  # noqa: BLE001 - fallback when backend init has no devices
+            device_kind = backend
+        return {
+            "jax_version": jax_version,
+            "jaxlib_version": jaxlib_version,
+            "backend": backend,
+            "device_kind": device_kind,
+        }
+    except Exception:  # noqa: BLE001 - scope capture must never raise
+        return {}
 
 
 def _wrap_vjp(fn: Any, args: "tuple[Any, ...]") -> "tuple[Any, tuple[Any, ...]]":  # noqa: ANN401
@@ -685,6 +711,92 @@ def _hydrate_bathos_shapes(entrypoint: Any, shapes: Any) -> "tuple[Any, Any]":  
     return entrypoint, shapes
 
 
+def _has_torch_origin(obj: Any) -> bool:  # noqa: ANN401
+    obj_mod = getattr(obj, "__module__", None)
+    if isinstance(obj_mod, str) and obj_mod.split(".")[0] == "torch":
+        return True
+    type_mod = getattr(type(obj), "__module__", None)
+    return isinstance(type_mod, str) and type_mod.split(".")[0] == "torch"
+
+
+_MAX_UNWRAP_STEPS = 64
+
+
+def _is_non_jax_torch_target(entrypoint: Any, shapes: Any) -> bool:  # noqa: ANN401
+    target_stack: list[Any] = [entrypoint]
+    seen_targets: set[int] = set()
+    steps = 0
+    while target_stack and steps < _MAX_UNWRAP_STEPS:
+        target = target_stack.pop()
+        if target is None:
+            continue
+        target_id = id(target)
+        if target_id in seen_targets:
+            continue
+        seen_targets.add(target_id)
+        steps += 1
+
+        if _has_torch_origin(target):
+            return True
+
+        if isinstance(target, functools.partial):
+            if any(_has_torch_origin(v) for v in target.args) or any(
+                _has_torch_origin(v) for v in target.keywords.values()
+            ):
+                return True
+            target_stack.append(target.func)
+
+        for attr in ("__self__", "__func__", "__wrapped__"):
+            inner = getattr(target, attr, None)
+            if inner is not None and inner is not target:
+                target_stack.append(inner)
+
+    stack: list[Any] = [shapes]
+    seen_nodes: set[int] = set()
+    while stack:
+        node = stack.pop()
+        if _has_torch_origin(node):
+            return True
+        if isinstance(node, (Mapping, list, tuple)):
+            node_id = id(node)
+            if node_id in seen_nodes:
+                continue
+            seen_nodes.add(node_id)
+            if isinstance(node, Mapping):
+                if (
+                    set(node.keys()) == {"shape", "dtype"}
+                    and isinstance(node["dtype"], str)
+                    and node["dtype"].startswith("torch.")
+                ):
+                    return True
+                stack.extend(node.values())
+            else:
+                stack.extend(node)
+    return False
+
+
+def _provider_empty_payload(
+    *,
+    status: str,
+    reason: str,
+    scope: "dict[str, str]",
+    include_vjp: bool,
+) -> "dict[str, Any]":
+    return {
+        "status": status,
+        "reason": reason,
+        "key": None,
+        "graph_key": None,
+        "implementation_sha256": None,
+        "stablehlo_digest": None,
+        "constants_digest": None,
+        "external_bodies": [],
+        "render_path": None,
+        "scope": scope,
+        "include_vjp": bool(include_vjp),
+    }
+
+
 def code_key_provider(
     entrypoint: Any,  # noqa: ANN401
     shapes: Any = (),  # noqa: ANN401
@@ -692,20 +804,27 @@ def code_key_provider(
     include_vjp: bool = False,
 ) -> "dict[str, Any]":
     """Entry-point provider for ``bathos.code_key`` returning plain serialisable data."""
+    if sys.modules.get("jax") is None:
+        return _provider_empty_payload(
+            status="not_applicable",
+            reason="jax_not_imported",
+            scope={},
+            include_vjp=include_vjp,
+        )
+    if _is_non_jax_torch_target(entrypoint, shapes):
+        return _provider_empty_payload(
+            status="not_applicable",
+            reason="non_jax_target",
+            scope={},
+            include_vjp=include_vjp,
+        )
     try:
         resolved_entry, resolved_shapes = _hydrate_bathos_shapes(entrypoint, shapes)
         return code_key(resolved_entry, resolved_shapes, include_vjp=include_vjp).to_dict()
     except Exception as exc:  # noqa: BLE001 - provider degrades to structured dict
-        return {
-            "status": "failed",
-            "reason": f"{type(exc).__name__}: {exc}",
-            "key": None,
-            "graph_key": None,
-            "implementation_sha256": None,
-            "stablehlo_digest": None,
-            "constants_digest": None,
-            "external_bodies": [],
-            "render_path": None,
-            "scope": _current_scope(),
-            "include_vjp": bool(include_vjp),
-        }
+        return _provider_empty_payload(
+            status="failed",
+            reason=f"{type(exc).__name__}: {exc}",
+            scope=_current_scope(),
+            include_vjp=include_vjp,
+        )
