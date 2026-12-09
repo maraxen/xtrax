@@ -325,9 +325,9 @@ jobs:
           OMP_NUM_THREADS: "4"
         run: |
           case "${{ matrix.shard }}" in
-            0) targets=(tests/training tests/checkpoint tests/scripts/test_check_dependency_floors.py) ;;
-            1) targets=(tests/inference tests/stages tests/transforms tests/distributed) ;;
-            2) targets=(tests/tiling tests/engine tests/run tests/telemetry tests/data tests/cli) ;;
+            0) targets=(tests/run tests/checkpoint) ;;
+            1) targets=(tests/cli tests/inference tests/stages tests/data tests/distributed tests/scripts/test_check_dependency_floors.py) ;;
+            2) targets=(tests/training tests/telemetry tests/tiling tests/engine tests/transforms) ;;
             *) echo "::error::Unknown dependency-floors shard: ${{ matrix.shard }}"; exit 1 ;;
           esac
           set +e
