@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- new entries: add a file under changelog.d/ -->
 
+## [0.4.1b14] - 2026-12-08
+
+### Added
+
+- Added host-side bitwise-parity oracle helpers (`verify_shared_draw_widening`, `decompose_precision_floor`, `PrecisionFloorResult`, `SharedDrawWideningError`, `evaluate_mutant_control`, `evaluate_mutant_suite`, `MutantOutcome`, `MutantHarnessReport`, `MutantStatus`) in `xtrax.testing.parity_oracle` / `xtrax.testing` and updated the `xtrax-activation-parity` skill for `xtrax.bathos_adapters`, `bathos.parity` sealed dumps, precision-floor decomposition, and fail-closed mutant controls (`#3271`).
+- Added companion trace attribution provenance APIs (`ScopeAttribution`, `scope_map_with_provenance`, `parse_scopes_with_provenance`, `summarize_attribution_provenance`) in `xtrax.profiling.trace` surfacing `direct_op_name`, `computation_majority_vote`, and `brace_scan_fallback` paths while preserving `scope_map_from_hlo_text`, `parse_scopes`, and `ProbeRecord.attribution_method` unchanged (#5177).
+- Added concrete-array `weak_type`, `MemoPolicy(execute_screened=True)`, and `jax.make_jaxpr` `lax.add` digest-collision verification tests in `tests/inference/test_memo.py` (#5176).
+- Add `xtrax.profiling.split_probe` (`PieceSpec`, `HardwareFloor`, `SplitProbeConfig`, `PieceTiming`, `SplitProbeReport`, `measure_copy_bandwidth_bps`, `measure_gemm_flops_per_sec`, `measure_piece_split`, `emit_split_probe_record`) with in-process roofline floors, explicit-cotangent VJP instrumentation defaulting to `"materialized_out_vjp"`, fail-closed `[0.7, 2.0]` reconciliation and `>= 1.6` doubled-work gates, and `ProbeRecord` emission (#6109).
+- Add `xtrax.profiling.heartbeat` (`PhaseHeartbeat`) for out-of-band `flush()` + `os.fsync()` JSONL phase tracking outside timed loops (#6109).
+- Added `xtrax.bathos_adapters` (`capture`, `rng_streams`, `g24`, `evidence`, and `_bathos_bridge`) providing `Sink`-based JAX C-NP stage capture, traced-cursor `StreamInjectorProtocol` across `jax.jit`/`lax.scan`, recursive jaxpr + Python/NumPy C-RNG0 monitoring, `io_callback` G24 path-taken + `WP46` `code_key_provider` witnesses, and `bathos` `cell_evidence.v1` integration (WP08).
+
+### Changed
+
+- Added `--worktree <path>` to `scripts/release_branch.py` (`ReleaseBranchResult.worktree`, `just release-branch`) to cut and optionally bump `chore/release-<version>` in a clean git worktree while leaving dirty tracked primary checkouts untouched (#3916).
+- Added `just install-plugin-all` in `Justfile` to update Claude Code (`--prune-shadowed`), Antigravity, and Cursor plugin exports/symlinks together while preserving `just install-plugin` (#3919).
+- **Consumer-visible (`#5031`)**: `ZarrStagingSink` now records the exact list of sink-stamped flat provenance attrs on root and drained key groups under `xtrax.provenance_keys` (while preserving all flat root/group provenance attrs for backward compatibility), and `zarr_content_digest` / `update_zarr_node_digest` exclude only `xtrax.*` and `xtrax.provenance_keys`-listed keys by default so hand-built stores keep domain attrs named `run_id`, `git_sha`, `git_branch`, `git_dirty`, or `created_at` in the default digest (legacy pre-`0.4.1b14` sink stores without `xtrax.provenance_keys` include flat provenance attrs under `include_provenance=False`).
+- Removed legacy `"SafeMap"` from name-based strategy matching (`CHUNKED_MAP_NAMES` in `xtrax._renamed`, `xtrax.export.composer`, and `xtrax.stages.topology._EXPORTABLE_STRATEGIES`) after `aminx #2371` shipped (#5680).
+- Aligned `tests/composition/test_plugin_subflow_integration.py` with `praxia 0.2.0` in-place plugin workflow resolution and load-time `sub_flow` qualification (#4583).
+- Delegate `xtrax.profiling.claims` and `xtrax.profiling.record` (`ProbeRecord`) to `cisternal_core.probe` when importable, rename the `controller` extra to `bathos`, and forbid `bathos` across core `xtrax` packages via `import-linter` (WP27).
+
 ## [0.4.1b13] - 2026-12-08
 
 ### Added
