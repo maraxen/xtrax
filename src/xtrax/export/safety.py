@@ -18,32 +18,28 @@ Blockers cover the rules this module owns:
   silently produces different index results on ties, invisible to a
   float-tolerance parity check because the divergence lives entirely in
   integer indices.
-- ``"random-permutation"``: ``jax.random.permutation``, which lowers to a
-  nested ``_shuffle`` jit. IREE can compile it and still return a valid but
-  wrong permutation; float parity then passes because the divergence lives
-  entirely in integer indices. Unlike ``"unlegalizable-op"``, this rule is
-  suppressible via ``acknowledged``. It is **necessary but not sufficient**:
-  the defect is really the split-derived key, and a large enough program
-  diverges on ``jnp.argsort(jax.random.bits(k1, ...))`` too, so a clean run of
-  this rule does not certify a model's randomness. See its detail string.
-- ``"unbatched-threefry-key"``: threefry driven by a key that arrives as a
-  runtime input with at most one lane. Unlike the rules above this is not a
-  wrong answer but a hard abort at invocation -- IREE's HAL rejects the
-  command buffer with a bogus 2**39-ish length. A constant key is exempt and
-  two or more lanes are exempt, so the rule tests input provenance, not the
-  primitive alone. Suppressible, though suppressing it only passes the gate
-  and does not make the artifact runnable.
+- ``"single-lane-batched-rng"``: ``random_bits`` or ``random_split`` (including
+  ``jax.random.normal`` / ``jax.random.uniform``) on a non-scalar, single-lane
+  threefry key array (``len(key.shape) >= 1`` and ``math.prod(key.shape) == 1``,
+  e.g. ``key<fry>[1]`` from a size-1 ``vmap``) with a draw/split shape of rank
+  >= 2 under ``jax_threefry_partitionable=True``. Crashes ``iree-compile`` in
+  ``BubbleUpExpandShapesPass`` on every IREE target; unsuppressible because
+  acknowledging it only moves the identical compile failure into
+  ``compile_for_target``.
 - ``"onnx-in-graph-rng"``: a JAX random-number primitive in a program bound for
   the ``onnx`` target. jax2onnx lowers ``jax.random`` draws to ONNX's own
   attribute-seeded ``RandomUniform``-family ops rather than threefry, so the
   artifact cannot reproduce JAX's key-determined bits; ``random_split`` has no
   converter at all. Unsuppressible: no acknowledgement makes the draws JAX's.
 
-The four ``"unlegalizable-op"``/``"sort-stability"``/``"random-permutation"``/
-``"unbatched-threefry-key"`` rules were each measured on IREE and apply only to
-IREE-backend targets. On the ``onnx`` target the same constructs were measured
-exact (``lax.top_k``, stable sort/argsort; 260930 spike), so applying IREE's
-rules there would refuse correct programs.
+The three ``"unlegalizable-op"``/``"sort-stability"``/``"single-lane-batched-rng"``
+rules were each measured on IREE and apply only to IREE-backend targets. (Two
+earlier IREE 3.11 rules -- ``"random-permutation"`` for ``iree-org/iree#24927``
+and ``"unbatched-threefry-key"`` for ``iree-org/iree#24929`` -- were retired when
+the floor moved to ``iree-base-compiler>=3.14``.) On the ``onnx`` target
+``lax.top_k`` and stable sort/argsort were measured exact (260930 spike), and
+``single-lane-batched-rng`` is an IREE compiler lowering defect, so applying
+IREE's rules there would refuse correct programs.
 
 They are collected rather than raised one at a time so a caller fixing a model
 sees every offending leaf/op at once.
@@ -55,7 +51,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from xtrax.export.targets import Backend, Target
-from xtrax.profiling.jaxpr import iter_jaxpr_eqns, sub_jaxprs
+from xtrax.profiling.jaxpr import iter_jaxpr_eqns
 from xtrax.stages.boundaries import AxisBoundary
 from xtrax.stages.topology import AxisDecisionLike, validate_plan_topology
 
@@ -271,15 +267,17 @@ def _dtype_blockers(
 
 _UNLEGALIZABLE_OP_RULE = "unlegalizable-op"
 _SORT_STABILITY_RULE = "sort-stability"
-_RANDOM_PERMUTATION_RULE = "random-permutation"
-_UNBATCHED_THREEFRY_RULE = "unbatched-threefry-key"
+_SINGLE_LANE_BATCHED_RNG_RULE = "single-lane-batched-rng"
 _ONNX_RNG_RULE = "onnx-in-graph-rng"
 
-#: Rules a caller cannot suppress via ``acknowledged``. Unlegalizable ops,
-#: because acknowledging one does not make it compile -- it only moves the
-#: identical failure later, into ``compile_for_target``. In-graph RNG on the
-#: onnx target, because no acknowledgement makes ONNX's RNG produce JAX's draws.
-_UNSUPPRESSIBLE_RULES = frozenset({_UNLEGALIZABLE_OP_RULE, _ONNX_RNG_RULE})
+#: Rules a caller cannot suppress via ``acknowledged``. Unlegalizable ops and
+#: single-lane batched threefry draws/splits cannot compile at all -- acknowledging
+#: them only moves the identical failure later, into ``compile_for_target``.
+#: In-graph RNG on the onnx target fails because no acknowledgement makes ONNX's
+#: RNG produce JAX's draws.
+_UNSUPPRESSIBLE_RULES = frozenset(
+    {_UNLEGALIZABLE_OP_RULE, _SINGLE_LANE_BATCHED_RNG_RULE, _ONNX_RNG_RULE}
+)
 
 #: JAX primitives that draw, derive, or seed random bits. Key wrapping alone
 #: (``random_wrap``/``random_unwrap``) moves no bits and is not listed.
@@ -326,119 +324,52 @@ _SORT_STABILITY_DETAIL = (
     "lexicographically on (-x, index) rather than sorting x alone."
 )
 
-_RANDOM_PERMUTATION_DETAIL = (
-    "jax.random.permutation lowers to a nested _shuffle jit that IREE "
-    "miscompiles when the permutation key is a split half and the sibling "
-    "half is also consumed. The artifact returns a valid but wrong "
-    "permutation; nothing crashes, and a float-tolerance parity check "
-    "reports max_abs_diff 0.0 because the divergence is carried entirely "
-    "by integer indices. Measured 260911 on iree-base-compiler 3.11: 248 of "
-    "256 positions differ, byte-identical across two --iree-llvmcpu-target-cpu "
-    "values, so it is a lowering defect rather than float reassociation. "
-    "THIS RULE IS NECESSARY BUT NOT SUFFICIENT. permutation is the most "
-    "sensitive construct -- it diverges even in a tiny program -- but the "
-    "underlying defect is the SPLIT-DERIVED KEY, not the permutation. In a "
-    "large program jnp.argsort(jax.random.bits(k1, ...)) on a split half "
-    "diverges too, while the same spelling on the RAW, unsplit key is exact. "
-    "So swapping the construct is not a fix on its own; only an unsplit key "
-    "was measured exact end to end. Do not read a clean run of this gate as "
-    "'this model's randomness is safe to export'. This rule is suppressible "
-    "via acknowledged=frozenset({'random-permutation'}) if an informed caller "
-    "accepts the risk."
-)
-
-_UNBATCHED_THREEFRY_DETAIL = (
-    "This program runs threefry on a key that arrives as a RUNTIME INPUT and "
-    "is un-batched (a scalar key<fry>[] or a single-lane key<fry>[1]). IREE "
-    "does not miscompile this -- it aborts at INVOCATION, before returning "
-    "anything, with a HAL command-buffer validation failure: "
-    "OUT_OF_RANGE, length=549755813960 against a 192-byte binding. The bogus "
-    "length is 2**39 plus a small offset that tracks the shape (2**39+200 for "
-    "a bare key, 2**39+224 for a one-lane vmap), so bit 39 is set spuriously "
-    "-- a width or sign confusion in a buffer-size computation rather than a "
-    "genuine overflow. "
-    "Measured 260913 on iree-base-compiler 3.11. The boundary is the LANE "
-    "COUNT, not the rank of the key input and not vmap-vs-not: an un-batched "
-    "draw fails from a (2,), a (1,2) and a (4,2) key input alike, a one-lane "
-    "vmap fails, and two or more lanes are bit-exact. The draw size is "
-    "irrelevant (2, 64 and 1024 all fail). It is not input marshalling -- a "
-    "(2,) uint32 passthrough and a hand-written xor/shift/add loop on the same "
-    "input are both exact -- and not backend codegen, since the reference vmvx "
-    "backend aborts identically. "
-    "A key BAKED IN as a constant is genuinely exempt, not merely "
-    "const-folded: it stays exact under --iree-opt-const-eval=false. That is "
-    "why this rule tests input provenance rather than matching the primitive "
-    "alone; the two spellings are otherwise jaxpr-identical. "
-    "Two workarounds, both measured: give the key two or more lanes (vmap the "
-    "draw over a (>=2, 2) key), or set jax_threefry_partitionable=False, which "
-    "was confirmed against a red control in the same process and changes the "
-    "emitted MLIR. The second narrows the defect to the partitionable threefry "
-    "lowering, and unlike #5093 this one does NOT reproduce under both "
-    "lowerings. This rule is suppressible via "
-    "acknowledged=frozenset({'unbatched-threefry-key'}); suppressing it does "
-    "not make the artifact runnable, it only lets a caller past the gate."
+_SINGLE_LANE_BATCHED_RNG_DETAIL = (
+    "This program runs random_bits or random_split (including jax.random.normal "
+    "and jax.random.uniform) on a non-scalar, single-lane threefry key array "
+    "(len(key.shape) >= 1 and math.prod(key.shape) == 1, e.g. key<fry>[1] from a "
+    "size-1 vmap) with a draw or split shape of rank >= 2 while "
+    "jax_threefry_partitionable=True. Under partitionable lowering the key is "
+    "broadcast to rank >= 3 with leading unit dimensions, crashing iree-compile "
+    "on every IREE target (llvm-cpu, wasm32, vulkan-spirv, metal-spirv) in "
+    "BubbleUpExpandShapesPass with: error: expected rank to be smaller or equal "
+    "to the other rank. (measured 2026-12-09 on iree-base-compiler 3.14.0). "
+    "Three workarounds, all verified bit-exact on IREE 3.14.0: batch with >= 2 "
+    "lanes or squeeze to a scalar key<fry>[], draw a flat 1D shape "
+    "(math.prod(shape),) and .reshape(shape), or disable partitionable threefry "
+    "with jax.threefry_partitionable(False) / jax_threefry_partitionable=False. "
+    "Not suppressible: acknowledging this rule only moves the identical compiler "
+    "crash into compile_for_target."
 )
 
 
-def _input_derived_var_ids(jaxpr: Any, seeded: frozenset[int]) -> set[int]:
-    """Return ``id()`` of every var transitively derived from a runtime input.
+def _is_single_lane_batched_threefry(eqn: Any) -> bool:
+    """Whether ``eqn`` triggers IREE's BubbleUpExpandShapesPass rank crash.
 
-    A forward taint pass, seeded with the ids of ``jaxpr``'s own input vars and
-    propagated through each equation to its outputs. Needed by the
-    ``"unbatched-threefry-key"`` rule, which must tell a key that arrives as a
-    runtime input (aborts the IREE runtime) from one baked in as a constant
-    (measured exact, even with const-eval disabled) -- two programs whose
-    jaxprs are otherwise identical at the ``random_*`` level.
-
-    Sub-jaxprs inherit taint only when the enclosing equation consumes a
-    tainted operand. Where the arities line up -- the ordinary ``jit``/``pjit``
-    case -- operands map to sub-inputs positionally and taint stays exact.
-    Where they do not, as for ``scan``'s const/carry/xs split, every sub-input
-    is tainted instead. That over-approximates: a constant key built inside a
-    ``scan`` that also consumes a tainted operand is flagged although it would
-    run. The bias is deliberate -- the failure being gated is a hard abort at
-    invocation, and this rule is suppressible -- but it is an over-approximation
-    and not a precise slice.
-
-    Identity is by ``id()``, which is sound only while the jaxpr is alive; the
-    caller holds it for the duration.
-
-    Args:
-        jaxpr: The jaxpr to taint.
-        seeded: ``id()`` of ``jaxpr.invars`` entries that are already tainted.
-
-    Returns:
-        The ``id()`` of every tainted var found at this level or below.
+    Partitionable threefry lowering broadcasts a single-lane key array
+    (``key<fry>[1]``, ``key<fry>[1, 1]``, etc.) to rank ``>= 3`` when the
+    draw/split shape has rank ``>= 2``; IREE 3.14's unit-dim folding then
+    crashes ``BubbleUpExpandShapesPass`` on every IREE target with
+    ``expected rank to be smaller or equal to the other rank``.
     """
-    tainted: set[int] = set(seeded)
-    for eqn in jaxpr.eqns:
-        consumes_tainted = any(id(v) in tainted for v in eqn.invars)
-        for sub in sub_jaxprs(eqn.params):
-            if not consumes_tainted:
-                continue
-            if len(sub.invars) == len(eqn.invars):
-                sub_seed = frozenset(
-                    id(inner)
-                    for inner, outer in zip(sub.invars, eqn.invars, strict=True)
-                    if id(outer) in tainted
-                )
-            else:
-                sub_seed = frozenset(id(inner) for inner in sub.invars)
-            tainted |= _input_derived_var_ids(sub, sub_seed)
-        if consumes_tainted:
-            tainted.update(id(v) for v in eqn.outvars)
-    return tainted
+    if eqn.primitive.name not in {"random_bits", "random_split"}:
+        return False
+    draw_shape = eqn.params.get("shape", ())
+    if not isinstance(draw_shape, tuple) or len(draw_shape) < 2:
+        return False
+    if not eqn.invars:
+        return False
+    key_aval = getattr(eqn.invars[0], "aval", None)
+    key_shape = getattr(key_aval, "shape", None)
+    if key_shape is None or len(key_shape) < 1 or math.prod(key_shape) != 1:
+        return False
+    dtype = getattr(key_aval, "dtype", None)
+    impl = getattr(dtype, "_impl", None)
+    if impl is not None and getattr(impl, "name", None) != "threefry2x32":
+        return False
+    import jax
 
-
-def _is_unbatched_key(eqn: Any) -> bool:
-    """Whether a ``random_wrap`` equation produces a key with at most one lane.
-
-    ``key<fry>[]`` (a bare key input) and ``key<fry>[1]`` (a one-lane vmap)
-    both abort at invocation; ``key<fry>[2]`` and wider are bit-exact.
-    """
-    aval = getattr(eqn.outvars[0], "aval", None) if eqn.outvars else None
-    shape = getattr(aval, "shape", None)
-    return shape is not None and math.prod(shape) <= 1
+    return bool(jax.config.jax_threefry_partitionable)
 
 
 # Passed as ``traced_jaxpr`` once tracing has been tried and failed, so the gate
@@ -603,8 +534,7 @@ def _onnx_op_blockers(top: Any) -> list[ExportBlocker]:
 
 
 def _iree_op_blockers(top: Any) -> list[ExportBlocker]:
-    """The IREE targets' op rules, each measured on iree-base-compiler 3.11."""
-    input_derived = _input_derived_var_ids(top, frozenset(id(v) for v in top.invars))
+    """The IREE targets' op rules, measured on iree-base-compiler 3.14."""
     blockers: list[ExportBlocker] = []
     for eqn in iter_jaxpr_eqns(top):
         name = eqn.primitive.name
@@ -616,24 +546,12 @@ def _iree_op_blockers(top: Any) -> list[ExportBlocker]:
             blockers.append(
                 ExportBlocker(axis=name, rule=_SORT_STABILITY_RULE, detail=_SORT_STABILITY_DETAIL)
             )
-        elif name in {"jit", "pjit"} and eqn.params.get("name") == "_shuffle":
+        elif _is_single_lane_batched_threefry(eqn):
             blockers.append(
                 ExportBlocker(
                     axis=name,
-                    rule=_RANDOM_PERMUTATION_RULE,
-                    detail=_RANDOM_PERMUTATION_DETAIL,
-                )
-            )
-        elif (
-            name == "random_wrap"
-            and _is_unbatched_key(eqn)
-            and any(id(v) in input_derived for v in eqn.invars)
-        ):
-            blockers.append(
-                ExportBlocker(
-                    axis=name,
-                    rule=_UNBATCHED_THREEFRY_RULE,
-                    detail=_UNBATCHED_THREEFRY_DETAIL,
+                    rule=_SINGLE_LANE_BATCHED_RNG_RULE,
+                    detail=_SINGLE_LANE_BATCHED_RNG_DETAIL,
                 )
             )
     return blockers
@@ -644,10 +562,11 @@ def _apply_acknowledged(
 ) -> list[ExportBlocker]:
     """Drop blockers whose rule is acknowledged, except unsuppressible ones.
 
-    Rules in ``_UNSUPPRESSIBLE_RULES`` -- ``"unlegalizable-op"`` and
-    ``"onnx-in-graph-rng"`` -- are never suppressed here: the caller can pass them
-    in ``acknowledged`` and it has no effect, because the artifact cannot be built
-    (or cannot reproduce the pipeline's draws) regardless of who acknowledged it.
+    Rules in ``_UNSUPPRESSIBLE_RULES`` -- ``"unlegalizable-op"``,
+    ``"single-lane-batched-rng"``, and ``"onnx-in-graph-rng"`` -- are never
+    suppressed here: the caller can pass them in ``acknowledged`` and it has no
+    effect, because the artifact cannot be built (or cannot reproduce the
+    pipeline's draws) regardless of who acknowledged it.
     """
     return [b for b in blockers if b.rule not in acknowledged or b.rule in _UNSUPPRESSIBLE_RULES]
 
@@ -674,19 +593,20 @@ def check_export_safety(
         abstract_inputs: Abstract inputs the callable will be traced with.
         fn: The callable being exported. Its closure-reachable leaves are scanned
             for dtype violations alongside ``abstract_inputs``, and its traced
-            jaxpr (including nested sub-jaxprs, e.g. inside ``lax.scan`` or a
-            ``pjit``-wrapped ``argsort`` or ``_shuffle``) is scanned for the
-            op rules of ``target``'s backend: unlegalizable ops, sorts relying
-            on stable tie-breaking, ``jax.random.permutation`` and un-batched
-            threefry keys for IREE; in-graph RNG for onnx.
+            jaxpr (including nested sub-jaxprs, e.g. inside ``lax.scan``,
+            ``lax.cond``, or ``pjit``) is scanned for the op rules of ``target``'s
+            backend: unlegalizable ops, sorts relying on stable tie-breaking, and
+            single-lane batched threefry draws/splits of rank >= 2 for IREE;
+            in-graph RNG for onnx.
         target: The target being compiled for. Its ``backend`` selects the op
             rules.
         request_features: Device features the caller will request, unlocking the
             target's optional dtypes.
         acknowledged: Rule names to suppress from the returned list. Every rule
-            except ``"unlegalizable-op"`` and ``"onnx-in-graph-rng"`` is
-            suppressible this way -- those two cannot produce a correct artifact
-            at all, so acknowledging them would only move the failure later.
+            except ``"unlegalizable-op"``, ``"single-lane-batched-rng"``, and
+            ``"onnx-in-graph-rng"`` is suppressible this way -- those three
+            cannot produce a correct artifact at all, so acknowledging them
+            would only move the failure later.
         traced_jaxpr: The jaxpr of the callable actually exported, from
             ``trace_for_export_safety(callable_, abstract_inputs)``. When given,
             the op and program-dtype rules read it instead of tracing ``fn``, so a
@@ -735,7 +655,8 @@ def validate_export_safe(
         target: The target being compiled for.
         request_features: Device features the caller will request.
         acknowledged: Rule names to suppress. See ``check_export_safety``;
-            ``"unlegalizable-op"`` and ``"onnx-in-graph-rng"`` are not suppressible.
+            ``"unlegalizable-op"``, ``"single-lane-batched-rng"``, and
+            ``"onnx-in-graph-rng"`` are not suppressible.
         traced_jaxpr: The exported callable's jaxpr. See ``check_export_safety``.
 
     Raises:
@@ -752,7 +673,7 @@ def validate_export_safe(
             blocker found, across both rule families, not just the first.
         UnsupportedOperationError: If no dtype blocker is present but at least
             one op blocker (e.g. ``"unlegalizable-op"``, ``"sort-stability"``,
-            ``"random-permutation"``, or ``"onnx-in-graph-rng"``) is.
+            ``"single-lane-batched-rng"``, or ``"onnx-in-graph-rng"``) is.
     """
     validate_plan_topology(decisions, axis_boundaries, export_safe=True)
 

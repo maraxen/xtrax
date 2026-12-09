@@ -340,7 +340,7 @@ jobs:
       - name: Export tests against real IREE
         # A bare `pytest -q` here is exactly as green with every export test
         # skipped as with all of them run, so the "0 skips against real IREE
-        # 3.11" claim this job exists to make had nothing behind it. `-rs`
+        # 3.14" claim this job exists to make had nothing behind it. `-rs`
         # lists the skips; the grep turns them into a failure.
         #
         # `tee` rather than a plain redirect so a genuine test failure still
@@ -356,7 +356,7 @@ jobs:
           if grep -qE '^SKIPPED \[[0-9]+\] ' export_test_output.txt; then
             echo "::error::export-toolchain-tests skipped at least one test."
             echo "This job exists to exercise tests/export/ against a real optional"
-            echo "toolchain (IREE 3.11, jax2onnx, onnxruntime, safetensors, huggingface_hub). Every skip in"
+            echo "toolchain (IREE 3.14, jax2onnx, onnxruntime, safetensors, huggingface_hub). Every skip in"
             echo "here is an importorskip, so a skip means one of those did not"
             echo "install and this job's 'tested for real' claim is void for the"
             echo "tests below -- it is not a pass."

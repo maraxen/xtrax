@@ -427,9 +427,10 @@ slices, concatenate, gather, rev, reduce_sum) run at any dtype and are allowed, 
 `x.astype(jnp.bfloat16).astype(jnp.float32)` exports. IREE targets compile bf16
 intermediates, and only their inputs and outputs are judged.
 
-**What the gate allows.** The op rules are backend-specific. Stable sorts and
-`jax.lax.top_k`, which the IREE rules block, are exact on ONNX Runtime and pass
-the gate for `ONNX`. The `ONNX` target has one rule of its own,
+**What the gate allows.** The op rules are backend-specific. Stable sorts,
+`jax.lax.top_k`, and single-lane batched threefry draws (`single-lane-batched-rng`),
+which the IREE rules block, do not fail in ONNX Runtime — sorts and `top_k` are
+exact there, and pass the gate for `ONNX`. The `ONNX` target has one rule of its own,
 `"onnx-in-graph-rng"`, which cannot be acknowledged away. jax2onnx lowers
 `jax.random` draws to ONNX `RandomUniform`, which is seeded by a node attribute,
 not the key, so the artifact cannot reproduce JAX's bits. Draw random values
