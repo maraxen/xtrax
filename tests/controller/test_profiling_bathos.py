@@ -11,6 +11,7 @@ import pytest
 
 from controller.profiling_bathos import (
     export_probe_cell_evidence,
+    flatten_probe_record_for_bathos,
     map_invariant_to_bathos_spec,
     map_scale_relative_atol_to_bathos,
     resolve_bathos_provenance,
@@ -18,6 +19,14 @@ from controller.profiling_bathos import (
 )
 from xtrax.profiling.compare import InvariantClass
 from xtrax.profiling.record import ProbeRecord
+from xtrax.profiling.split_probe import (
+    HardwareFloor,
+    PieceSpec,
+    SplitProbeConfig,
+    emit_split_probe_record,
+    measure_piece_split,
+)
+from xtrax.profiling.trace import summarize_attribution_provenance
 
 
 def _block_bathos_imports(monkeypatch):
@@ -397,3 +406,151 @@ def test_bathos_parity_live_integration(tmp_path):
     )
     assert ".." not in exported_dots["run_id"]
     assert exported_dots["run_id"] == "kernel_v2"
+
+
+def test_split_probe_and_trace_provenance_bathos_export(monkeypatch, tmp_path):
+    """Verify split-probe ProbeRecords and #5177 trace provenance export to bathos."""
+    import jax.numpy as jnp
+
+    write_calls: list[dict] = []
+
+    class _FakeSession:
+        def __init__(self, side, frameworks):
+            self.side = side
+            self.frameworks = frameworks
+            self.records = []
+
+        def call(self, entry, *args, **kwargs):
+            out = entry(*args, **kwargs)
+            self.records.append(
+                {
+                    "schema": "bathos.compared_call/1",
+                    "side": self.side,
+                    "entry": {"qualname": "fn", "file": "f.py", "file_sha256": "1" * 64},
+                    "input_sha256": "2" * 64,
+                    "outcome": "returned",
+                    "output_sha256": "3" * 64,
+                    "call_count": 1,
+                    "pid": 123,
+                }
+            )
+            return out
+
+    @contextmanager
+    def _fake_compared_call(*, side, frameworks=None):
+        yield _FakeSession(side, frameworks)
+
+    def _fake_write_cell_evidence(**kwargs):
+        write_calls.append(kwargs)
+        manifest = {
+            "schema_version": "cell_evidence.v1",
+            "record_id": kwargs["record_id"],
+            "cell_id": kwargs["cell_id"],
+            "run_id": kwargs["run_id"],
+            "ours_bundle_sha256": "4" * 64,
+            "reference_bundle_sha256": "5" * 64,
+            "compared_calls": kwargs["compared_calls"],
+            "witnesses": kwargs["witnesses"],
+        }
+        return "6" * 64, manifest
+
+    fake_cc = SimpleNamespace(compared_call=_fake_compared_call, digest_value=lambda _v: "7" * 64)
+    fake_ev = SimpleNamespace(write_cell_evidence=_fake_write_cell_evidence)
+    fake_parity = SimpleNamespace(compared_call=fake_cc, evidence=fake_ev)
+    monkeypatch.setitem(sys.modules, "bathos", SimpleNamespace(parity=fake_parity))
+    monkeypatch.setitem(sys.modules, "bathos.parity", fake_parity)
+    monkeypatch.setitem(sys.modules, "bathos.parity.compared_call", fake_cc)
+    monkeypatch.setitem(sys.modules, "bathos.parity.evidence", fake_ev)
+
+    x_in = jnp.ones((64, 32), dtype=jnp.float32)
+    w_proj = jnp.ones((32, 64), dtype=jnp.float32)
+    pieces = (
+        PieceSpec(
+            name="scale_shift",
+            fn=lambda a: a * 1.5 + 0.25,
+            args=(x_in,),
+            analytic_bytes=64 * 32 * 4 * 2,
+            analytic_flops=64 * 32 * 2,
+        ),
+        PieceSpec(
+            name="wide_proj",
+            fn=lambda a: a @ w_proj,
+            args=(x_in,),
+            analytic_bytes=(64 * 32 + 32 * 64 + 64 * 64) * 4,
+            analytic_flops=2 * 64 * 32 * 64,
+        ),
+    )
+    report = measure_piece_split(
+        pieces,
+        config=SplitProbeConfig(n_warmup=1, n_iters=3, inner_repeats=1, min_batch_seconds=0.0),
+        floor=HardwareFloor(copy_bandwidth_bps=1e11, gemm_flops_per_sec=1e12, source="override"),
+    )
+    sha = "d" * 40
+    prov_cfg = summarize_attribution_provenance(
+        {"scale_shift": {"direct_op_name": 3}, "wide_proj": {"computation_majority_vote": 2}},
+        prefix="attribution_provenance.",
+    )
+    probe_path = tmp_path / "split_probe.json"
+    split_rec = emit_split_probe_record(
+        report,
+        path=probe_path,
+        n_atoms=64,
+        stage=1,
+        platform="cpu",
+        config=prov_cfg,
+        bathos_run_id="bth-run-split",
+        bathos_campaign_id="bth-camp-split",
+        git_sha=sha,
+    )
+
+    flattened = flatten_probe_record_for_bathos(split_rec)
+    assert flattened["bathos_run_id"] == "bth-run-split"
+    assert flattened["bathos_campaign_id"] == "bth-camp-split"
+    assert flattened["split_status"] == report.status
+    assert flattened["instrument_form"] == "materialized_out_vjp"
+    assert flattened["reconciliation_ratio"] == pytest.approx(report.reconciliation_ratio)
+    assert flattened["piece.wide_proj.excess_seconds"] == pytest.approx(
+        report.pieces[1].excess_seconds
+    )
+    assert flattened["attribution_provenance.scale_shift"] == "direct_op_name"
+    assert flattened["attribution_provenance.wide_proj"] == "computation_majority_vote"
+
+    # Also verify ProbeRecord with scopes + attribution_method preserves provenance in witnesses
+    scoped_rec = ProbeRecord(
+        probe_id=split_rec.probe_id,
+        stage=1,
+        n_atoms=64,
+        platform="cpu",
+        metrics=split_rec.metrics,
+        scopes={"scale_shift": (0.001, 3), "wide_proj": (0.002, 2)},
+        attribution_method={"scale_shift": "named_scope", "wide_proj": "named_scope"},
+        config=split_rec.config,
+        git_sha=sha,
+    )
+    arr = np.array([1.0, 2.0], dtype=np.float32)
+    res = export_probe_cell_evidence(
+        tmp_path,
+        lambda v: v * 2.0,
+        lambda v: v + v,
+        record_id="rec-split",
+        cell_id="cell-split",
+        args=(arr,),
+        probe_record=scoped_rec,
+    )
+    assert res["run_id"] == "split_probe_materialized_out_vjp"
+    witnesses = write_calls[0]["witnesses"]
+    assert witnesses["bathos_run_id"] == "bth-run-split"
+    assert witnesses["bathos_campaign_id"] == "bth-camp-split"
+    assert witnesses["split_probe"]["split_status"] == report.status
+    assert witnesses["split_probe"]["instrument_form"] == "materialized_out_vjp"
+    assert witnesses["split_probe"]["metrics"]["reconciliation_ratio"] == pytest.approx(
+        report.reconciliation_ratio
+    )
+    assert witnesses["trace_attribution_provenance"]["attribution_method"] == {
+        "scale_shift": "named_scope",
+        "wide_proj": "named_scope",
+    }
+    assert witnesses["trace_attribution_provenance"]["paths"] == {
+        "scale_shift": "direct_op_name",
+        "wide_proj": "computation_majority_vote",
+    }

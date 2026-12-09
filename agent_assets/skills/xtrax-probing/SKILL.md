@@ -313,9 +313,13 @@ tests that verify `first_unit_of_class_in_process`.
   `HOST_BOUNDARY_SYNC`, `FP64_PIPE_SATURATION`, `SPATIAL_DEAD_WORK`,
   `REGISTER_SPILL_PRESSURE`, `ATOMIC_CONTENTION`) and prints `shadow_subject_key`.
 - **Optional `bathos` correlation (`emitters.py`, `controller/profiling_bathos.py`)**:
-  `emit_probe_record` stamps `BTH_RUN_ID`/`BTH_CAMPAIGN_ID` from env with zero
-  `bathos` imports in `src/xtrax/`; `probe_record_to_bathos_metrics` formats flat
-  outcomes; `controller/profiling_bathos.py` queries `bathos.query.get_run`.
+  `emit_probe_record` and `emit_split_probe_record` stamp `BTH_RUN_ID`/`BTH_CAMPAIGN_ID`
+  from env with zero `bathos` imports in `src/xtrax/`; `probe_record_to_bathos_metrics`
+  and `controller.profiling_bathos.flatten_probe_record_for_bathos` format flat
+  outcomes (including `split_status`, `instrument_form`, and `attribution_provenance.*`);
+  `export_probe_cell_evidence` propagates `split_probe` and
+  `trace_attribution_provenance` into `cell_evidence.v1` witnesses, and
+  `resolve_bathos_provenance` queries `bathos.query.get_run`.
 - **Operational telemetry, shadow calibration, & algedonic stop (`src/xtrax/telemetry/profiling_events.py`)**:
   Pass `--telemetry-log-dir DIR` to record M1 events (`xtrax.profile.*`) and
   `shadow.verdict` records for the 4 provisional GPU heuristics; feed closed-loop
@@ -333,6 +337,158 @@ tests that verify `first_unit_of_class_in_process`.
   (`instrument_degraded`, `noise_floor_blown`, `guardrail_erosion`,
   `parity_escape`, `heuristic_miscalibrated`, `triage_gap`), halt the optimization
   cycle and escalate directly to the dispatcher per `algedonic-escalation`.
+
+## Split-and-Time Kernel Probe, Hardware Floor, & Phase Heartbeat (#6109)
+
+Use `xtrax.profiling.split_probe` (`src/xtrax/profiling/split_probe.py`) and
+`PhaseHeartbeat` (`src/xtrax/profiling/heartbeat.py`) when attributing a
+composed step across replaced or candidate pieces:
+
+- **In-process hardware floor (never datasheet constants)**:
+  `measure_copy_bandwidth_bps` (`2 * actual_bytes / median_s`) and
+  `measure_gemm_flops_per_sec` (`2 * dim**3 / median_s`) calibrate live rates in
+  the running process (override via `HardwareFloor` only in synthetic tests).
+  Each `PieceSpec` declares `analytic_bytes`, `analytic_flops`, optional
+  `bwd_analytic_bytes` / `bwd_analytic_flops`, `multiplicity`, `remat_fwd`,
+  duck-typed `op_meta`, and optional `standin_fn`. Combined `fwd+bwd` floors use
+  one roofline window:
+  `max((fwd_mult * bytes + bwd_bytes) / copy_bps, (fwd_mult * flops + bwd_flops) / gemm_flops_per_sec)`
+  with `fwd_mult = 2` when `remat_fwd=True`. `excess_seconds` is signed
+  (`(measured_fwd_bwd_s - fwd_bwd_floor_s) * multiplicity`) so floor overestimates
+  surface instead of being clamped away.
+- **Replaced-piece timing & explicit random-cotangent VJP form**:
+  Backward passes pass an explicit random output cotangent `ct` as a JIT
+  argument to `jax.vjp(fn, *args)[1](ct)` — never `grad(sum(out**2))`, which
+  lets XLA fuse output-to-cotangent arithmetic and skew backward timings.
+  `SplitProbeConfig.instrument_form` defaults to `"materialized_out_vjp"`
+  (returning `(out, grads)` across a `jax.lax.optimization_barrier`), with
+  `"isolated_vjp"` and `"leave_one_out"` selectable.
+- **Fail-closed hard gates & open problem**:
+  - **Reconciliation gate (`[0.7, 2.0]`)**: `piece_sum_fwd_bwd_seconds / whole_fwd_bwd_seconds`
+    outside `[0.7, 2.0]` sets `status="invalid_measurement"` and suppresses
+    `ranking=()`. **Open-problem discipline**: isolated `jax.vjp` piece sums
+    have fallen below composed whole (`0.53–0.89`) on wide hidden layers
+    (`.praxia/docs/specs/261023_kernel-seam-xtrax-op.md` §4b); while
+    `materialized_out_vjp` reconciles on measured multi-piece CPU workloads
+    (`.praxia/docs/research/261208_6109-vjp-reconciliation-spike.md`), GPU/L40S
+    verification and the untested HBM intermediate-materialization hypothesis
+    remain open rather than established root cause.
+  - **Doubled-work sensitivity (`>= 1.6`)**: doubled whole control below `1.6x`
+    also sets `status="invalid_measurement"` and `ranking=()`.
+  - **Dispersion (`cv > 0.15`)**: flags unstable piece/whole timings in
+    `PieceTiming.high_cv` and `SplitProbeReport.warnings`.
+- **Out-of-band fsynced heartbeat**: `PhaseHeartbeat(path)` writes JSONL phase
+  transitions (`flush()` + `os.fsync()`) strictly outside timed loops so
+  SLURM/`bth run` walltime kills preserve the last completed phase on disk.
+- **Prior-art ruling (`tokamax` / `plegadx`)**: `tokamax 0.0.10` is rejected as
+  a dependency or vendored copy (`typeguard==2.13.3` conflict, module-scope
+  `jax` import, and JAX `0.11.1` breakages from removed `jax.core.is_concrete`
+  and `pl.pallas_call(..., backend=...)`); `xtrax.profiling` re-implements the
+  probe natively with lazy JAX imports.
+
+```python
+from pathlib import Path
+from xtrax.profiling import (
+    HardwareFloor,
+    PhaseHeartbeat,
+    PieceSpec,
+    SplitProbeConfig,
+    emit_split_probe_record,
+    measure_piece_split,
+)
+
+pieces = (
+    PieceSpec(
+        name="proj",
+        fn=...,
+        args=...,
+        analytic_bytes=4096,
+        analytic_flops=8192,
+        multiplicity=1,
+        remat_fwd=False,
+    ),
+)
+hb = PhaseHeartbeat(Path("outputs/profiling/heartbeat.jsonl"))
+report = measure_piece_split(
+    pieces,
+    config=SplitProbeConfig(instrument_form="materialized_out_vjp"),
+    floor=HardwareFloor(copy_bandwidth_bps=1e11, gemm_flops_per_sec=1e12, source="override"),
+    heartbeat=hb,
+)
+if report.status == "valid":
+    record = emit_split_probe_record(
+        report,
+        path=Path("outputs/profiling/stage2/split_probe.json"),
+        n_atoms=512,
+        stage=2,
+        platform="gpu",
+        device_kind="NVIDIA L40S",
+        heartbeat=hb,
+    )
+```
+
+## Trace Scope Attribution Provenance (#5177)
+
+`scope_map_from_hlo_text` and `parse_scopes` in `xtrax.profiling.trace` keep
+their exact signatures and outputs. When you need to audit *which* attribution
+path resolved each instruction or executed thunk, use the companion provenance
+APIs (`ScopeAttribution`, `scope_map_with_provenance`,
+`parse_scopes_with_provenance`, `summarize_attribution_provenance`):
+
+- Paths recorded per entry: `"direct_op_name"`, `"computation_majority_vote"`,
+  and `"brace_scan_fallback"` (or `None` when `label is None`).
+- Keep `ProbeRecord.attribution_method` strictly within
+  `("named_scope", "op_name")` (`src/xtrax/profiling/record.py`); store the
+  path summary in `ProbeRecord.config` via `summarize_attribution_provenance`.
+
+```python
+from xtrax.profiling.trace import (
+    parse_scopes_with_provenance,
+    scope_map_with_provenance,
+    summarize_attribution_provenance,
+)
+
+scope_map = scope_map_with_provenance(hlo_text, frozenset({"wide_proj", "norm"}))
+scopes, path_counts = parse_scopes_with_provenance(trace_events, scope_map)
+provenance_cfg = summarize_attribution_provenance(
+    path_counts, prefix="attribution_provenance."
+)
+```
+
+## Parity Gate Stack (#6109)
+
+Before any kernel or composition change backs a profiling claim:
+
+1. **CPU interpret mode first, then GPU**: catch indexing/masking bugs under
+   `Context(interpret=True)` first, then verify on target GPU hardware
+   (`stage >= 2` requires `platform="gpu"` and `device_kind`; interpret mode on
+   CPU is never GPU evidence).
+2. **Randomized weights & plain-JAX control at matching precision**: never test
+   parity only on freshly initialized modules with zero-init gates/outputs;
+   compare against the plain-JAX reference (`Context(kernels=False)` /
+   `Context(target="export")`) at matching dtype/precision.
+3. **Deepest-gradient configuration**: test the deepest stacked / `remat`
+   gradient configuration used in production, not only a single shallow layer.
+4. **Training trajectory vs seed-noise yardstick**: for dynamical/training
+   changes, compare trajectory drift against the multi-seed baseline noise
+   floor (`xtrax.testing.invariants`, `InvariantClass.DYNAMICAL_AMORTIZED`).
+5. **VJP random cotangent + per-arg relative L2 + non-vacuous negative controls**:
+   use `assert_vjp_parity` (explicit random output cotangent `ct`, per-argument
+   relative L2 error) paired with `require_corruption_red` and
+   `require_vjp_controls_red` (`scale_error_control`,
+   `permuted_weight_control`, `dropped_gradient_control`).
+
+```python
+from xtrax.testing.kernel_parity import (
+    assert_vjp_parity,
+    require_corruption_red,
+    require_vjp_controls_red,
+)
+
+vjp_res = assert_vjp_parity(vjp_kernel, ref_fn, args, key=rng_key, rtol=1e-5)
+require_corruption_red(fwd_kernel, ref_fn, args, corrupt=...)
+require_vjp_controls_red(vjp_kernel, ref_fn, args, weight_argnum=1, key=rng_key, rtol=1e-5)
+```
 
 ## Additional Resources
 

@@ -12,7 +12,8 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from xtrax.profiling.compare import InvariantClass
+from xtrax.profiling.compare import DeltaVerdict, InvariantClass
+from xtrax.profiling.emitters import probe_record_to_bathos_metrics
 from xtrax.profiling.record import ProbeRecord
 
 _STRICT_GIT_SHA_RE = re.compile(r"([0-9a-f]{40})(-dirty)?")
@@ -252,6 +253,111 @@ def _extract_input_digests(
     return [bathos_compared_call.digest_value(host_payload)]
 
 
+_SPLIT_PROBE_CONFIG_KEYS: tuple[str, ...] = (
+    "split_status",
+    "instrument_form",
+    "selection_rule",
+    "top_piece",
+    "floor_source",
+    "n_pieces",
+    "failure_reasons",
+    "warnings",
+)
+_SPLIT_PROBE_METRIC_KEYS: tuple[str, ...] = (
+    "reconciliation_ratio",
+    "fwd_reconciliation_ratio",
+    "doubled_work_ratio",
+    "copy_bandwidth_bps",
+    "gemm_flops_per_sec",
+    "whole_fwd_seconds",
+    "whole_fwd_bwd_seconds",
+    "whole_fwd_bwd_cv",
+    "piece_sum_fwd_bwd_seconds",
+)
+_ATTR_PROVENANCE_PREFIX = "attribution_provenance."
+
+
+def _extract_split_probe_witnesses(probe_record: ProbeRecord) -> dict[str, Any]:
+    """Extract split-probe config provenance and scalar/piece metrics for cell witnesses."""
+    if "split_status" not in probe_record.config and "instrument_form" not in probe_record.config:
+        return {}
+    payload: dict[str, Any] = {
+        key: probe_record.config[key]
+        for key in _SPLIT_PROBE_CONFIG_KEYS
+        if key in probe_record.config
+    }
+    metrics_payload: dict[str, float] = {
+        key: float(probe_record.metrics[key])
+        for key in _SPLIT_PROBE_METRIC_KEYS
+        if key in probe_record.metrics
+    }
+    for key, val in probe_record.metrics.items():
+        if key.startswith("piece."):
+            metrics_payload[key] = float(val)
+    if metrics_payload:
+        payload["metrics"] = metrics_payload
+    return payload
+
+
+def _extract_trace_provenance_witnesses(probe_record: ProbeRecord) -> dict[str, Any]:
+    """Extract ``#5177`` trace attribution provenance from ``ProbeRecord.config``."""
+    paths = {
+        key[len(_ATTR_PROVENANCE_PREFIX) :]: val
+        for key, val in probe_record.config.items()
+        if key.startswith(_ATTR_PROVENANCE_PREFIX)
+    }
+    if not paths and not probe_record.attribution_method:
+        return {}
+    payload: dict[str, Any] = {}
+    if probe_record.attribution_method:
+        payload["attribution_method"] = dict(probe_record.attribution_method)
+    if paths:
+        payload["paths"] = paths
+    return payload
+
+
+def _apply_probe_record_witnesses(
+    merged_witnesses: dict[str, Any], probe_record: ProbeRecord
+) -> None:
+    """Populate witness defaults from ``probe_record`` without overwriting caller values."""
+    merged_witnesses.setdefault("probe_id", probe_record.probe_id)
+    merged_witnesses.setdefault(
+        "compile_cache_state",
+        probe_record.config.get("compile_cache_state", "unknown"),
+    )
+    for bathos_key in ("bathos_run_id", "bathos_campaign_id"):
+        if bathos_key in probe_record.config:
+            merged_witnesses.setdefault(bathos_key, probe_record.config[bathos_key])
+    split_witness = _extract_split_probe_witnesses(probe_record)
+    if split_witness:
+        merged_witnesses.setdefault("split_probe", split_witness)
+    trace_witness = _extract_trace_provenance_witnesses(probe_record)
+    if trace_witness:
+        merged_witnesses.setdefault("trace_attribution_provenance", trace_witness)
+
+
+def flatten_probe_record_for_bathos(
+    probe_record: ProbeRecord,
+    *,
+    verdict: DeltaVerdict | None = None,
+) -> dict[str, float | str]:
+    """Flatten a ``ProbeRecord`` (including split-probe & trace provenance) for bathos.
+
+    Delegates core metrics, provenance, and verdict serialization to
+    :func:`xtrax.profiling.emitters.probe_record_to_bathos_metrics`, then appends
+    discrete split-probe provenance keys and ``attribution_provenance.*`` path
+    summaries from ``probe_record.config`` when present.
+    """
+    out = probe_record_to_bathos_metrics(probe_record, verdict=verdict)
+    for key in _SPLIT_PROBE_CONFIG_KEYS:
+        if key in probe_record.config:
+            out[key] = probe_record.config[key]
+    for key, val in probe_record.config.items():
+        if key.startswith(_ATTR_PROVENANCE_PREFIX):
+            out[key] = val
+    return out
+
+
 def export_probe_cell_evidence(
     store: Any,
     candidate_fn: Callable[..., Any],
@@ -325,11 +431,7 @@ def export_probe_cell_evidence(
     merged_witnesses["git_hash"] = git_hash
     merged_witnesses["git_dirty"] = git_dirty
     if probe_record is not None:
-        merged_witnesses.setdefault("probe_id", probe_record.probe_id)
-        merged_witnesses.setdefault(
-            "compile_cache_state",
-            probe_record.config.get("compile_cache_state", "unknown"),
-        )
+        _apply_probe_record_witnesses(merged_witnesses, probe_record)
 
     manifest_sha, manifest = bathos_evidence.write_cell_evidence(
         store=store,
@@ -361,6 +463,7 @@ def export_probe_cell_evidence(
 
 __all__ = [
     "export_probe_cell_evidence",
+    "flatten_probe_record_for_bathos",
     "map_invariant_to_bathos_spec",
     "map_scale_relative_atol_to_bathos",
     "resolve_bathos_provenance",
