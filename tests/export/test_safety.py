@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import math
-
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
+from xtrax.export.compile import CompileError, compile_for_target, run_native_vmfb
 from xtrax.export.safety import (
     DtypeNotSupportedError,
     ExportBlocker,
@@ -17,7 +17,8 @@ from xtrax.export.safety import (
     find_bcoo_leaves,
     validate_export_safe,
 )
-from xtrax.export.targets import NATIVE, Target, VerificationLevel
+from xtrax.export.targets import NATIVE, ONNX, Target, VerificationLevel
+from xtrax.profiling.jaxpr import iter_jaxpr_eqns
 from xtrax.stages.boundaries import AxisBoundary
 from xtrax.stages.topology import PlanTopologyError
 
@@ -203,10 +204,6 @@ def _permutation_in_jit_fn(x):
     return jax.jit(lambda v: jax.random.permutation(jax.random.key(0), v))(x)
 
 
-def _argsort_bits_fn(x):
-    return x[jnp.argsort(jax.random.bits(jax.random.key(0), shape=x.shape))]
-
-
 class TestUnlegalizableOpBlocker:
     def test_top_k_is_refused_at_plan_time(self, plan):
         with pytest.raises(UnsupportedOperationError, match="top_k"):
@@ -275,53 +272,38 @@ class TestSortStabilityBlocker:
             validate_export_safe(plan.decisions, {}, _OP_INPUT, _stable_argsort_fn, NATIVE)
 
 
-class TestRandomPermutationBlocker:
-    def test_permutation_produces_exactly_one_random_permutation_blocker(self, plan):
-        blockers = check_export_safety(plan.decisions, {}, _OP_INPUT, _permutation_fn, NATIVE)
-        perm = [b for b in blockers if b.rule == "random-permutation"]
-        assert len(perm) == 1
+class TestRetiredIree311RngRules:
+    """Rules retired with the >=3.14 IREE floor (iree#24927 and iree#24929).
 
-    def test_argsort_of_random_bits_is_not_refused(self, plan):
-        """Over-refusal guard: the IREE-exact substitute must not match '_shuffle'."""
-        blockers = check_export_safety(plan.decisions, {}, _OP_INPUT, _argsort_bits_fn, NATIVE)
-        assert not any(b.rule == "random-permutation" for b in blockers)
+    Keep the absence assertions honest by checking that the target primitive is
+    genuinely present in the traced jaxpr (so a swallowed trace error could
+    never pass as "no blockers").
+    """
 
-    def test_permutation_nested_in_a_scan_is_still_caught(self, plan):
-        """Regression test: a top-level-only jaxpr walk finds nothing here."""
-        blockers = check_export_safety(
-            plan.decisions, {}, _SCAN_INPUT, _permutation_in_scan_fn, NATIVE
-        )
-        assert any(b.rule == "random-permutation" for b in blockers)
+    def test_permutation_no_longer_triggers_a_blocker(self, plan):
+        for fn, inputs in (
+            (_permutation_fn, _OP_INPUT),
+            (_permutation_in_scan_fn, _SCAN_INPUT),
+            (_permutation_in_jit_fn, _OP_INPUT),
+        ):
+            eqns = list(iter_jaxpr_eqns(jax.make_jaxpr(fn)(*inputs)))
+            assert any(
+                e.primitive.name in {"jit", "pjit"} and e.params.get("name") == "_shuffle"
+                for e in eqns
+            )
+            blockers = check_export_safety(plan.decisions, {}, inputs, fn, NATIVE)
+            assert not any(b.rule == "random-permutation" for b in blockers)
 
-    def test_permutation_nested_in_a_jit_is_still_caught(self, plan):
-        blockers = check_export_safety(
-            plan.decisions, {}, _OP_INPUT, _permutation_in_jit_fn, NATIVE
-        )
-        assert any(b.rule == "random-permutation" for b in blockers)
-
-    def test_acknowledged_suppresses_random_permutation_not_unlegalizable_op(self, plan):
-        suppressed = check_export_safety(
-            plan.decisions,
-            {},
-            _OP_INPUT,
-            _permutation_fn,
-            NATIVE,
-            acknowledged=frozenset({"random-permutation"}),
-        )
-        assert not any(b.rule == "random-permutation" for b in suppressed)
-        still = check_export_safety(
-            plan.decisions,
-            {},
-            _OP_INPUT,
-            _top_k_fn,
-            NATIVE,
-            acknowledged=frozenset({"unlegalizable-op"}),
-        )
-        assert any(b.rule == "unlegalizable-op" for b in still)
-
-    def test_validate_raises_unsupported_operation_error_naming_the_rule(self, plan):
-        with pytest.raises(UnsupportedOperationError, match="random-permutation"):
-            validate_export_safe(plan.decisions, {}, _OP_INPUT, _permutation_fn, NATIVE)
+    def test_unbatched_and_split_threefry_keys_no_longer_trigger_blockers(self, plan):
+        for fn, inputs, expected_prim in (
+            (_bits_from_key_input, _KEY_INPUT, "random_bits"),
+            (_bits_vmapped, _KEY_ONE_LANE_INPUT, "random_bits"),
+            (_split_from_key_input, _KEY_INPUT, "random_split"),
+            (_bits_from_key_input_in_jit, _KEY_INPUT, "random_bits"),
+        ):
+            eqns = list(iter_jaxpr_eqns(jax.make_jaxpr(fn)(*inputs)))
+            assert any(e.primitive.name == expected_prim for e in eqns)
+            assert check_export_safety(plan.decisions, {}, inputs, fn, NATIVE) == []
 
 
 class TestOpBlockersDoNotOverreport:
@@ -341,124 +323,222 @@ class TestOpBlockersDoNotOverreport:
 
 _KEY_INPUT = [jax.ShapeDtypeStruct((2,), jnp.uint32)]
 _KEY_ONE_LANE_INPUT = [jax.ShapeDtypeStruct((1, 2), jnp.uint32)]
-_KEY_FOUR_LANE_INPUT = [jax.ShapeDtypeStruct((4, 2), jnp.uint32)]
-
-_CONST_KEY = jnp.array([0, 0], dtype=jnp.uint32)
+_KEY_TWO_LANE_INPUT = [jax.ShapeDtypeStruct((2, 2), jnp.uint32)]
+_KEY_NESTED_ONE_LANE_INPUT = [jax.ShapeDtypeStruct((1, 1, 2), jnp.uint32)]
+_KEY_NESTED_TWO_ONE_INPUT = [jax.ShapeDtypeStruct((2, 1, 2), jnp.uint32)]
+_KEY_NESTED_ONE_TWO_INPUT = [jax.ShapeDtypeStruct((1, 2, 2), jnp.uint32)]
 
 
 def _bits_from_key_input(k):
     return jax.random.bits(k, (8,), dtype=jnp.uint32)
 
 
+def _bits_from_key_input_2d(k):
+    return jax.random.bits(k, (2, 2), dtype=jnp.uint32)
+
+
 def _bits_vmapped(k):
     return jax.vmap(lambda key: jax.random.bits(key, (8,), dtype=jnp.uint32))(k)
 
 
-def _bits_from_const_key(x):
-    """The exempt spelling: jaxpr-identical at the random_* level, but no input."""
-    return x + jax.random.bits(_CONST_KEY, x.shape, dtype=jnp.uint32).astype(x.dtype)
+def _bits_vmapped_0d(k):
+    return jax.vmap(lambda key: jax.random.bits(key, (), dtype=jnp.uint32))(k)
+
+
+def _bits_vmapped_2d(k):
+    return jax.vmap(lambda key: jax.random.bits(key, (2, 2), dtype=jnp.uint32))(k)
+
+
+def _bits_vmapped_flat_reshaped(k):
+    return jax.vmap(lambda key: jax.random.bits(key, (4,), dtype=jnp.uint32).reshape((2, 2)))(k)
+
+
+def _bits_nested_vmapped_2d(k):
+    return jax.vmap(jax.vmap(lambda key: jax.random.bits(key, (2, 2), dtype=jnp.uint32)))(k)
+
+
+def _normal_vmapped_cond(k, c):
+    def body(ki, ci):
+        ki, ck = jax.random.split(ki)
+        return jax.lax.cond(
+            True,
+            lambda x: x + jax.random.normal(ck, x.shape, dtype=x.dtype),
+            lambda x: x,
+            ci,
+        )
+
+    return jax.vmap(body)(k, c)
 
 
 def _split_from_key_input(k):
-    """Split alone emits no random_bits -- only random_wrap then random_unwrap."""
     return jax.random.key_data(jax.random.split(jax.random.wrap_key_data(k), 2))
+
+
+def _split_vmapped_2d(k):
+    return jax.vmap(lambda key: jax.random.key_data(jax.random.split(key, (2, 2))))(k)
+
+
+def _split_vmapped_1d(k):
+    return jax.vmap(lambda key: jax.random.key_data(jax.random.split(key, 2)))(k)
+
+
+def _const_one_lane_2d_fn(x):
+    keys = jax.random.split(jax.random.key(0), 1)
+    return x + jax.vmap(lambda ki: jax.random.bits(ki, (2, 2), dtype=jnp.uint32))(keys).astype(
+        x.dtype
+    )
 
 
 def _bits_from_key_input_in_jit(k):
     return jax.jit(lambda key: jax.random.bits(key, (8,), dtype=jnp.uint32))(k)
 
 
-def _unbatched_random_wrap_count(fn, abstract_inputs):
-    """Count random_wrap eqns producing a key with at most one lane.
-
-    Used to keep this rule's absence-assertions honest. ``_op_blockers``
-    swallows tracing failures and returns no blockers, so "no blocker of this
-    rule" is also what an untraceable program looks like. Asserting the
-    offending primitive IS present proves the only thing keeping a case clean
-    is the provenance test, not a silent trace failure.
-    """
+def _count_rng_eqns(fn, abstract_inputs):
     closed = jax.make_jaxpr(fn)(*abstract_inputs)
-    count = 0
-    stack = [getattr(closed, "jaxpr", closed)]
-    while stack:
-        current = stack.pop()
-        for eqn in current.eqns:
-            if eqn.primitive.name == "random_wrap":
-                shape = getattr(getattr(eqn.outvars[0], "aval", None), "shape", None)
-                if shape is not None and math.prod(shape) <= 1:
-                    count += 1
-            for value in eqn.params.values():
-                for candidate in value if isinstance(value, (list, tuple)) else (value,):
-                    inner = getattr(candidate, "jaxpr", candidate)
-                    if hasattr(inner, "eqns"):
-                        stack.append(inner)
-    return count
+    return sum(
+        1
+        for eqn in iter_jaxpr_eqns(closed)
+        if eqn.primitive.name in {"random_bits", "random_split"}
+    )
 
 
-class TestUnbatchedThreefryKeyBlocker:
-    RULE = "unbatched-threefry-key"
+class TestSingleLaneBatchedRngBlocker:
+    RULE = "single-lane-batched-rng"
 
-    def test_bare_key_input_is_refused(self, plan):
-        blockers = check_export_safety(plan.decisions, {}, _KEY_INPUT, _bits_from_key_input, NATIVE)
+    @pytest.mark.parametrize(
+        ("fn", "inputs"),
+        [
+            (_bits_vmapped_2d, _KEY_ONE_LANE_INPUT),
+            (
+                _normal_vmapped_cond,
+                [_KEY_ONE_LANE_INPUT[0], jax.ShapeDtypeStruct((1, 8, 4, 3), jnp.float32)],
+            ),
+            (_split_vmapped_2d, _KEY_ONE_LANE_INPUT),
+            (_bits_nested_vmapped_2d, _KEY_NESTED_ONE_LANE_INPUT),
+            (_const_one_lane_2d_fn, [jax.ShapeDtypeStruct((1, 2, 2), jnp.float32)]),
+        ],
+    )
+    def test_blocked_cases(self, plan, fn, inputs):
+        blockers = check_export_safety(plan.decisions, {}, inputs, fn, NATIVE)
         assert [b.rule for b in blockers if b.rule == self.RULE] == [self.RULE]
 
-    def test_one_lane_vmap_is_refused(self, plan):
-        """lanes=1 aborts exactly as the bare key does -- measured, not assumed."""
+    def test_acknowledging_does_not_suppress_it_and_names_workarounds(self, plan):
         blockers = check_export_safety(
-            plan.decisions, {}, _KEY_ONE_LANE_INPUT, _bits_vmapped, NATIVE
-        )
-        assert any(b.rule == self.RULE for b in blockers)
-
-    def test_four_lane_vmap_is_not_refused(self, plan):
-        """Over-refusal guard: >=2 lanes is bit-exact through IREE and must pass.
-
-        The companion assertion proves this case traces and wraps a key at all,
-        so the clean result reflects the lane count rather than a program the
-        gate never managed to look at.
-        """
-        assert _unbatched_random_wrap_count(_bits_vmapped, _KEY_FOUR_LANE_INPUT) == 0
-        assert _unbatched_random_wrap_count(_bits_vmapped, _KEY_ONE_LANE_INPUT) == 1
-        blockers = check_export_safety(
-            plan.decisions, {}, _KEY_FOUR_LANE_INPUT, _bits_vmapped, NATIVE
-        )
-        assert not any(b.rule == self.RULE for b in blockers)
-
-    def test_constant_key_is_not_refused(self, plan):
-        """The load-bearing guard.
-
-        A constant key produces a jaxpr identical to the input-key case at the
-        random_* level, and stays exact through IREE even with const-eval
-        disabled. Matching the primitive alone would fire here and block a
-        working model; only the provenance test keeps this clean.
-        """
-        assert _unbatched_random_wrap_count(_bits_from_const_key, _OP_INPUT) == 1
-        blockers = check_export_safety(plan.decisions, {}, _OP_INPUT, _bits_from_const_key, NATIVE)
-        assert not any(b.rule == self.RULE for b in blockers)
-
-    def test_split_of_an_input_key_is_refused(self, plan):
-        """Split emits no random_bits, so a random_bits-keyed rule would miss it."""
-        blockers = check_export_safety(
-            plan.decisions, {}, _KEY_INPUT, _split_from_key_input, NATIVE
-        )
-        assert any(b.rule == self.RULE for b in blockers)
-
-    def test_nested_in_a_jit_is_still_caught(self, plan):
-        blockers = check_export_safety(
-            plan.decisions, {}, _KEY_INPUT, _bits_from_key_input_in_jit, NATIVE
-        )
-        assert any(b.rule == self.RULE for b in blockers)
-
-    def test_acknowledged_suppresses_it(self, plan):
-        suppressed = check_export_safety(
             plan.decisions,
             {},
-            _KEY_INPUT,
-            _bits_from_key_input,
+            _KEY_ONE_LANE_INPUT,
+            _bits_vmapped_2d,
             NATIVE,
-            acknowledged=frozenset({"unbatched-threefry-key"}),
+            acknowledged=frozenset({self.RULE}),
         )
-        assert not any(b.rule == self.RULE for b in suppressed)
+        assert any(b.rule == self.RULE for b in blockers)
+        with pytest.raises(UnsupportedOperationError, match=self.RULE) as excinfo:
+            validate_export_safe(
+                plan.decisions,
+                {},
+                _KEY_ONE_LANE_INPUT,
+                _bits_vmapped_2d,
+                NATIVE,
+                acknowledged=frozenset({self.RULE}),
+            )
+        msg = str(excinfo.value)
+        assert "jax_threefry_partitionable" in msg
+        assert "reshape" in msg
 
-    def test_validate_raises_and_names_a_workaround(self, plan):
-        with pytest.raises(UnsupportedOperationError, match="jax_threefry_partitionable"):
-            validate_export_safe(plan.decisions, {}, _KEY_INPUT, _bits_from_key_input, NATIVE)
+    @pytest.mark.parametrize(
+        ("fn", "inputs"),
+        [
+            (_bits_vmapped_0d, _KEY_ONE_LANE_INPUT),
+            (_bits_vmapped, _KEY_ONE_LANE_INPUT),
+            (_bits_vmapped_flat_reshaped, _KEY_ONE_LANE_INPUT),
+            (_split_vmapped_1d, _KEY_ONE_LANE_INPUT),
+            (_bits_vmapped_2d, _KEY_TWO_LANE_INPUT),
+            (_bits_nested_vmapped_2d, _KEY_NESTED_TWO_ONE_INPUT),
+            (_bits_nested_vmapped_2d, _KEY_NESTED_ONE_TWO_INPUT),
+            (_bits_from_key_input_2d, _KEY_INPUT),
+        ],
+    )
+    def test_over_refusal_guards_are_clean(self, plan, fn, inputs):
+        assert _count_rng_eqns(fn, inputs) >= 1
+        blockers = check_export_safety(plan.decisions, {}, inputs, fn, NATIVE)
+        assert not any(b.rule == self.RULE for b in blockers)
+
+    def test_non_partitionable_threefry_is_not_blocked(self, plan):
+        with jax.threefry_partitionable(False):
+            assert _count_rng_eqns(_bits_vmapped_2d, _KEY_ONE_LANE_INPUT) >= 1
+            blockers = check_export_safety(
+                plan.decisions, {}, _KEY_ONE_LANE_INPUT, _bits_vmapped_2d, NATIVE
+            )
+        assert blockers == []
+
+    def test_onnx_emits_onnx_in_graph_rng_not_iree_rule(self, plan):
+        blockers = check_export_safety(
+            plan.decisions, {}, _KEY_ONE_LANE_INPUT, _bits_vmapped_2d, ONNX
+        )
+        rules = {b.rule for b in blockers}
+        assert "onnx-in-graph-rng" in rules
+        assert self.RULE not in rules
+
+
+class TestIree314RngRealToolchain:
+    """Real compiler/runtime verification on IREE >= 3.14."""
+
+    def test_retired_iree311_rng_cases_execute_bit_exact(self):
+        pytest.importorskip("iree.compiler")
+        pytest.importorskip("iree.runtime")
+
+        def split_perm(keys):
+            def one(k):
+                k1, k2 = jax.random.split(k)
+                return jax.random.permutation(k1, jnp.arange(64)), jax.random.bits(
+                    k2, (4,), dtype=jnp.uint32
+                )
+
+            return jax.vmap(one)(keys)
+
+        keys_arr = np.arange(8, dtype=np.uint32).reshape(4, 2)
+        mlir_perm = jax.export.export(jax.jit(split_perm))(
+            jax.ShapeDtypeStruct(keys_arr.shape, keys_arr.dtype)
+        ).mlir_module()
+        compiled_perm = compile_for_target(mlir_perm, NATIVE)
+        expected_perm, expected_bits = jax.jit(split_perm)(jnp.asarray(keys_arr))
+        got_perm, got_bits = run_native_vmfb(compiled_perm.path, keys_arr)
+        np.testing.assert_array_equal(np.asarray(got_perm), np.asarray(expected_perm))
+        np.testing.assert_array_equal(np.asarray(got_bits), np.asarray(expected_bits))
+
+        bare_key = np.array([0, 7], dtype=np.uint32)
+        mlir_bare = jax.export.export(jax.jit(_bits_from_key_input))(
+            jax.ShapeDtypeStruct(bare_key.shape, bare_key.dtype)
+        ).mlir_module()
+        compiled_bare = compile_for_target(mlir_bare, NATIVE)
+        expected_bare = np.asarray(jax.jit(_bits_from_key_input)(jnp.asarray(bare_key)))
+        got_bare = np.asarray(run_native_vmfb(compiled_bare.path, bare_key))
+        np.testing.assert_array_equal(got_bare, expected_bare)
+
+    def test_single_lane_batched_rng_crashes_compile_and_workarounds_match_jax(self):
+        pytest.importorskip("iree.compiler")
+        pytest.importorskip("iree.runtime")
+
+        one_lane_key = np.array([[0, 7]], dtype=np.uint32)
+        crashing_mlir = jax.export.export(jax.jit(_bits_vmapped_2d))(
+            jax.ShapeDtypeStruct(one_lane_key.shape, one_lane_key.dtype)
+        ).mlir_module()
+        with pytest.raises(
+            CompileError, match="expected rank to be smaller or equal to the other rank"
+        ):
+            compile_for_target(crashing_mlir, NATIVE)
+
+        two_lane_key = np.array([[0, 7], [1, 9]], dtype=np.uint32)
+        for fn, concrete, partitionable in (
+            (_bits_vmapped_2d, two_lane_key, True),
+            (_bits_vmapped_flat_reshaped, one_lane_key, True),
+            (_bits_vmapped_2d, one_lane_key, False),
+        ):
+            with jax.threefry_partitionable(partitionable):
+                mlir = jax.export.export(jax.jit(fn))(
+                    jax.ShapeDtypeStruct(concrete.shape, concrete.dtype)
+                ).mlir_module()
+                expected = np.asarray(jax.jit(fn)(jnp.asarray(concrete)))
+            compiled = compile_for_target(mlir, NATIVE)
+            got = np.asarray(run_native_vmfb(compiled.path, concrete))
+            np.testing.assert_array_equal(got, expected)

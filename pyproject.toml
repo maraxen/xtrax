@@ -88,8 +88,11 @@ pack = [ "zstandard>=0.23",]
 data = [ "grain>=0.2.0", "absl-py>=2.0.0",]
 # Pins reconciled against a real resolver on py3.13, 2026-09-01 (exit 0 alongside
 # the core jax pin) -- see .praxia/docs/research/260901_webgpu-export-measurement-pass.md.
+# Bumped to >=3.14,<4 (2026-12-09): fixes iree-org/iree#24927 (split-derived-key
+# miscompile behind #5109/#5093) and iree-org/iree#24929 (unbatched threefry runtime
+# abort), verified across IREE 3.11.0-3.14.0.
 export-runtime = [
-  "iree-base-runtime>=3.11,<4",
+  "iree-base-runtime>=3.14,<4",
   # Pinned to the 1.x line rather than the >=0.24,<2 range this started as. That
   # range spans the 0.x -> 1.x major break, so a fresh resolve moved silently
   # between API generations (measured floating to 1.29.0). src/xtrax/export/
@@ -100,7 +103,7 @@ export-runtime = [
 ]
 export = [
   "xtrax[export-runtime]",
-  "iree-base-compiler>=3.11,<4",
+  "iree-base-compiler>=3.14,<4",
 ]
 # The `onnx` export target (xtrax.export.onnx): jax2onnx -> ONNX Runtime. No IREE.
 # The jax2onnx floor is load-bearing, not a freshness preference: 0.16.1 builds

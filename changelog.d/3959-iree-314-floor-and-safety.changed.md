@@ -1,0 +1,2 @@
+- Bumped `xtrax[export]` (`iree-base-compiler`) and `xtrax[export-runtime]` (`iree-base-runtime`) floors to `>=3.14,<4`, retiring the IREE 3.11 `"random-permutation"` and `"unbatched-threefry-key"` plan-time safety blockers.
+- Added the unsuppressible `"single-lane-batched-rng"` plan-time safety blocker in `xtrax.export.safety` to catch IREE 3.14's `BubbleUpExpandShapesPass` compile failure on single-lane batched threefry draws/splits of rank >= 2 (`error: expected rank to be smaller or equal to the other rank.`).

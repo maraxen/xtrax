@@ -91,10 +91,13 @@ trip count — convert to `Scan` with a static length) raise `UnsupportedStrateg
 `jax2onnx.to_onnx` on the composed callable and `verify_onnx_parity` runs the file on ORT.
 
 - **Op rules are keyed on `Target.backend`.** IREE's `sort-stability`, `unlegalizable-op`
-  (`lax.top_k`), `random-permutation` and `unbatched-threefry-key` do not apply to `ONNX` —
-  those constructs were measured exact on ORT. `ONNX` instead refuses any JAX RNG primitive
-  (`onnx-in-graph-rng`, unsuppressible): jax2onnx turns `jax.random` draws into ONNX
-  `RandomUniform`, which ignores the key. Feed random values in from the host.
+  (`lax.top_k`), and `single-lane-batched-rng` (`BubbleUpExpandShapesPass` rank
+  crash on 1-lane batched threefry draws/splits of rank >= 2) do not apply to
+  `ONNX` — `sort-stability` and `lax.top_k` were measured exact on ORT, and
+  `single-lane-batched-rng` is IREE-specific. `ONNX` instead refuses any JAX RNG
+  primitive (`onnx-in-graph-rng`, unsuppressible): jax2onnx turns `jax.random`
+  draws into ONNX `RandomUniform`, which ignores the key. Feed random values in
+  from the host.
 - **Parity is per leaf and exact for integers/bools on every backend**
   (`compare_leaves`), and a dtype change fails it (`LeafParityResult.dtype_mismatches`).
 - **The dtype gate judges outputs on every target, and each op on ONNX**: bf16
@@ -113,7 +116,7 @@ trip count — convert to `Scan` with a static length) raise `UnsupportedStrateg
 ## WebGPU: there is no gate, on purpose
 
 IREE's Vulkan HAL passes dispatch parameters through push constants, which are not a WebGPU
-capability, so naga rejects every SPIR-V module IREE emits. IREE 3.11 has no webgpu backend and
+capability, so naga rejects every SPIR-V module IREE emits. IREE 3.14 has no webgpu backend and
 no flag removes them. A gate *could* be made green by enabling wgpu's native-only `immediates`
 feature — a passing check that establishes nothing about browsers, which is why none was built.
 `VULKAN_SPIRV` therefore ships as `CODEGEN_ONLY`. Do not read SPIR-V emission as browser
