@@ -189,7 +189,6 @@ path = "src/xtrax/__init__.py"
 testpaths = [ "tests", "benchmarks",]
 python_files = [ "test_*.py", "*_test.py", "bench_*.py",]
 asyncio_mode = "auto"
-addopts = "--cov=xtrax --cov-report=term-missing --cov-report=html:.coverage_html --cov-branch"
 
 [tool.coverage.run]
 source = [ "xtrax",]

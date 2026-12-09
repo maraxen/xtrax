@@ -1,5 +1,6 @@
 """Smoke: audit-deterministic recipe and CI wiring (N5.1)."""
 
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,7 +21,7 @@ def test_justfile_defines_audit_deterministic_recipe() -> None:
         "audit-project-hygiene",
         "audit-added-types-diff",
         "pytest tests/audit/",
-        "audit-coverage-dag",
+        "audit-coverage-dag-contract",
         "audit-bootstrap-dry",
         "audit-ruff-schedule",
         "validate-capability-registry",
@@ -77,3 +78,10 @@ def test_justfile_defines_audit_compiler_boundary() -> None:
 def test_ci_yml_runs_tier2_eda_coverage_gate() -> None:
     text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "just audit-coverage-tier2" in text
+
+
+def test_audit_deterministic_uses_coverage_dag_contract_not_full_run() -> None:
+    text = (ROOT / "Justfile").read_text(encoding="utf-8")
+    det_recipe = text.split("audit-deterministic:", 1)[1].split("\n# Port validation gates", 1)[0]
+    assert "just audit-coverage-dag-contract" in det_recipe
+    assert not re.search(r"just\s+audit-coverage-dag(?!-)\b", det_recipe)

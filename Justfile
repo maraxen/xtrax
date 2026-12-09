@@ -296,6 +296,10 @@ audit-release-readiness-contract:
 audit-release-readiness: audit-release-readiness-contract
     uv run python scripts/audit_release_readiness.py
 
+audit-coverage-dag-contract:
+    uv run --no-sync python scripts/audit_coverage_dag.py --check-only
+    uv run --no-sync pytest tests/distribution/test_coverage_dag.py -v
+
 audit-coverage-dag:
     uv run python scripts/audit_coverage_dag.py
     uv run pytest tests/distribution/test_coverage_dag.py -v
@@ -335,7 +339,7 @@ audit-orphan-recipes:
 # CI-safe deterministic track (N5.1): foundation gates + contract tests, no live judgment gates.
 audit-deterministic: audit-imports audit-no-future-annotations audit-jaxlint audit-jax-purity-gate audit-telemetry-coverage audit-substrate-lock audit-wave1-load-bearing audit-jax-pin audit-coverage-hygiene audit-version-wheel audit-packaging-metadata audit-public-api audit-project-hygiene audit-narrative-docs audit-output-sink-docs audit-docs-build-contract audit-publish-oidc audit-release-readiness-contract audit-added-types-diff audit-dataclass-shape-diff audit-orphan-recipes
     uv run pytest tests/audit/ -v
-    just audit-coverage-dag
+    just audit-coverage-dag-contract
     just audit-bootstrap-dry
     just audit-ruff-schedule
     just validate-capability-registry
