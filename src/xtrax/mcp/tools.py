@@ -366,9 +366,9 @@ def xtrax_ledger(
     try:
         root_path = resolve_root(root)
         if action == "list":
-            rows = list(iter_rows(root_path))
-            if limit > 0:
-                rows = rows[-limit:]
+            if limit < 1:
+                return _err("xtrax_ledger", "ValueError", f"limit must be >= 1, got {limit}")
+            rows = list(iter_rows(root_path))[-limit:]
             return _ok(
                 "xtrax_ledger",
                 {
@@ -394,10 +394,13 @@ def xtrax_ledger(
     )
 
 
-def _resolve_git_rev(rev: str) -> str:
+def _resolve_git_rev(rev: str, *, cwd: Path | None = None) -> str:
     """Resolve a git revision string in the working tree or raise ``ValueError``."""
+    if not isinstance(rev, str) or not rev or rev.startswith("-"):
+        raise ValueError(f"invalid git revision {rev!r}")
     out = subprocess.run(
-        ["git", "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
+        ["git", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{rev}^{{commit}}"],
+        cwd=str(cwd) if cwd is not None else None,
         capture_output=True,
         text=True,
         check=False,
@@ -458,12 +461,13 @@ def xtrax_profile_check(
     stale = False
     freshness_verified = False
     if sha is not None:
+        record_dir = Path(record_path).resolve().parent
         try:
-            expected_sha = _resolve_git_rev(sha)
+            expected_sha = _resolve_git_rev(sha, cwd=record_dir)
             if _HEX40_RE.fullmatch(record.git_sha):
                 record_sha = record.git_sha
             elif _HEX_SHORT_RE.fullmatch(record.git_sha):
-                record_sha = _resolve_git_rev(record.git_sha)
+                record_sha = _resolve_git_rev(record.git_sha, cwd=record_dir)
             else:
                 raise ValueError(f"record git_sha {record.git_sha!r} is not a hex commit sha")
         except ValueError as exc:

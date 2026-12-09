@@ -161,11 +161,11 @@ def parse_hlo_op_counts(hlo_text: str) -> dict[str, int]:
 
 def _format_xla_token(token: str) -> str:
     """Format one ``XLA_FLAGS`` token so ``--flag`` prefix is never single-quoted."""
-    if not any(ch.isspace() for ch in token):
+    if not any(ch.isspace() or ch in ('"', "'", "\\") for ch in token):
         return token
     if token.startswith("--") and "=" in token:
         key, val = token.split("=", 1)
-        escaped = val.replace('"', '\\"')
+        escaped = val.replace("\\", "\\\\").replace('"', '\\"')
         return f'{key}="{escaped}"'
     return shlex.quote(token)
 

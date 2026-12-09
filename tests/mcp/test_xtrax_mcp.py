@@ -11,7 +11,6 @@ import jax.numpy as jnp
 import pytest
 
 import xtrax
-import xtrax.mcp as xtrax_mcp
 from xtrax.composition.graph import HostPrepGraph, HostPrepGraphNode
 from xtrax.composition.serialize import dump_graph
 from xtrax.inference.config import AxisOverride, axis_config
@@ -158,6 +157,10 @@ def test_xtrax_ledger_read_only_and_rejects_compact(tmp_path: Path) -> None:
     assert refused_compact["ok"] is False
     assert refused_compact["error"]["type"] == "ReadOnlyViolation"
 
+    bad_limit = xtrax_ledger("list", root=str(root), limit=0)
+    assert bad_limit["ok"] is False
+    assert bad_limit["error"]["type"] == "ValueError"
+
 
 def test_xtrax_profile_check_valid_stale_and_flagged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -189,7 +192,8 @@ def test_xtrax_profile_check_valid_stale_and_flagged(
     assert "dispatch_count" in unverified["result"]["permitted_claims"]
 
     monkeypatch.setattr(
-        "xtrax.mcp.tools._resolve_git_rev", lambda rev: head_sha if rev == "HEAD" else other_sha
+        "xtrax.mcp.tools._resolve_git_rev",
+        lambda rev, **_: head_sha if rev == "HEAD" else other_sha,
     )
     ok_res = xtrax_profile_check(str(rec_path), sha="HEAD")
     assert ok_res["ok"] is True
@@ -266,4 +270,3 @@ def test_cli_and_server_contract(
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    assert xtrax_mcp.__version__ if hasattr(xtrax_mcp, "__version__") else True
