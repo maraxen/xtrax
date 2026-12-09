@@ -210,8 +210,8 @@ def audit_output_sink_docs(
         doctest_paths = [str(root / rel) for rel in config.doctest_modules]
         result = subprocess.run(
             [
-                "uv",
-                "run",
+                sys.executable,
+                "-m",
                 "pytest",
                 "--doctest-modules",
                 *doctest_paths,

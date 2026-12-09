@@ -131,7 +131,7 @@ jobs:
     needs: already-tested
     if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -164,23 +164,6 @@ jobs:
           uv run python scripts/assemble_changelog.py --check
           uv run python scripts/assemble_changelog.py --check-new-modules --base-ref origin/main
 
-      - name: Tier1 tests with coverage gate
-        # tests/cli/test_plugin_snapshot.py runs under tier1 (tests/). Its drift
-        # check is enforced only on release PRs; feature PRs do not commit
-        # src/xtrax/agent_plugin.json. github.head_ref is empty on push events.
-        env:
-          XTRAX_ENFORCE_PLUGIN_SNAPSHOT: ${{ startsWith(github.head_ref, 'chore/release-') && '1' || '0' }}
-        run: |
-          set +e
-          just audit-coverage-tier1
-          status=$?
-          set -e
-          uv run --no-sync python scripts/ci_test_summary.py \
-            --step "Tier1 core tests & coverage" \
-            --coverage-report .praxia/coverage_last_measured.json \
-            --tier tier1_core \
-            --exit-code "$status"
-
       - name: Tier2 EDA tests with coverage gate
         run: |
           set +e
@@ -205,6 +188,100 @@ jobs:
             --junit-xml junit-doctest.xml \
             --exit-code "$status"
 
+  tier1-shard:
+    needs: already-tested
+    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@v3
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: uv sync --extra dev --extra io --extra plugin --extra pack
+
+      - name: Tier1 core shard ${{ matrix.shard }}
+        # tests/cli/test_plugin_snapshot.py runs under tier1 (tests/). Its drift
+        # check is enforced only on release PRs; feature PRs do not commit
+        # src/xtrax/agent_plugin.json. github.head_ref is empty on push events.
+        env:
+          XTRAX_ENFORCE_PLUGIN_SNAPSHOT: ${{ startsWith(github.head_ref, 'chore/release-') && '1' || '0' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/cov"
+          set +e
+          uv run --no-sync python scripts/audit_coverage_dag.py \
+            --tier tier1_core \
+            --shard-index ${{ matrix.shard }} \
+            --shard-count 5 \
+            --cov-data-out "$RUNNER_TEMP/cov/.coverage.shard-${{ matrix.shard }}" \
+            --junit-xml "$RUNNER_TEMP/cov/junit-tier1-shard-${{ matrix.shard }}.xml" \
+            --no-sync
+          status=$?
+          set -e
+          uv run --no-sync python scripts/ci_test_summary.py \
+            --step "Tier1 core shard ${{ matrix.shard }}" \
+            --junit-xml "$RUNNER_TEMP/cov/junit-tier1-shard-${{ matrix.shard }}.xml" \
+            --exit-code "$status"
+
+      - name: Upload tier1 shard coverage and JUnit artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: tier1-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/cov
+          include-hidden-files: true
+          retention-days: 1
+
+  tier1-coverage-gate:
+    needs: [already-tested, tier1-shard]
+    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' && contains(fromJSON('["success","failure"]'), needs.tier1-shard.result) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v3
+        with:
+          python-version: "3.13"
+
+      - name: Install just
+        run: uv tool install rust-just
+
+      - name: Install dev dependencies
+        run: uv sync --extra dev --extra io
+
+      - name: Download tier1 shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: tier1-shard-*
+          merge-multiple: true
+          path: .praxia/cache/tier1-shards
+
+      - name: Tier1 tests with coverage gate
+        run: |
+          set +e
+          just audit-coverage-tier1 --combine-shards .praxia/cache/tier1-shards --expected-shards 5 --no-sync
+          status=$?
+          set -e
+          if [ "${{ needs.tier1-shard.result }}" != "success" ] && [ "$status" -eq 0 ]; then
+            echo "::error::tier1-shard failed (result=${{ needs.tier1-shard.result }}); failing tier1-coverage-gate closed."
+            status=1
+          fi
+          uv run --no-sync python scripts/ci_test_summary.py \
+            --step "Tier1 core tests & coverage" \
+            --coverage-report .praxia/coverage_last_measured.json \
+            --tier tier1_core \
+            --exit-code "$status"
+
   dependency-floors:
     # Resolves core + io + cli at their DECLARED FLOORS (uv --resolution
     # lowest-direct), asserts each floor is actually what got installed, and runs
@@ -216,7 +293,11 @@ jobs:
     needs: already-tested
     if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4
 
@@ -243,18 +324,21 @@ jobs:
         env:
           OMP_NUM_THREADS: "4"
         run: |
+          case "${{ matrix.shard }}" in
+            0) targets=(tests/training tests/checkpoint tests/scripts/test_check_dependency_floors.py) ;;
+            1) targets=(tests/inference tests/stages tests/transforms tests/distributed) ;;
+            2) targets=(tests/tiling tests/engine tests/run tests/telemetry tests/data tests/cli) ;;
+            *) echo "::error::Unknown dependency-floors shard: ${{ matrix.shard }}"; exit 1 ;;
+          esac
           set +e
           .venv-floors/bin/python -m pytest -q -o addopts="" -p no:cacheprovider \
-            --junitxml=junit-dependency-floors.xml \
-            tests/checkpoint tests/training tests/engine tests/run tests/stages \
-            tests/tiling tests/inference tests/transforms \
-            tests/distributed tests/telemetry tests/data tests/cli \
-            tests/scripts/test_check_dependency_floors.py
+            --junitxml=junit-dependency-floors-${{ matrix.shard }}.xml \
+            "${targets[@]}"
           status=$?
           set -e
           .venv-floors/bin/python scripts/ci_test_summary.py \
-            --step "Dependency floors tests" \
-            --junit-xml junit-dependency-floors.xml \
+            --step "Dependency floors tests (shard ${{ matrix.shard }})" \
+            --junit-xml junit-dependency-floors-${{ matrix.shard }}.xml \
             --exit-code "$status"
 
   no-equinox:
@@ -589,6 +673,8 @@ jobs:
       - controller-changes
       - audit-deterministic
       - lint-format-type-test
+      - tier1-shard
+      - tier1-coverage-gate
       - dependency-floors
       - no-equinox
       - node-py39
@@ -597,7 +683,7 @@ jobs:
       - export-runtime-only
       - audit-port
       - wheel-smoke
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && needs.already-tested.result == 'success' && needs.port-changes.result == 'success' && needs.controller-changes.result == 'success' && needs.audit-deterministic.result == 'success' && needs.lint-format-type-test.result == 'success' && needs.dependency-floors.result == 'success' && needs.no-equinox.result == 'success' && needs.node-py39.result == 'success' && needs.controller-tests.result == 'success' && needs.export-toolchain-tests.result == 'success' && needs.export-runtime-only.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.audit-port.result) && contains(fromJSON('["success","skipped"]'), needs.wheel-smoke.result) }}
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && needs.already-tested.result == 'success' && needs.port-changes.result == 'success' && needs.controller-changes.result == 'success' && needs.audit-deterministic.result == 'success' && needs.lint-format-type-test.result == 'success' && needs.tier1-shard.result == 'success' && needs.tier1-coverage-gate.result == 'success' && needs.dependency-floors.result == 'success' && needs.no-equinox.result == 'success' && needs.node-py39.result == 'success' && needs.controller-tests.result == 'success' && needs.export-toolchain-tests.result == 'success' && needs.export-runtime-only.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.audit-port.result) && contains(fromJSON('["success","skipped"]'), needs.wheel-smoke.result) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

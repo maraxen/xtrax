@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 from unittest.mock import patch
@@ -94,9 +95,7 @@ def test_audit_docs_plumbing_fails_when_workflow_missing(tmp_path: Path) -> None
 def test_main_check_only_exits_zero() -> None:
     result = subprocess.run(
         [
-            "uv",
-            "run",
-            "python",
+            sys.executable,
             "scripts/audit_docs_plumbing.py",
             "--check-only",
         ],

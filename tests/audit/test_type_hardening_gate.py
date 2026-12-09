@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -277,9 +278,7 @@ def test_audit_type_hardening_gate_cli_exits_zero_on_fixture(tmp_path: Path) -> 
 
     result = subprocess.run(
         [
-            "uv",
-            "run",
-            "python",
+            sys.executable,
             "scripts/audit_type_hardening_gate.py",
             str(pkg),
             "--baseline-path",

@@ -3,6 +3,7 @@
 import importlib.metadata
 import json
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -182,9 +183,7 @@ def test_audit_trace_counts_runs_configured_probe(tmp_path: Path, monkeypatch) -
 def test_script_subprocess_on_repo_template_exits_zero() -> None:
     result = subprocess.run(
         [
-            "uv",
-            "run",
-            "python",
+            sys.executable,
             "scripts/audit_port_trace_count.py",
         ],
         cwd=ROOT,

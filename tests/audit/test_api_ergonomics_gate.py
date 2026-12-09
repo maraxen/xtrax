@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -268,9 +269,7 @@ def test_audit_api_ergonomics_gate_cli_exits_zero_on_clean_tree(
 
     result = subprocess.run(
         [
-            "uv",
-            "run",
-            "python",
+            sys.executable,
             "scripts/audit_api_ergonomics_gate.py",
             str(pkg),
             "--baseline-path",

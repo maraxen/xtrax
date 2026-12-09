@@ -5,25 +5,25 @@ audit-imports:
     uv run --extra dev lint-imports
 
 audit-no-future-annotations:
-    uv run pytest tests/audit/test_no_future_annotations.py -v
+    uv run --no-sync pytest tests/audit/test_no_future_annotations.py -v
 
 audit-jaxlint:
-    uv run python scripts/audit_jaxlint_json.py --performance-only
+    uv run --no-sync python scripts/audit_jaxlint_json.py --performance-only
 
 audit-substrate-lock:
-    uv run ruff check scripts/audit_substrate_lock.py tests/audit/test_substrate_lock.py
-    uv run pytest tests/audit/test_substrate_lock.py -v
-    uv run python scripts/audit_substrate_lock.py
+    uv run --no-sync ruff check scripts/audit_substrate_lock.py tests/audit/test_substrate_lock.py
+    uv run --no-sync pytest tests/audit/test_substrate_lock.py -v
+    uv run --no-sync python scripts/audit_substrate_lock.py
 
 audit-wave1-load-bearing:
-    uv run ruff check scripts/audit_wave1_load_bearing.py tests/audit/test_wave1_load_bearing.py
-    uv run pytest tests/audit/test_wave1_load_bearing.py -v
-    uv run python scripts/audit_wave1_load_bearing.py
+    uv run --no-sync ruff check scripts/audit_wave1_load_bearing.py tests/audit/test_wave1_load_bearing.py
+    uv run --no-sync pytest tests/audit/test_wave1_load_bearing.py -v
+    uv run --no-sync python scripts/audit_wave1_load_bearing.py
 
 audit-jax-pin:
-    uv run ruff check scripts/audit_jax_pin.py src/xtrax/stages/_callback.py tests/stages/test_callback.py
-    uv run pytest tests/stages/test_callback.py -v
-    uv run python scripts/audit_jax_pin.py
+    uv run --no-sync ruff check scripts/audit_jax_pin.py src/xtrax/stages/_callback.py tests/stages/test_callback.py
+    uv run --no-sync pytest tests/stages/test_callback.py -v
+    uv run --no-sync python scripts/audit_jax_pin.py
 
 # Local-only verification (praxia/bathos CLIs not installed in CI; not wired into release_readiness.toml)
 audit-plugin-manifest:
@@ -54,9 +54,9 @@ audit-routing-contract:
     uv run pytest tests/audit/test_routing_toml.py tests/audit/test_routing_engine.py -v
 
 audit-telemetry-coverage:
-    uv run python scripts/audit_telemetry_coverage.py
-    uv run ruff check src/xtrax/telemetry/ scripts/audit_telemetry_coverage.py
-    uv run pytest tests/audit/test_telemetry_coverage_gate.py tests/telemetry/ -q
+    uv run --no-sync python scripts/audit_telemetry_coverage.py
+    uv run --no-sync ruff check src/xtrax/telemetry/ scripts/audit_telemetry_coverage.py
+    uv run --no-sync pytest tests/audit/test_telemetry_coverage_gate.py -q
 
 audit-tombstone-contract:
     uv run ruff check src/xtrax/tombstone.py tests/audit/test_tombstone_ledger.py src/xtrax/findings.py
@@ -72,9 +72,9 @@ audit-correctness-gate:
     uv run python scripts/audit_correctness_gate.py --no-write-baseline
 
 audit-jax-purity-gate:
-    uv run ruff check src/xtrax/jaxlint_runner.py src/xtrax/devtools/gates/jax_purity.py scripts/audit_jax_purity_gate.py tests/audit/test_jax_purity_gate.py
-    uv run pytest tests/audit/test_jax_purity_gate.py tests/audit/test_correctness_gate.py -v
-    uv run python scripts/audit_jax_purity_gate.py --no-write-baseline
+    uv run --no-sync ruff check src/xtrax/jaxlint_runner.py src/xtrax/devtools/gates/jax_purity.py scripts/audit_jax_purity_gate.py tests/audit/test_jax_purity_gate.py
+    uv run --no-sync pytest tests/audit/test_jax_purity_gate.py tests/audit/test_correctness_gate.py -v
+    uv run --no-sync python scripts/audit_jax_purity_gate.py --no-write-baseline
 
 audit-type-hardening-gate:
     uv run ruff check src/xtrax/devtools/gates/type_hardening.py scripts/audit_type_hardening_gate.py tests/audit/test_type_hardening_gate.py tests/audit/test_beartype_hook.py tests/conftest.py src/xtrax/devtools/_beartype_probe.py
@@ -82,17 +82,17 @@ audit-type-hardening-gate:
     uv run python scripts/audit_type_hardening_gate.py --no-write-baseline
 
 audit-added-types-diff:
-    uv run ruff check src/xtrax/devtools/gates/added_types_diff.py scripts/audit_added_types_diff.py tests/audit/test_added_types_diff.py
-    uv run pytest tests/audit/test_added_types_diff.py -v
-    uv run python scripts/audit_added_types_diff.py --no-emit
+    uv run --no-sync ruff check src/xtrax/devtools/gates/added_types_diff.py scripts/audit_added_types_diff.py tests/audit/test_added_types_diff.py
+    uv run --no-sync pytest tests/audit/test_added_types_diff.py -v
+    uv run --no-sync python scripts/audit_added_types_diff.py --no-emit
 
 # #5090: a shipped public dataclass's field shape (removed/renamed/retyped fields,
 # lost defaults, new required fields) must not change without a CHANGELOG line
 # naming the class. added-types-diff audits annotations only, never fields.
 audit-dataclass-shape-diff:
-    uv run ruff check src/xtrax/devtools/gates/dataclass_shape_diff.py src/xtrax/devtools/wheel_contents.py scripts/audit_dataclass_shape_diff.py tests/audit/test_dataclass_shape_diff.py
-    uv run pytest tests/audit/test_dataclass_shape_diff.py -v
-    uv run python scripts/audit_dataclass_shape_diff.py
+    uv run --no-sync ruff check src/xtrax/devtools/gates/dataclass_shape_diff.py src/xtrax/devtools/wheel_contents.py scripts/audit_dataclass_shape_diff.py tests/audit/test_dataclass_shape_diff.py
+    uv run --no-sync pytest tests/audit/test_dataclass_shape_diff.py -v
+    uv run --no-sync python scripts/audit_dataclass_shape_diff.py
 
 audit-performance-gate:
     uv run ruff check src/xtrax/devtools/gates/_trace_probe.py src/xtrax/devtools/gates/_performance_probes.py src/xtrax/devtools/gates/performance.py scripts/audit_performance_gate.py tests/audit/test_performance_gate.py
@@ -137,8 +137,8 @@ audit-bootstrap:
     uv run python scripts/audit_bootstrap.py
 
 audit-bootstrap-dry:
-    uv run ruff check src/xtrax/devtools/bootstrap.py scripts/audit_bootstrap.py tests/audit/test_bootstrap.py
-    uv run pytest tests/audit/test_bootstrap.py -v
+    uv run --no-sync ruff check src/xtrax/devtools/bootstrap.py scripts/audit_bootstrap.py tests/audit/test_bootstrap.py
+    uv run --no-sync pytest tests/audit/test_bootstrap.py -v
 
 audit-judgment:
     uv run ruff check src/xtrax/devtools/judgment.py scripts/audit_judgment.py tests/audit/test_judgment_dispatch.py
@@ -166,57 +166,57 @@ audit-docs-judgment:
     uv run python scripts/audit_docs_judgment.py --self-test --no-emit
 
 audit-ruff-schedule:
-    uv run ruff check src/xtrax/devtools/ruff_schedule.py scripts/audit_ruff_schedule.py tests/audit/test_ruff_schedule.py
-    uv run pytest tests/audit/test_ruff_schedule.py -v
-    uv run python scripts/audit_ruff_schedule.py
+    uv run --no-sync ruff check src/xtrax/devtools/ruff_schedule.py scripts/audit_ruff_schedule.py tests/audit/test_ruff_schedule.py
+    uv run --no-sync pytest tests/audit/test_ruff_schedule.py -v
+    uv run --no-sync python scripts/audit_ruff_schedule.py
 
 validate-capability-registry:
-    uv run python scripts/load_capability_registry.py
+    uv run --no-sync python scripts/load_capability_registry.py
 
 validate-node-metadata-schema:
     uv run python -c "import sys; sys.path.insert(0, 'scripts'); from load_capability_registry import load_node_metadata_schema; s=load_node_metadata_schema(); print(f'node metadata schema v{s.version} ({len(s.slots)} slots)')"
 
 validate-episodic-memory-contract:
-    uv run python scripts/load_episodic_memory_contract.py
+    uv run --no-sync python scripts/load_episodic_memory_contract.py
 
 audit-graph-auditor:
-    uv run ruff check scripts/graph_auditor.py tests/composition/conftest.py tests/composition/test_graph_auditor.py
-    uv run pytest tests/composition/test_graph_auditor.py -v
-    uv run python scripts/graph_auditor.py .praxia/composition/samples/valid_graph.json
+    uv run --no-sync ruff check scripts/graph_auditor.py tests/composition/conftest.py tests/composition/test_graph_auditor.py
+    uv run --no-sync pytest tests/composition/test_graph_auditor.py -v
+    uv run --no-sync python scripts/graph_auditor.py .praxia/composition/samples/valid_graph.json
 
 audit-compiler-boundary:
-    uv run ruff check scripts/audit_compiler_boundary.py tests/audit/test_compiler_boundary_gate.py
-    uv run pytest tests/audit/test_compiler_boundary_gate.py -v
-    uv run python scripts/audit_compiler_boundary.py
+    uv run --no-sync ruff check scripts/audit_compiler_boundary.py tests/audit/test_compiler_boundary_gate.py
+    uv run --no-sync pytest tests/audit/test_compiler_boundary_gate.py -v
+    uv run --no-sync python scripts/audit_compiler_boundary.py
 
 audit-bathos-independence:
-    uv run ruff check scripts/audit_bathos_independence.py tests/audit/test_bathos_independence_gate.py
-    uv run pytest tests/audit/test_bathos_independence_gate.py -v
-    uv run python scripts/audit_bathos_independence.py
+    uv run --no-sync ruff check scripts/audit_bathos_independence.py tests/audit/test_bathos_independence_gate.py
+    uv run --no-sync pytest tests/audit/test_bathos_independence_gate.py -v
+    uv run --no-sync python scripts/audit_bathos_independence.py
 
 audit-dispatch-independence:
-    uv run ruff check scripts/audit_dispatch_independence.py tests/audit/test_dispatch_independence_gate.py
-    uv run pytest tests/audit/test_dispatch_independence_gate.py -v
-    uv run python scripts/audit_dispatch_independence.py
+    uv run --no-sync ruff check scripts/audit_dispatch_independence.py tests/audit/test_dispatch_independence_gate.py
+    uv run --no-sync pytest tests/audit/test_dispatch_independence_gate.py -v
+    uv run --no-sync python scripts/audit_dispatch_independence.py
 
 audit-foundation: audit-imports audit-no-future-annotations audit-jaxlint
     uv run pytest tests/audit/ -v
 
 audit-coverage-hygiene:
-    uv run python scripts/audit_coverage_hygiene.py
-    uv run pytest tests/distribution/test_coverage_hygiene.py -v
+    uv run --no-sync python scripts/audit_coverage_hygiene.py
+    uv run --no-sync pytest tests/distribution/test_coverage_hygiene.py -v
 
 audit-version-wheel:
-    uv run python scripts/audit_version_wheel.py
-    uv run pytest tests/distribution/test_version_wheel.py -v
+    uv run --no-sync python scripts/audit_version_wheel.py
+    uv run --no-sync pytest tests/distribution/test_version_wheel.py -v
 
 audit-packaging-metadata:
-    uv run python scripts/audit_packaging_metadata.py
-    uv run pytest tests/distribution/test_packaging_metadata.py -v
+    uv run --no-sync python scripts/audit_packaging_metadata.py
+    uv run --no-sync pytest tests/distribution/test_packaging_metadata.py -v
 
 audit-public-api:
-    uv run python scripts/audit_public_api.py
-    uv run pytest tests/distribution/test_public_api.py -v
+    uv run --no-sync python scripts/audit_public_api.py
+    uv run --no-sync pytest tests/distribution/test_public_api.py -v
 
 # Contract half -- ruff, the whole test file, and the manifest/conf wiring check. Safe to
 # run inside a chain, which the full gate below still is not.
@@ -245,9 +245,9 @@ audit-public-api:
 # and by scripts/audit_project_hygiene.py, so a future edit that re-splits them
 # fails this gate rather than silently uninstalling beartype again.
 audit-docs-build-contract:
-    uv run ruff check scripts/audit_docs_plumbing.py tests/distribution/test_docs_plumbing.py
-    uv run pytest tests/distribution/test_docs_plumbing.py -v
-    uv run python scripts/audit_docs_plumbing.py --check-only
+    uv run --no-sync ruff check scripts/audit_docs_plumbing.py tests/distribution/test_docs_plumbing.py
+    uv run --no-sync pytest tests/distribution/test_docs_plumbing.py -v
+    uv run --no-sync python scripts/audit_docs_plumbing.py --check-only
 
 # Full gate: runs the real `sphinx-build -W -n` over the whole docs tree through the gate's
 # own entry point. It no longer mutates the shared venv (#131), so the old "never inside a
@@ -258,24 +258,24 @@ audit-docs-build: audit-docs-build-contract
     uv run python scripts/audit_docs_plumbing.py
 
 audit-project-hygiene:
-    uv run ruff check scripts/audit_project_hygiene.py tests/distribution/test_project_hygiene.py
-    uv run pytest tests/distribution/test_project_hygiene.py -v
-    uv run python scripts/audit_project_hygiene.py
+    uv run --no-sync ruff check scripts/audit_project_hygiene.py tests/distribution/test_project_hygiene.py
+    uv run --no-sync pytest tests/distribution/test_project_hygiene.py -v
+    uv run --no-sync python scripts/audit_project_hygiene.py
 
 audit-narrative-docs:
-    uv run ruff check scripts/audit_narrative_docs.py tests/distribution/test_narrative_docs.py
-    uv run pytest tests/distribution/test_narrative_docs.py -v
-    uv run python scripts/audit_narrative_docs.py
+    uv run --no-sync ruff check scripts/audit_narrative_docs.py tests/distribution/test_narrative_docs.py
+    uv run --no-sync pytest tests/distribution/test_narrative_docs.py -v
+    uv run --no-sync python scripts/audit_narrative_docs.py
 
 audit-output-sink-docs:
-    uv run ruff check scripts/audit_output_sink_docs.py tests/distribution/test_output_sink_docs.py
-    uv run pytest tests/distribution/test_output_sink_docs.py -v
-    uv run python scripts/audit_output_sink_docs.py
+    uv run --no-sync ruff check scripts/audit_output_sink_docs.py tests/distribution/test_output_sink_docs.py
+    uv run --no-sync pytest tests/distribution/test_output_sink_docs.py -v
+    uv run --no-sync python scripts/audit_output_sink_docs.py
 
 audit-publish-oidc:
-    uv run ruff check scripts/audit_publish_oidc.py tests/distribution/test_publish_oidc.py
-    uv run pytest tests/distribution/test_publish_oidc.py -v
-    uv run python scripts/audit_publish_oidc.py
+    uv run --no-sync ruff check scripts/audit_publish_oidc.py tests/distribution/test_publish_oidc.py
+    uv run --no-sync pytest tests/distribution/test_publish_oidc.py -v
+    uv run --no-sync python scripts/audit_publish_oidc.py
 
 audit-promotion-gate:
     uv run ruff check scripts/audit_promotion_gate.py tests/audit/test_promotion_gate_ci.py
@@ -287,8 +287,8 @@ audit-promotion-gate:
 # run by hand at release time and went unrun from 2026-07-02 to 2026-09-02,
 # during which it was red the whole time and nothing said so.
 audit-release-readiness-contract:
-    uv run ruff check scripts/audit_release_readiness.py tests/distribution/test_release_readiness.py
-    uv run pytest tests/distribution/test_release_readiness.py -v
+    uv run --no-sync ruff check scripts/audit_release_readiness.py tests/distribution/test_release_readiness.py
+    uv run --no-sync pytest tests/distribution/test_release_readiness.py -v
 
 # Full gate: adds the live probes (uv sync of prerequisite groups, PyPI and git
 # tag freshness), so it needs a network and is too slow for the per-commit
@@ -307,8 +307,8 @@ audit-coverage-dag:
 audit-coverage-dag-all:
     uv run python scripts/audit_coverage_dag.py --all-tiers
 
-audit-coverage-tier1:
-    uv run python scripts/audit_coverage_dag.py --tier tier1_core --enforce tier1_core
+audit-coverage-tier1 *args:
+    uv run --no-sync python scripts/audit_coverage_dag.py --tier tier1_core --enforce tier1_core {{args}}
 
 audit-coverage-tier2:
     uv run python scripts/audit_coverage_dag.py --tier tier2_eda --enforce tier2_eda
@@ -332,13 +332,13 @@ audit-coverage-tier4: audit-controller-types
 # .github/workflows/audit-orphans.yml runs the reported recipes weekly. That workflow does
 # not gate -- see its header, and #5002 for the phase that will.
 audit-orphan-recipes:
-    uv run ruff check scripts/audit_orphan_recipes.py tests/audit/test_orphan_recipes.py
-    uv run pytest tests/audit/test_orphan_recipes.py -v
-    uv run python scripts/audit_orphan_recipes.py --format report
+    uv run --no-sync ruff check scripts/audit_orphan_recipes.py tests/audit/test_orphan_recipes.py
+    uv run --no-sync pytest tests/audit/test_orphan_recipes.py -v
+    uv run --no-sync python scripts/audit_orphan_recipes.py --format report
 
 # CI-safe deterministic track (N5.1): foundation gates + contract tests, no live judgment gates.
 audit-deterministic: audit-imports audit-no-future-annotations audit-jaxlint audit-jax-purity-gate audit-telemetry-coverage audit-substrate-lock audit-wave1-load-bearing audit-jax-pin audit-coverage-hygiene audit-version-wheel audit-packaging-metadata audit-public-api audit-project-hygiene audit-narrative-docs audit-output-sink-docs audit-docs-build-contract audit-publish-oidc audit-release-readiness-contract audit-added-types-diff audit-dataclass-shape-diff audit-orphan-recipes
-    uv run pytest tests/audit/ -v
+    uv run --no-sync pytest tests/audit/ -v --ignore=tests/audit/test_added_types_diff.py --ignore=tests/audit/test_bathos_independence_gate.py --ignore=tests/audit/test_bootstrap.py --ignore=tests/audit/test_compiler_boundary_gate.py --ignore=tests/audit/test_correctness_gate.py --ignore=tests/audit/test_dataclass_shape_diff.py --ignore=tests/audit/test_dispatch_independence_gate.py --ignore=tests/audit/test_jax_purity_gate.py --ignore=tests/audit/test_no_future_annotations.py --ignore=tests/audit/test_orphan_recipes.py --ignore=tests/audit/test_ruff_schedule.py --ignore=tests/audit/test_substrate_lock.py --ignore=tests/audit/test_telemetry_coverage_gate.py --ignore=tests/audit/test_wave1_load_bearing.py
     just audit-coverage-dag-contract
     just audit-bootstrap-dry
     just audit-ruff-schedule
@@ -364,7 +364,7 @@ audit-port-parity:
     uv run pytest port/tests/ -v --tb=short
 
 audit-port-emit-contract:
-    uv run pytest tests/contract/test_port_emit_schema.py -v
+    uv run --no-sync pytest tests/contract/test_port_emit_schema.py -v
 
 audit-port-provenance:
     uv run --no-sync python scripts/audit_port_provenance.py

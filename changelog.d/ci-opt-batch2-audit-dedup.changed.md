@@ -1,0 +1,3 @@
+- Deduplicate `audit-deterministic` in `Justfile` by restricting `audit-telemetry-coverage` to `tests/audit/test_telemetry_coverage_gate.py`, ignoring the 14 sub-recipe audit test files in the final `pytest tests/audit/` pass, adding `--no-sync` to its prerequisite/body `uv run` calls, and parameterizing `audit-coverage-tier1 *args:`.
+- Switch `test_main_cli_generates_report_on_repo` (`tests/distribution/test_release_readiness.py`) to a minimal synthetic `release_readiness.toml` so CLI `--report-root` isolation and report formatting are verified without re-running all 18 repo gates.
+- Replace `uv run` subprocess calls in `scripts/audit_output_sink_docs.py` and 10 audit/distribution test files with `sys.executable`.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import textwrap
 import zipfile
 from email.message import EmailMessage
@@ -334,9 +335,7 @@ def test_audit_packaging_metadata_fails_when_wheel_metadata_missing_apache(
 def test_script_source_only_subprocess_exits_zero() -> None:
     result = subprocess.run(
         [
-            "uv",
-            "run",
-            "python",
+            sys.executable,
             "scripts/audit_packaging_metadata.py",
             "--source-only",
         ],

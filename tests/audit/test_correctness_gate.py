@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -189,9 +190,7 @@ def test_audit_correctness_gate_cli_exits_zero_on_clean_tree(tmp_path: Path) -> 
     ):
         result = subprocess.run(
             [
-                "uv",
-                "run",
-                "python",
+                sys.executable,
                 "scripts/audit_correctness_gate.py",
                 "--baseline-path",
                 str(baseline_path),

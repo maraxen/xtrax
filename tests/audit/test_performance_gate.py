@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 from unittest.mock import patch
@@ -327,9 +328,7 @@ def test_audit_performance_gate_cli_exits_zero(tmp_path: Path) -> None:
 
     result = subprocess.run(
         [
-            "uv",
-            "run",
-            "python",
+            sys.executable,
             "scripts/audit_performance_gate.py",
             "--baseline-path",
             str(baseline_path),

@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -10,9 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_jaxlint_json_runner_performance_mode_is_clean() -> None:
     result = subprocess.run(
         [
-            "uv",
-            "run",
-            "python",
+            sys.executable,
             "scripts/audit_jaxlint_json.py",
             "--performance-only",
         ],
@@ -33,9 +32,7 @@ def test_jaxlint_json_runner_writes_output_file(tmp_path: Path) -> None:
     out = tmp_path / "jaxlint_audit.json"
     result = subprocess.run(
         [
-            "uv",
-            "run",
-            "python",
+            sys.executable,
             "scripts/audit_jaxlint_json.py",
             "-o",
             str(out),

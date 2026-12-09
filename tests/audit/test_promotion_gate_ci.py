@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from subprocess import run
@@ -47,9 +48,7 @@ class TestPromotionGateCIHappyPath:
 
         result = run(
             [
-                "uv",
-                "run",
-                "python",
+                sys.executable,
                 "scripts/audit_promotion_gate.py",
                 "--commit-sha",
                 sha,
@@ -77,9 +76,7 @@ class TestPromotionGateCINoMatchingApproval:
 
         result = run(
             [
-                "uv",
-                "run",
-                "python",
+                sys.executable,
                 "scripts/audit_promotion_gate.py",
                 "--commit-sha",
                 "different_sha_xyz789",
@@ -107,9 +104,7 @@ class TestPromotionGateCIExpiredApproval:
 
         result = run(
             [
-                "uv",
-                "run",
-                "python",
+                sys.executable,
                 "scripts/audit_promotion_gate.py",
                 "--commit-sha",
                 sha,
@@ -134,9 +129,7 @@ class TestPromotionGateCIMissingToml:
 
         result = run(
             [
-                "uv",
-                "run",
-                "python",
+                sys.executable,
                 "scripts/audit_promotion_gate.py",
                 "--commit-sha",
                 "abc123def456",
@@ -162,9 +155,7 @@ class TestPromotionGateCIMalformedToml:
 
         result = run(
             [
-                "uv",
-                "run",
-                "python",
+                sys.executable,
                 "scripts/audit_promotion_gate.py",
                 "--commit-sha",
                 "abc123def456",
@@ -190,9 +181,7 @@ class TestPromotionGateCIEmptyGates:
 
         result = run(
             [
-                "uv",
-                "run",
-                "python",
+                sys.executable,
                 "scripts/audit_promotion_gate.py",
                 "--commit-sha",
                 "abc123def456",
@@ -245,9 +234,7 @@ note = "Third approval"
 
         result = run(
             [
-                "uv",
-                "run",
-                "python",
+                sys.executable,
                 "scripts/audit_promotion_gate.py",
                 "--commit-sha",
                 "sha_bbb222",
@@ -272,9 +259,7 @@ class TestPromotionGateCIRequiredArg:
         """Missing --commit-sha argument -> exit 2 (argparse error)."""
         result = run(
             [
-                "uv",
-                "run",
-                "python",
+                sys.executable,
                 "scripts/audit_promotion_gate.py",
             ],
             cwd=str(ROOT),
