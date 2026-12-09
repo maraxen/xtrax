@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -168,7 +169,7 @@ def test_smoke_resolve_exports_reports_missing_attribute(
 
 def test_script_subprocess_exits_zero() -> None:
     result = subprocess.run(
-        ["uv", "run", "python", "scripts/audit_public_api.py"],
+        [sys.executable, "scripts/audit_public_api.py"],
         cwd=ROOT,
         capture_output=True,
         text=True,
