@@ -314,6 +314,12 @@ def test_ci_yml_wiring_and_release_readiness_markers_intact() -> None:
     shard_job = jobs["tier1-shard"]
     assert shard_job["strategy"]["fail-fast"] is False
     assert shard_job["strategy"]["matrix"]["shard"] == [0, 1, 2, 3, 4]
+    upload_step = next(
+        s
+        for s in shard_job["steps"]
+        if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+    )
+    assert upload_step["with"]["include-hidden-files"] is True
 
     gate_job = jobs["tier1-coverage-gate"]
     assert "tier1-shard" in gate_job["needs"]
