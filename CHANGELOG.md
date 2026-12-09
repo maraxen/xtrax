@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- new entries: add a file under changelog.d/ -->
 
+## [0.4.1b15] - 2026-12-09
+
+### Added
+
+- Added opt-in XLA pass-by-pass HLO compilation dump capture and diffing (`build_hlo_pass_dump_xla_flags`, `collect_hlo_pass_dump`, `capture_hlo_pass_dump`, `parse_hlo_op_counts`, `HloPassArtifact`, `HloPassDiff`, `HloPassDumpReport`) in `xtrax.profiling.hlo_passes` / `xtrax.profiling` and added `--xla_dump_hlo_pass_re` to `_TRANSIENT_DUMP_FLAGS` in `xtrax.profiling.kernel_probe` (`#4620`).
+- Added the bundled cisternal plugin MCP server (`xtrax-mcp` console script in `xtrax[plugin]`, registered via `[plugin.mcp]` in `.praxia/manifest.toml`) exposing read-only/planning tools (`xtrax_version`, `xtrax_capabilities`, `xtrax_plan`, `xtrax_explain`, `xtrax_graph_validate`, `xtrax_graph_plan`, `xtrax_ledger`, `xtrax_profile_check`) in `xtrax.mcp` (`#7084`).
+
 ## [0.4.1b14] - 2026-12-08
 
 ### Added
