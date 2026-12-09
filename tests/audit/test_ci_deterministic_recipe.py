@@ -35,7 +35,7 @@ def test_justfile_defines_audit_deterministic_recipe() -> None:
 
 def test_justfile_defines_audit_coverage_tier1() -> None:
     text = (ROOT / "Justfile").read_text(encoding="utf-8")
-    assert "audit-coverage-tier1:" in text
+    assert re.search(r"^audit-coverage-tier1\b.*:", text, re.M)
     assert "--tier tier1_core --enforce tier1_core" in text
 
 

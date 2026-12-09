@@ -299,6 +299,8 @@ def test_ci_yml_wiring_and_release_readiness_markers_intact() -> None:
     for job_name in (
         "audit-deterministic",
         "lint-format-type-test",
+        "tier1-shard",
+        "tier1-coverage-gate",
         "dependency-floors",
         "no-equinox",
         "node-py39",
@@ -309,14 +311,20 @@ def test_ci_yml_wiring_and_release_readiness_markers_intact() -> None:
         assert "scripts/ci_test_summary.py" in job_text, f"{job_name} missing ci_test_summary.py"
         assert "set +e" in job_text, f"{job_name} must capture failures with set +e"
 
-    lint_steps = jobs["lint-format-type-test"]["steps"]
-    tier1_run = next(
-        s["run"] for s in lint_steps if s.get("name") == "Tier1 tests with coverage gate"
-    )
-    assert "--tier tier1_core" in tier1_run
-    assert "scripts/ci_test_summary.py" in tier1_run
-    assert ci_text.index("--tier tier1_core") < ci_text.index("just audit-coverage-tier2")
+    shard_job = jobs["tier1-shard"]
+    assert shard_job["strategy"]["fail-fast"] is False
+    assert shard_job["strategy"]["matrix"]["shard"] == [0, 1, 2, 3, 4]
 
+    gate_job = jobs["tier1-coverage-gate"]
+    assert "tier1-shard" in gate_job["needs"]
+    gate_run = next(
+        s["run"] for s in gate_job["steps"] if s.get("name") == "Tier1 tests with coverage gate"
+    )
+    assert "just audit-coverage-tier1" in gate_run
+    assert "--tier tier1_core" in gate_run
+    assert "scripts/ci_test_summary.py" in gate_run
+
+    lint_steps = jobs["lint-format-type-test"]["steps"]
     doctest_run = next(
         s["run"] for s in lint_steps if s.get("name") == "Doctest canonical import paths"
     )
