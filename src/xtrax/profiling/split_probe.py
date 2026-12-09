@@ -943,6 +943,15 @@ def measure_piece_split(
     resolved_whole_fn, resolved_whole_args, auto_composed = _resolve_whole_spec(
         pieces, whole_fn, whole_args
     )
+    if (
+        cfg.instrument_form == "leave_one_out"
+        and leave_one_out_builder is None
+        and not auto_composed
+    ):
+        raise ValueError(
+            "instrument_form='leave_one_out' requires leave_one_out_builder when whole_fn is "
+            "provided explicitly"
+        )
 
     hb.emit("start", n_pieces=len(pieces), instrument_form=cfg.instrument_form)
     resolved_floor = _resolve_floor(floor, cfg)

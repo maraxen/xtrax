@@ -515,11 +515,22 @@ def test_real_jax_multi_piece_split_and_probe_record_round_trip(tmp_path: Path) 
     assert loo_report.instrument_form == "leave_one_out"
 
     # Explicit whole_fn + leave_one_out without leave_one_out_builder fails closed
+    # upfront before floor calibration, whole timing, or any heartbeat emit.
+    hb_path = tmp_path / "never_emitted.jsonl"
+    called = False
+
+    def explicit_whole(inp: Any) -> Any:
+        nonlocal called
+        called = True
+        return down_proj(gated_act(wide_up(inp, w_up)), w_down)
+
     with pytest.raises(ValueError, match="leave_one_out_builder"):
         measure_piece_split(
             pieces,
-            whole_fn=lambda inp: down_proj(gated_act(wide_up(inp, w_up)), w_down),
+            whole_fn=explicit_whole,
             whole_args=(x,),
             config=SplitProbeConfig(instrument_form="leave_one_out", n_warmup=1, n_iters=2),
-            floor=floor,
+            heartbeat=PhaseHeartbeat(path=hb_path),
         )
+    assert called is False
+    assert not hb_path.exists()

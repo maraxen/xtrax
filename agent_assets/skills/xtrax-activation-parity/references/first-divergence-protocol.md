@@ -26,6 +26,16 @@ indistinguishable from an implementation defect:
   Assert a landmark index resolves to the same element on both sides.
 - **Order**: if either side iterates a dict, a set, or a glob, pin the
   ordering explicitly before capture.
+- **Shared draws & stream injection (`#3271` / `WP08`)**: JAX and PyTorch draw from
+  different RNG streams. Capture or widen draws once (`verify_shared_draw_widening`
+  in `src/xtrax/testing/parity_oracle.py`), and feed recorded streams into JAX via
+  `JaxStreamInjector` + `verify_jax_c_rng0` (`src/xtrax/bathos_adapters/rng_streams.py`).
+  Never redraw higher-precision (`float64`) noise independently — doing so flips
+  discrete decoding order in samplers like AntiBMPNN.
+- **Sealed reference dumps**: Compare the port against a pinned `sealed_dump.v1`
+  produced by unmodified upstream code (`bathos.parity.sealed_dump_writer.write_sealed_dump`,
+  loaded via `bathos.parity.sealed_dump.load_sealed_reference_arrays`), never port
+  vs port.
 
 **Make these checks discriminating.** A landmark assertion that passes under
 both the right and the wrong convention has told you nothing. Prefer the
@@ -56,8 +66,12 @@ max_rel_diff = np.max(np.abs(ref - port) / np.maximum(np.abs(ref), tiny))
 exceeded     = not np.allclose(ref, port, atol=atol, rtol=rtol)
 ```
 
-`atol = rtol = 1e-6` is a reasonable default for f32. State the tolerance in
-the output -- a first-divergence claim without its tolerance is unreadable.
+`atol = rtol = 1e-6` is a reasonable default when exact equality is expected,
+or derive the band empirically from the reference's own precision floor with
+`decompose_precision_floor(ref_low, ref_high, port_low, safety_factor=4.0)`
+(`src/xtrax/testing/parity_oracle.py`, or `compute_sealed_dump_floor` in
+`bathos.parity.sealed_dump`) rather than guessing a flat `1e-4`. State both the
+floor and tolerance in the output -- a claim without them is unreadable.
 
 Report three things:
 
@@ -89,9 +103,13 @@ and require the table to localize it:
   distinguishes a working localizer from one that flags everything;
 - then remove the perturbation and re-run.
 
-Keep the control in the harness, not in a comment. A positive control that can
-only pass is not a check; pair it with the negative case -- a run with no
-perturbation that must report no divergence -- so both directions are exercised.
+Keep the control in the harness, not in a comment, and use
+`evaluate_mutant_suite` (`src/xtrax/testing/parity_oracle.py`) so clean-arm
+checks fail closed and **only** `tripped_finite_over_band` mutants count as
+tripped (crashes, NaNs, shape mismatches, and dtype mismatches are reported
+separately, never tallied as trips). Pair a weight-level control with a
+code-level mutant (`control_kinds`), alongside a clean no-perturbation arm
+against the sealed upstream dump.
 
 Two harness-level failure modes this catches that nothing else does: a capture
 that silently recorded zero tensors (both name sets empty, so the intersection

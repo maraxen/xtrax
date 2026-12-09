@@ -757,12 +757,44 @@ def test_stamp_reserved_rejects_name_with_dot(tmp_path: Path) -> None:
 
 
 def test_stamp_reserved_rejects_reserved_names(tmp_path: Path) -> None:
-    """stamp_reserved() raises ValueError for reserved names 'commit' and 'store'."""
+    """stamp_reserved() raises ValueError for reserved names commit/store/provenance_keys."""
     sink = _sink(tmp_path)
     with pytest.raises(ValueError, match="reserved"):
         sink.stamp_reserved((), "commit", {"x": 1})
     with pytest.raises(ValueError, match="reserved"):
         sink.stamp_reserved((), "store", {"x": 1})
+    with pytest.raises(ValueError, match="reserved"):
+        sink.stamp_reserved((), "provenance_keys", {"x": 1})
+
+
+def test_sink_records_provenance_keys_manifest_on_root_and_drained_groups(tmp_path: Path) -> None:
+    """ZarrStagingSink records stamped provenance keys in xtrax.provenance_keys (#5031)."""
+    store_dir = tmp_path / "out.zarr"
+    spec = SinkSpec(run_id="run-1", output_dir=store_dir, format="zarr", seed=7)
+    sink = ZarrStagingSink(spec)
+    sink.stage(("item", "a"), value=np.array([1, 2], dtype=np.int32))
+    sink.drain()
+
+    root = zarr.open_group(str(store_dir), mode="r")
+    assert set(root.attrs["xtrax.provenance_keys"]) >= {
+        "created_at",
+        "git_branch",
+        "git_dirty",
+        "git_sha",
+        "producer",
+        "run_id",
+        "seed",
+        "xtrax_version",
+    }
+    item = root["item/a"]
+    assert item.attrs["xtrax.provenance_keys"] == ["git_sha", "run_id"]
+
+    # Reopening without seed preserves prior keys in xtrax.provenance_keys.
+    sink2 = ZarrStagingSink(SinkSpec(run_id="run-1", output_dir=store_dir, format="zarr"))
+    sink2.stage(("item", "a"), value=np.array([3, 4], dtype=np.int32))
+    sink2.drain()
+    root2 = zarr.open_group(str(store_dir), mode="r")
+    assert "seed" in root2.attrs["xtrax.provenance_keys"]
 
 
 def test_stamp_reserved_rejects_non_json_payload(tmp_path: Path) -> None:

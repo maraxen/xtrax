@@ -9,7 +9,8 @@ return value), `src/xtrax/stages/topology.py` (plan-time rejection),
 `src/xtrax/run/zarr_integrity.py` (digests + fsync). When this document and
 the code disagree, the code wins.
 
-Verified against xtrax **0.4.0a7**, jax **0.10.2**, zarr **3.2.1**.
+Verified against xtrax **0.4.1b13+**, jax **>=0.10.2,<0.12**, zarr **>=3.0.8** (note `PINNED_JAX_RANGE` in `src/xtrax/stages/_callback.py` tracks the supported JAX window).
+For `Sink`-backed intermediate capture & runtime parity bridges without external dependencies in `xtrax` core, see `src/xtrax/bathos_adapters/` (`capture.py`, `rng_streams.py`, `g24.py`, `evidence.py`).
 
 ## Why a boundary op rather than a modified forward pass
 
@@ -136,13 +137,15 @@ Traps, in the order they bite:
    already carries a different `run_id` raises, because the earlier run's
    per-key provenance pointers would be orphaned. **Give each side of a parity
    comparison its own `output_dir`.**
-4. **Reserved attrs names.** `stage(attrs=...)` raises on any of `git_sha`,
-   `git_branch`, `git_dirty`, `run_id`, `created_at` (`_CORE_PROVENANCE_FIELDS`)
-   -- the sink owns those. When `spec.extension_schema` is set, attr value
-   types are checked at `stage()` time; its `required` fields are enforced at
-   `drain()` against the key's merged view (on-disk + pending attrs), so a
-   capture may add required metadata over several `stage()` calls. With
-   `flush_every=1` every `stage()` drains, so each call must be complete.
+4. **Reserved attrs names.** `stage(attrs=...)` raises on any of `CORE_PROVENANCE_FIELDS`
+   (`git_sha`, `git_branch`, `git_dirty`, `run_id`, `created_at`, `producer`,
+   `xtrax_version` — `src/xtrax/run/_sink_names.py`) or `xtrax.*` keys -- the sink
+   owns those (and records the stamped list in `xtrax.provenance_keys`). When
+   `spec.extension_schema` is set, attr value types are checked at `stage()` time;
+   its `required` fields are enforced at `drain()` against the key's merged view
+   (on-disk + pending attrs), so a capture may add required metadata over several
+   `stage()` calls. With `flush_every=1` every `stage()` drains, so each call must
+   be complete.
 5. **0-d and zero-length payloads are stored as-is.** `drain` chunks each
    array as one rank-matched chunk (`chunks=tuple(max(d, 1) for d in shape)`),
    so per-step scalars keep `shape == ()` and `(0,)`/`(0, 3)` round-trip
@@ -168,14 +171,15 @@ arrays) dtype/shape/little-endian-canonicalized bytes into one sha256
 (`zarr_integrity.py`). It is unaffected by filesystem metadata -- mtimes, chunk
 file layout -- or by which process wrote the store.
 
-**Sink provenance is excluded by default** (`include_provenance=False`, xtrax
-#5013, `update_zarr_node_digest`): the root group skips all five core fields
-(`git_sha`, `git_branch`, `git_dirty`, `run_id`, `created_at`) and each non-root
-group skips its `run_id`/`git_sha` pointer. So two stores with identical data,
-identical key paths and identical caller attrs digest **equal** even under
+**Sink provenance is excluded by default via `xtrax.provenance_keys`** (`include_provenance=False`,
+xtrax #5031, `update_zarr_node_digest`): each `ZarrStagingSink`-written root or
+key group records the exact keys it stamped in `xtrax.provenance_keys`, and
+`update_zarr_node_digest` excludes those listed keys plus any `xtrax.*` reserved
+attrs. Hand-built stores lacking `xtrax.provenance_keys` retain their own
+caller-authored `run_id`/`git_sha` attrs in the default digest, while two
+`ZarrStagingSink` stores with identical data and key paths digest **equal** across
 different `run_id`s and wall-clock `created_at`s
 (`tests/run/test_zarr_integrity.py::test_digest_equal_across_different_run_ids_by_default`).
-Before 0.4.0a10 this was false -- `created_at` alone made every store unique.
 
 **It is still not a cross-side equality oracle for a parity trace.** It folds
 node **paths** and every non-provenance attr, so keying by

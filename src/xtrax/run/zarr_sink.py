@@ -27,7 +27,7 @@ import shutil
 import subprocess
 import uuid
 import warnings
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -36,7 +36,12 @@ import numpy as np
 
 from xtrax import __version__ as _XTRAX_VERSION
 from xtrax.run import zarr_commit as zc
-from xtrax.run._sink_names import CORE_PROVENANCE_FIELDS, PRODUCER_NAME, RESERVED_ATTR_PREFIX
+from xtrax.run._sink_names import (
+    CORE_PROVENANCE_FIELDS,
+    PRODUCER_NAME,
+    PROVENANCE_KEYS_ATTR,
+    RESERVED_ATTR_PREFIX,
+)
 from xtrax.run.digest import canonical_digest, numerics_env
 from xtrax.run.sink import GitProvenance, SinkReceipt, SinkSpec
 from xtrax.run.zarr_integrity import (
@@ -279,6 +284,23 @@ def _validate_attrs_against_schema(
             got = type(value).__name__
             errors.append(f"field {name!r}: expected type {expected}, got {got}")
     return errors
+
+
+def _stamp_provenance_keys(group: Any, keys: Iterable[str]) -> None:
+    """Record sink-written provenance attr keys under ``PROVENANCE_KEYS_ATTR``."""
+    existing = group.attrs.get(PROVENANCE_KEYS_ATTR)
+    merged: set[str] = {str(k) for k in keys}
+    if existing is not None:
+        if not isinstance(existing, (list, tuple)) or not all(
+            isinstance(item, str) for item in existing
+        ):
+            msg = (
+                f"ZarrStagingSink: existing {PROVENANCE_KEYS_ATTR!r} attr must be a list of "
+                f"strings, got {type(existing).__name__}"
+            )
+            raise ValueError(msg)
+        merged.update(existing)
+    group.attrs[PROVENANCE_KEYS_ATTR] = sorted(merged)
 
 
 class ZarrStagingSink:
@@ -603,8 +625,9 @@ class ZarrStagingSink:
         }
 
     def _write_root_provenance(self) -> None:
-        """Stamp the full core provenance record onto the store's root group."""
+        """Stamp the full core provenance record and key manifest onto the root group."""
         self._root.attrs.update(dict(self._provenance))
+        _stamp_provenance_keys(self._root, self._provenance.keys())
 
     def _validate_stage_attrs(self, key: tuple[Any, ...], attrs: dict[str, Any]) -> None:
         """Fail loud at stage()-time: reserved-name collisions + extension-schema value types.
@@ -933,6 +956,7 @@ class ZarrStagingSink:
                     "git_sha": self._provenance["git_sha"],
                 }
             )
+            _stamp_provenance_keys(group, ("run_id", "git_sha"))
         self._pending.clear()
         self._pending_attrs.clear()
         self._staged_since_drain = 0
@@ -953,18 +977,18 @@ class ZarrStagingSink:
 
         Args:
             key: The group address (tuple of path components; empty tuple for root).
-            name: A non-empty, non-slash, non-dot name. Reserved names "commit"
-                and "store" raise (owned by the sink). The full attr key written
-                to the group is ``f"{RESERVED_ATTR_PREFIX}{name}"``.
+            name: A non-empty, non-slash, non-dot name. Reserved names "commit",
+                "store", and "provenance_keys" raise (owned by the sink). The full
+                attr key written to the group is ``f"{RESERVED_ATTR_PREFIX}{name}"``.
             payload: A mapping to normalize, canonicalize, and write. Must be
                 JSON-safe and pass ``canonical_json_bytes`` without error.
 
         Raises:
             RuntimeError: If the sink has already been finalized or closed.
             ValueError: If ``name`` is empty, contains "/" or ".", or is one of
-                the reserved values ("commit", "store"); or if ``payload`` cannot
-                be normalized to JSON (e.g. contains a set, object, or other
-                non-JSON-serializable value).
+                the reserved values ("commit", "store", "provenance_keys"); or if
+                ``payload`` cannot be normalized to JSON (e.g. contains a set,
+                object, or other non-JSON-serializable value).
         """
         self._require_open("stamp_reserved")
         if self._finalized:
@@ -980,7 +1004,7 @@ class ZarrStagingSink:
         if "/" in name or "." in name:
             msg = f"ZarrStagingSink.stamp_reserved: name={name!r} may not contain '/' or '.'"
             raise ValueError(msg)
-        if name in {"commit", "store"}:
+        if name in {"commit", "store", "provenance_keys"}:
             msg = (
                 f"ZarrStagingSink.stamp_reserved: name={name!r} is reserved by the sink itself "
                 f"(owned by zarr consolidation or internal bookkeeping)"

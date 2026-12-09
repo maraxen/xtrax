@@ -39,6 +39,17 @@ from xtrax.testing.lanes import (
     require_negative_control,
     teacher_forced_lane,
 )
+from xtrax.testing.parity_oracle import (
+    MutantHarnessReport,
+    MutantOutcome,
+    MutantStatus,
+    PrecisionFloorResult,
+    SharedDrawWideningError,
+    decompose_precision_floor,
+    evaluate_mutant_control,
+    evaluate_mutant_suite,
+    verify_shared_draw_widening,
+)
 from xtrax.testing.randomness import InjectedSource, order_from_randn
 from xtrax.testing.resume_harness import (
     PerturbedResumeResult,
@@ -58,11 +69,16 @@ __all__ = [
     "InjectedSource",
     "KnobCoverage",
     "MaskedPaddingParityResult",
+    "MutantHarnessReport",
+    "MutantOutcome",
+    "MutantStatus",
     "NegativeControl",
     "NegativeControlError",
     "PerturbedResumeResult",
+    "PrecisionFloorResult",
     "Scorer",
     "SelfParityError",
+    "SharedDrawWideningError",
     "StepDistribution",
     "TeacherForcedResult",
     "TieRecord",
@@ -74,7 +90,10 @@ __all__ = [
     "build_dynamical_probe_payload",
     "build_structural_probe_payload",
     "collapsed_sampler_lane",
+    "decompose_precision_floor",
     "distributional_lane",
+    "evaluate_mutant_control",
+    "evaluate_mutant_suite",
     "knob_coverage",
     "map_token_ids",
     "min_detectable_tv",
@@ -84,5 +103,6 @@ __all__ = [
     "verify_dynamical_drift",
     "verify_masked_padding_parity",
     "verify_perturbed_reinit_resume",
+    "verify_shared_draw_widening",
     "verify_triton_lowering",
 ]
