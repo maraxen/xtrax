@@ -13,8 +13,6 @@ Implements:
   checks host delegation and code-key distinction, and emits ``witnesses["g24_dispatch"]``.
 """
 
-from __future__ import annotations
-
 import contextlib
 import functools
 import inspect

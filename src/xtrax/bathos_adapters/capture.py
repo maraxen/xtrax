@@ -5,8 +5,6 @@ stage arrays are captured without perturbing computation. ``Tap`` is explicitly 
 capture; a ``Tap`` that returns a modified array fails C-NP.
 """
 
-from __future__ import annotations
-
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -106,7 +104,7 @@ class JaxStageSink:
     def __init__(
         self,
         component_id: str,
-        recorder: StageCaptureRecorder,
+        recorder: "StageCaptureRecorder",
         *,
         ordered: bool = False,
     ) -> None:

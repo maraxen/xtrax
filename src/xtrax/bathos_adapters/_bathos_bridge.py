@@ -6,8 +6,6 @@ All ``bathos`` imports inside ``xtrax.bathos_adapters`` route through ``importli
   checkout lacking ``bathos.parity.rng_streams`` / ``StreamUnusedError`` / ``StreamExhaustedError``.
 """
 
-from __future__ import annotations
-
 import hashlib
 import importlib
 import json
@@ -113,27 +111,31 @@ else:
 
 _rng_streams_mod = resolve_bathos_module("bathos.parity.rng_streams")
 
-if _rng_streams_mod is not None and hasattr(_rng_streams_mod, "StreamInjectorProtocol"):
-    StreamInjectorProtocol = _rng_streams_mod.StreamInjectorProtocol
-else:
 
-    @runtime_checkable
-    class StreamInjectorProtocol(Protocol):  # type: ignore[no-redef]
-        """Bathos-native RNG stream-injector protocol with per-site cursor accounting."""
+@runtime_checkable
+class _FallbackStreamInjectorProtocol(Protocol):
+    """Bathos-native RNG stream-injector protocol with per-site cursor accounting."""
 
-        def next_draw(
-            self,
-            site_id: str,
-            *,
-            shape: tuple[int, ...] | None = None,
-            dtype: str | None = None,
-        ) -> np.ndarray: ...
+    def next_draw(
+        self,
+        site_id: str,
+        *,
+        shape: tuple[int, ...] | None = None,
+        dtype: str | None = None,
+    ) -> np.ndarray: ...
 
-        def cursor(self, site_id: str) -> int: ...
+    def cursor(self, site_id: str) -> int: ...
 
-        def length(self, site_id: str) -> int: ...
+    def length(self, site_id: str) -> int: ...
 
-        def finalize(self) -> dict[str, dict[str, int | bool]]: ...
+    def finalize(self) -> dict[str, dict[str, int | bool]]: ...
+
+
+StreamInjectorProtocol = (
+    _rng_streams_mod.StreamInjectorProtocol
+    if _rng_streams_mod is not None and hasattr(_rng_streams_mod, "StreamInjectorProtocol")
+    else _FallbackStreamInjectorProtocol
+)
 
 
 def _fallback_verify_stream_cursors(

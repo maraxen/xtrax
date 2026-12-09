@@ -12,8 +12,6 @@ Implements:
   interception, emitting ``c_rng0`` and ``witnesses["rng_streams"]``.
 """
 
-from __future__ import annotations
-
 import contextlib
 import functools
 import hashlib
@@ -95,7 +93,7 @@ class JaxRngState:
         cls,
         aux_data: tuple[str, ...],
         children: Sequence[jax.Array],
-    ) -> JaxRngState:
+    ) -> "JaxRngState":
         n = len(aux_data)
         cursors = {k: children[i] for i, k in enumerate(aux_data)}
         overflow = {k: children[n + i] for i, k in enumerate(aux_data)}
@@ -207,7 +205,7 @@ class JaxStreamInjector:
         scheme_mapping: Sequence[Any] = (),
         transform_params: Mapping[str, Mapping[str, Any]] | None = None,
         allow_shared_reference_sites: Sequence[str] = (),
-    ) -> JaxStreamInjector:
+    ) -> "JaxStreamInjector":
         """Construct a :class:`JaxStreamInjector` from a sealed stream bundle or directory."""
         loaded = (
             bundle
@@ -356,7 +354,7 @@ class JaxStreamInjector:
         self,
         state: JaxRngState | None = None,
         *,
-        c_rng0: CRng0Result | Mapping[str, Any] | None = None,
+        c_rng0: "CRng0Result | Mapping[str, Any] | None" = None,
     ) -> dict[str, Any]:
         """Build ``witnesses["rng_streams"]`` without raising on stream errors."""
         if state is not None:
@@ -430,7 +428,7 @@ class JaxStreamInjector:
             "c_rng0": c_rng0_dict,
         }
 
-    def __enter__(self) -> JaxStreamInjector:
+    def __enter__(self) -> "JaxStreamInjector":
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:

@@ -1,7 +1,5 @@
 """JAX ``compared_call`` & ``cell_evidence.v1`` integration for Parity Evidence Standard (WP08)."""
 
-from __future__ import annotations
-
 import contextlib
 import functools
 import inspect
