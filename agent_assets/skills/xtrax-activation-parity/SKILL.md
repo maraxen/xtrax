@@ -147,6 +147,19 @@ per-axis hooks only (`src/xtrax/stages/executor.py` executes one axis).
   monkeypatch dispatch (`xtrax.op`, `Context`, or fault injection) in `tests/`
   rather than experiment scripts.
 
+## Family-Parity Oracles & `xtrax.bathos_adapters` (Sealed Dumps, Precision Floor & Mutants)
+
+When certifying a full port (e.g. against PyTorch/upstream checkpoints under `bathos`), follow these five non-negotiable oracle rules alongside `xtrax.bathos_adapters` (`src/xtrax/bathos_adapters/__init__.py`) and `xtrax.testing.parity_oracle` (`src/xtrax/testing/parity_oracle.py`):
+
+1. **Diff port vs sealed upstream dump — NEVER port vs port.** Write the reference outputs via `bathos.parity.sealed_dump_writer.write_sealed_dump` (importing the unmodified upstream package with real weights, computing `dump_sha256`), and load/verify on the JAX side via `bathos.parity.sealed_dump.load_sealed_reference_arrays`. Wrap both sides in `bathos.parity.compared_call` / `write_cell_evidence` (`src/xtrax/bathos_adapters/evidence.py`).
+2. **Pre-register sidecar/declaration before any graded run.** Lock tolerance bands and control cells in the `bathos` declaration / sidecar before running the graded comparison; never widen tolerances post-hoc.
+3. **Derive bands by precision-floor decomposition under shared widened draws — not a flat `1e-4`.**
+   - Draw noise ONCE in the lower working precision (e.g. `float32`) and widen that exact tensor (`x.astype(np.float64)`) for the higher-precision reference pass (`quantized_to_lower_arm`); drawing fresh `float64` noise changes decoding order and confounds the floor. Verify bundles with `verify_shared_draw_widening(low_arrays, high_arrays)`.
+   - Inject recorded draws deterministically into JAX via `JaxStreamInjector` and fail-closed `verify_jax_c_rng0` (`src/xtrax/bathos_adapters/rng_streams.py`), plus `StageCaptureRecorder` / `evaluate_c_np` (`capture.py`) and `G24PathMarker` / `run_g24_path_witness` (`g24.py`).
+   - Measure the reference's own `ref_low` vs `ref_high` floor and evaluate the port against `safety_factor * ref_floor_max_abs` with `decompose_precision_floor(ref_low, ref_high, port_low, safety_factor=4.0)` (or `bathos.parity.sealed_dump.compute_sealed_dump_floor` at store ingest).
+4. **Count only finite over-band trips in mutant controls.** Use `evaluate_mutant_suite` (`src/xtrax/testing/parity_oracle.py`): it fails closed if the clean arm misses `reference` or the reference is constant, and classifies `crashed_exception`, `failed_nonfinite`, `failed_shape_mismatch`, and `failed_dtype_mismatch` separately from `tripped_finite_over_band`. Crashes and NaNs are never counted as tripped mutants.
+5. **Pair weight-level and code-level controls explicitly.** Tag controls via `control_kinds={"pert_w": "weight", "drop_bias": "code"}`: a weight-only perturbation tests checkpoint loading, while a code-level mutant tests the forward computation under real loaded weights.
+
 ## Single-Kernel Pallas `REJECT_PARITY` Escalation Ladder (`K0`–`K3`)
 
 Use this ladder (instead of the full-model checkpoint ladder `L0–L3`) whenever
