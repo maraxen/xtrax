@@ -227,13 +227,13 @@ def test_check_returns_skip_true_when_all_conditions_hold(tmp_path: Path) -> Non
                     "number": 42,
                     "merged_at": "2026-12-09T12:00:00Z",
                     "base": {"ref": "main"},
-                    "head": {"sha": "pr-head-42", "repo": {"fork": False}},
+                    "head": {"sha": "pr-head-42", "repo": {"fork": False, "full_name": "org/repo"}},
                 },
                 {
                     "number": 99,
                     "merged_at": None,
                     "base": {"ref": "main"},
-                    "head": {"sha": "pr-head-99", "repo": {"fork": False}},
+                    "head": {"sha": "pr-head-99", "repo": {"fork": False, "full_name": "org/repo"}},
                 },
             ]
         if url.endswith("/commits/pr-head-42/statuses?per_page=100"):
@@ -346,14 +346,58 @@ def test_check_fails_closed_on_rename_from_ci_machinery(tmp_path: Path) -> None:
                 {
                     "number": 42,
                     "merged_at": "2026-12-09T00:00:00Z",
-                    "head": {"sha": "pr-head", "repo": {"fork": True}},
+                    "base": {"ref": "main"},
+                    "head": {"sha": "pr-head", "repo": {"fork": True, "full_name": "ext/repo"}},
                 }
             ],
             [],
             "fork",
         ),
         (
-            [{"number": 42, "merged_at": "2026-12-09T00:00:00Z", "head": {"sha": "pr-head"}}],
+            [
+                {
+                    "number": 42,
+                    "merged_at": "2026-12-09T00:00:00Z",
+                    "base": {"ref": "main"},
+                    "head": {"sha": "pr-head", "repo": None},
+                }
+            ],
+            [],
+            "untrusted or fork",
+        ),
+        (
+            [
+                {
+                    "number": 42,
+                    "merged_at": "2026-12-09T00:00:00Z",
+                    "base": {"ref": "main"},
+                    "head": {"sha": "pr-head", "repo": {"fork": False, "full_name": "other/repo"}},
+                }
+            ],
+            [],
+            "untrusted or fork",
+        ),
+        (
+            [
+                {
+                    "number": 42,
+                    "merged_at": "2026-12-09T00:00:00Z",
+                    "base": {},
+                    "head": {"sha": "pr-head", "repo": {"fork": False, "full_name": "org/repo"}},
+                }
+            ],
+            [],
+            "not 'main'",
+        ),
+        (
+            [
+                {
+                    "number": 42,
+                    "merged_at": "2026-12-09T00:00:00Z",
+                    "base": {"ref": "main"},
+                    "head": {"sha": "pr-head", "repo": {"fork": False, "full_name": "org/repo"}},
+                }
+            ],
             [
                 {
                     "context": "ci/tested-tree",
@@ -365,7 +409,14 @@ def test_check_fails_closed_on_rename_from_ci_machinery(tmp_path: Path) -> None:
             "no github-actions[bot] status",
         ),
         (
-            [{"number": 42, "merged_at": "2026-12-09T00:00:00Z", "head": {"sha": "pr-head"}}],
+            [
+                {
+                    "number": 42,
+                    "merged_at": "2026-12-09T00:00:00Z",
+                    "base": {"ref": "main"},
+                    "head": {"sha": "pr-head", "repo": {"fork": False, "full_name": "org/repo"}},
+                }
+            ],
             [
                 {
                     "context": "docs/tested-tree",
@@ -377,7 +428,14 @@ def test_check_fails_closed_on_rename_from_ci_machinery(tmp_path: Path) -> None:
             "no github-actions[bot] status",
         ),
         (
-            [{"number": 42, "merged_at": "2026-12-09T00:00:00Z", "head": {"sha": "pr-head"}}],
+            [
+                {
+                    "number": 42,
+                    "merged_at": "2026-12-09T00:00:00Z",
+                    "base": {"ref": "main"},
+                    "head": {"sha": "pr-head", "repo": {"fork": False, "full_name": "org/repo"}},
+                }
+            ],
             [
                 {
                     "context": "ci/tested-tree",
@@ -389,14 +447,56 @@ def test_check_fails_closed_on_rename_from_ci_machinery(tmp_path: Path) -> None:
             "status mismatch",
         ),
         (
-            [{"number": 42, "merged_at": "2026-12-09T00:00:00Z", "head": {"sha": "pr-head"}}],
+            [
+                {
+                    "number": 42,
+                    "merged_at": "2026-12-09T00:00:00Z",
+                    "base": {"ref": "main"},
+                    "head": {"sha": "pr-head", "repo": {"fork": False, "full_name": "org/repo"}},
+                }
+            ],
             [
                 {
                     "context": "ci/tested-tree",
                     "state": "success",
                     "description": "tree=0000000000000000000000000000000000000000",
                     "creator": {"login": "github-actions[bot]"},
+                },
+                {
+                    "context": "ci/tested-tree",
+                    "state": "success",
+                    "description": "tree=MATCH",
+                    "creator": {"login": "github-actions[bot]"},
+                },
+            ],
+            "status mismatch",
+        ),
+        (
+            [
+                {
+                    "number": 42,
+                    "merged_at": "2026-12-09T00:00:00Z",
+                    "base": {"ref": "main"},
+                    "head": {"sha": "pr-head", "repo": {"fork": False, "full_name": "org/repo"}},
                 }
+            ],
+            [
+                {
+                    "id": 100,
+                    "created_at": "2026-12-09T00:00:00Z",
+                    "context": "ci/tested-tree",
+                    "state": "success",
+                    "description": "tree=MATCH",
+                    "creator": {"login": "github-actions[bot]"},
+                },
+                {
+                    "id": 200,
+                    "created_at": "2026-12-09T01:00:00Z",
+                    "context": "ci/tested-tree",
+                    "state": "success",
+                    "description": "tree=0000000000000000000000000000000000000000",
+                    "creator": {"login": "github-actions[bot]"},
+                },
             ],
             "status mismatch",
         ),

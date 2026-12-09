@@ -273,15 +273,20 @@ def check_already_tested(
 
         pr = merged_prs[0]
         base_obj = pr.get("base")
-        if isinstance(base_obj, dict) and "ref" in base_obj and base_obj["ref"] != "main":
-            return CheckResult(False, f"merged PR targets {base_obj['ref']!r}, not 'main'")
+        if not isinstance(base_obj, dict) or base_obj.get("ref") != "main":
+            ref_val = base_obj.get("ref") if isinstance(base_obj, dict) else None
+            return CheckResult(False, f"merged PR targets {ref_val!r}, not 'main'")
 
         head_obj = pr.get("head")
         if not isinstance(head_obj, dict):
             return CheckResult(False, "merged PR missing head object")
         head_repo = head_obj.get("repo")
-        if isinstance(head_repo, dict) and head_repo.get("fork") is True:
-            return CheckResult(False, "merged PR originated from a fork")
+        if (
+            not isinstance(head_repo, dict)
+            or head_repo.get("fork") is not False
+            or head_repo.get("full_name") != repo
+        ):
+            return CheckResult(False, "merged PR originated from an untrusted or fork repository")
 
         pr_head_sha = head_obj.get("sha")
         if not isinstance(pr_head_sha, str) or not pr_head_sha.strip():
@@ -308,7 +313,14 @@ def check_already_tested(
                 f"no {BOT_LOGIN} status with context {context!r} on {pr_head_sha}",
             )
 
-        latest = bot_statuses[0]
+        def _status_recency(item: tuple[int, dict[str, Any]]) -> tuple[str, int, int]:
+            idx, status = item
+            created_at = status.get("created_at")
+            raw_id = status.get("id")
+            status_id = raw_id if isinstance(raw_id, int) else 0
+            return (str(created_at or ""), status_id, -idx)
+
+        _, latest = max(enumerate(bot_statuses), key=_status_recency)
         expected_desc = f"tree={main_tree_sha}"
         if latest.get("state") != "success" or latest.get("description") != expected_desc:
             return CheckResult(
@@ -392,8 +404,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         context=args.context,
         repo_root=args.repo_root,
         token=token,
-        event_name=os.environ.get("GITHUB_EVENT_NAME", "push"),
-        ref=os.environ.get("GITHUB_REF", "refs/heads/main"),
+        event_name=os.environ.get("GITHUB_EVENT_NAME", ""),
+        ref=os.environ.get("GITHUB_REF", ""),
         api_url=args.api_url,
     )
     _write_github_output(args.github_output, skip=result.skip)

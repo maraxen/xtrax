@@ -54,7 +54,7 @@ just audit-coverage-tier1   # shipped xtrax (excl. eda/devtools)
 just audit-coverage-tier2   # xtrax.eda optional extra
 ```
 
-The HTML coverage report from pytest is available at `.coverage_html/index.html`.
+Passing `--cov=xtrax --cov-report=html:.coverage_html` generates a local HTML report at `.coverage_html/index.html`.
 Coverage artifacts (`.coverage`, `coverage.xml`, `.coverage_html/`) are local-only
 and must not be committed.
 
