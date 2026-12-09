@@ -165,6 +165,8 @@ class MutantHarnessReport:
 
 def _validate_non_negative_float(name: str, value: float, *, minimum: float = 0.0) -> float:
     """Validate that *value* is finite and at least *minimum*."""
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a real number, not bool ({value!r})")
     val = float(value)
     if not math.isfinite(val) or val < minimum:
         raise ValueError(f"{name} must be finite and >= {minimum}, got {value!r}")
@@ -524,7 +526,7 @@ def evaluate_mutant_suite(
     abs_tol = _validate_non_negative_float("atol", atol)
     rel_tol = _validate_non_negative_float("rtol", rtol)
     ref = _validate_reference_array(reference)
-    if check_non_degenerate and ref.size > 1 and float(np.ptp(ref.astype(np.float64))) == 0.0:
+    if check_non_degenerate and ref.size > 1 and bool(np.all(ref == ref.flat[0])):
         raise ValueError("reference tensor is constant (degenerate parity oracle)")
 
     items = _normalize_mutant_items(mutants)
