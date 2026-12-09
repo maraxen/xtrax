@@ -143,17 +143,15 @@ def test_fsync_file_and_directory_do_not_raise(tmp_path: Path) -> None:
     fsync_directory(tmp_path)
 
 
-# --- #5013: zarr_content_digest / update_zarr_node_digest provenance exclusion ---
+# --- #5031 / #5013: manifest-driven zarr_content_digest provenance exclusion ---
 #
-# ZarrStagingSink stamps run-varying provenance (root: git_sha/git_branch/git_dirty/
-# run_id/created_at; every drained key's own group: run_id/git_sha) into every store
-# it writes. zarr_content_digest folds every node's attrs into its sha256, so two
-# structurally-identical writes currently never compare equal -- contradicting its
-# own docstring ("unaffected by ... which process/session wrote the store, only by
-# the store's logical content"). These tests pin the fix: a keyword-only
-# ``include_provenance: bool = False`` on both functions, default-excluding
-# provenance; root group skips all five core fields, non-root GROUPS skip only
-# run_id/git_sha, ARRAYS skip nothing.
+# ZarrStagingSink stamps flat provenance attrs (root: git_sha, git_branch,
+# git_dirty, run_id, created_at, producer, xtrax_version[, seed]; drained
+# key groups: run_id, git_sha) AND records the exact list of stamped keys in
+# ``xtrax.provenance_keys``. Under include_provenance=False,
+# zarr_content_digest skips ONLY keys listed in ``xtrax.provenance_keys`` plus
+# ``xtrax.*`` reserved attrs -- so hand-built stores carrying domain-meaningful
+# ``run_id`` or ``git_sha`` attrs retain them in the default digest.
 
 
 def test_digest_equal_across_different_run_ids_by_default(tmp_path: Path) -> None:
@@ -179,38 +177,39 @@ def test_digest_differs_across_different_run_ids_when_provenance_included(
     assert digest_a != digest_b
 
 
-def test_root_run_id_attr_excluded_by_default_but_array_run_id_attr_is_hashed(
+def test_hand_built_store_retains_run_id_attrs_on_root_group_and_array(
     tmp_path: Path,
 ) -> None:
-    """A hand-built store whose ROOT group carries an attr literally named
-    ``run_id`` has that attr excluded from the digest by default -- but the
-    identical attr NAME placed on a non-root ARRAY is still hashed (arrays skip
-    nothing). This pins the array/group asymmetry in the exclusion scope."""
+    """Hand-built stores without ``xtrax.provenance_keys`` retain caller-authored
+    ``run_id`` / ``git_sha`` / ``git_branch`` attrs at both root and array levels
+    under the default ``include_provenance=False`` (#5031)."""
     store_path = tmp_path / "store.zarr"
     root = zarr.open_group(str(store_path), mode="a")
     root.attrs["run_id"] = "run-aaa"
+    root.attrs["git_branch"] = "exp-branch"
     arr = root.create_array(name="data", shape=(3,), dtype="int32")
     arr[...] = np.array([1, 2, 3], dtype=np.int32)
     arr.attrs["run_id"] = "run-aaa"
 
     original = zarr_content_digest(store_path)
 
-    # Root group's run_id: excluded by default -- changing it must NOT move the digest.
+    # Root group's caller-authored run_id MUST affect the default digest.
     root.attrs["run_id"] = "run-bbb"
-    assert zarr_content_digest(store_path) == original
-
-    # Array's run_id: arrays skip nothing -- changing it MUST move the digest.
-    arr.attrs["run_id"] = "run-ccc"
     assert zarr_content_digest(store_path) != original
 
+    after_root = zarr_content_digest(store_path)
+    root.attrs["git_branch"] = "other-branch"
+    assert zarr_content_digest(store_path) != after_root
 
-def test_non_root_group_run_id_attr_excluded_by_default_known_cost(tmp_path: Path) -> None:
-    """Documents a known, accepted cost of the fix: exclusion is by attr NAME,
-    unconditionally -- not by provenance origin. A hand-built store's non-root
-    GROUP carrying a domain-meaningful attr that happens to be literally named
-    ``run_id`` loses that attr's contribution to the digest by default, exactly
-    like ZarrStagingSink's own per-key provenance pointer would. Callers who need
-    such an attr digested must pass include_provenance=True or rename the attr."""
+    # Array's run_id MUST also move the digest.
+    after_branch = zarr_content_digest(store_path)
+    arr.attrs["run_id"] = "run-ccc"
+    assert zarr_content_digest(store_path) != after_branch
+
+
+def test_hand_built_non_root_group_retains_run_id_attr_by_default(tmp_path: Path) -> None:
+    """Hand-built non-root groups without ``xtrax.provenance_keys`` retain
+    caller-authored ``run_id`` / ``git_sha`` attrs in the default digest (#5031)."""
     store_path = tmp_path / "store.zarr"
     root = zarr.open_group(str(store_path), mode="a")
     sub = root.require_group("nested")
@@ -220,11 +219,23 @@ def test_non_root_group_run_id_attr_excluded_by_default_known_cost(tmp_path: Pat
 
     original = zarr_content_digest(store_path)
     sub.attrs["run_id"] = "domain-meaningful-value-2"
-    assert zarr_content_digest(store_path) == original, (
-        "non-root GROUP attrs named run_id/git_sha are excluded from the digest "
-        "by default (include_provenance=False) -- a caller-authored attr sharing "
-        "that name pays the same cost as the sink's own provenance pointer."
+    assert zarr_content_digest(store_path) != original, (
+        "non-root GROUP attrs named run_id without xtrax.provenance_keys must be "
+        "hashed by default under #5031"
     )
+
+
+def test_malformed_provenance_keys_attr_fails_closed(tmp_path: Path) -> None:
+    """Malformed xtrax.provenance_keys attr raises ValueError fail-closed."""
+    store_path = _make_store(tmp_path)
+    root = zarr.open_group(str(store_path), mode="a")
+    root.attrs["xtrax.provenance_keys"] = "not-a-list"
+    with pytest.raises(ValueError, match="xtrax.provenance_keys"):
+        zarr_content_digest(store_path)
+
+    root.attrs["xtrax.provenance_keys"] = [123]
+    with pytest.raises(ValueError, match="xtrax.provenance_keys"):
+        zarr_content_digest(store_path)
 
 
 def test_root_exclusion_applies_when_caller_passes_zarrs_own_root_path(tmp_path: Path) -> None:

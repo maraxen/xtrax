@@ -30,6 +30,13 @@ PRODUCER_NAME = "xtrax"
 #: Prefix reserved for xtrax-written attrs. Attrs whose key starts with this
 #: prefix are excluded from ``zarr_content_digest`` by default (unless
 #: ``include_provenance=True``), ensuring that internal sink bookkeeping
-#: (stamped via ``ZarrStagingSink.stamp_reserved``) does not affect
-#: content-based reproducibility.
+#: (stamped via ``ZarrStagingSink.stamp_reserved`` or
+#: ``PROVENANCE_KEYS_ATTR``) does not affect content-based reproducibility.
 RESERVED_ATTR_PREFIX = "xtrax."
+
+#: Reserved group attr listing the flat provenance attr keys written by
+#: ``ZarrStagingSink`` onto that group. ``zarr_content_digest`` skips *only*
+#: the keys named in this manifest (plus ``RESERVED_ATTR_PREFIX`` attrs) so
+#: hand-built stores carrying domain attrs named ``run_id``, ``git_sha``, etc.
+#: retain them in the default content digest (#5031).
+PROVENANCE_KEYS_ATTR = f"{RESERVED_ATTR_PREFIX}provenance_keys"

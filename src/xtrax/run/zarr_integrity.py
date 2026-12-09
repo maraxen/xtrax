@@ -26,9 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from xtrax.run._sink_names import CORE_PROVENANCE_FIELDS as _CORE_PROVENANCE_FIELDS
-from xtrax.run._sink_names import RESERVED_ATTR_PREFIX
-from xtrax.run._sink_names import ROOT_STAMPED_FIELDS as _ROOT_STAMPED_FIELDS
+from xtrax.run._sink_names import PROVENANCE_KEYS_ATTR, RESERVED_ATTR_PREFIX
 
 if TYPE_CHECKING:
     import zarr
@@ -115,6 +113,29 @@ def update_array_digest(digest: "hashlib._Hash", array: np.ndarray) -> None:
     digest.update(canonical.tobytes(order="C"))
 
 
+def _provenance_exclusion_keys(node: "zarr.Group | zarr.Array") -> frozenset[str]:
+    """Read the manifest of sink-stamped provenance attr keys on *node*."""
+    raw = node.attrs.get(PROVENANCE_KEYS_ATTR)
+    if raw is None:
+        return frozenset()
+    if not isinstance(raw, (list, tuple)):
+        msg = (
+            f"zarr_content_digest: {PROVENANCE_KEYS_ATTR!r} attr must be a list of strings, "
+            f"got {type(raw).__name__}"
+        )
+        raise ValueError(msg)
+    keys: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            msg = (
+                f"zarr_content_digest: {PROVENANCE_KEYS_ATTR!r} attr must contain only strings, "
+                f"got {type(item).__name__}"
+            )
+            raise ValueError(msg)
+        keys.append(item)
+    return frozenset(keys)
+
+
 def update_zarr_node_digest(
     digest: "hashlib._Hash",
     node: "zarr.Group | zarr.Array",
@@ -124,25 +145,20 @@ def update_zarr_node_digest(
 ) -> None:
     """Recursively fold a Zarr group/array's path, attrs, and data into ``digest``.
 
-    By default (``include_provenance=False``), excludes provenance-tracking attrs that
-    may vary between runs:
-    - ROOT GROUP (``path == "/"``): excludes every core provenance field name
-      (``git_sha``, ``git_branch``, ``git_dirty``, ``run_id``, ``created_at``,
-      ``seed``, ``producer``, ``xtrax_version``), plus
-      any attr whose key starts with ``RESERVED_ATTR_PREFIX`` (``"xtrax."``).
-    - NON-ROOT GROUPS: excludes only ``run_id`` and ``git_sha`` (the per-key pointer pair),
-      plus any attr whose key starts with ``RESERVED_ATTR_PREFIX`` (``"xtrax."``).
-    - ARRAYS: excludes no provenance field names (arrays hold none), but attrs whose key
-      starts with ``RESERVED_ATTR_PREFIX`` (``"xtrax."``) are excluded on array nodes too.
+    By default (``include_provenance=False``), excludes only the provenance attrs
+    explicitly recorded as sink-stamped in that node's ``PROVENANCE_KEYS_ATTR``
+    (``"xtrax.provenance_keys"``) plus any attr whose key starts with
+    ``RESERVED_ATTR_PREFIX`` (``"xtrax."``).
 
-    This exclusion is unconditional by attr **name**, regardless of origin. A hand-built
-    store whose root group carries a domain-meaningful attr named, e.g., ``git_branch``,
-    will have that attr silently excluded from the digest under the default. Likewise,
-    any non-root group with a caller-authored ``run_id`` attr loses it. Pass
-    ``include_provenance=True`` to digest all attrs including these collisions.
+    Unlike the earlier name-based exclusion (#5013), hand-built stores lacking
+    ``"xtrax.provenance_keys"`` retain their own ``run_id``, ``git_sha``,
+    ``git_branch``, ``git_dirty``, ``created_at``, etc. attrs in the default
+    digest (#5031). Note that legacy pre-0.4.1b14 ``ZarrStagingSink`` stores
+    lacking ``"xtrax.provenance_keys"`` are treated like any other un-manifested
+    store under ``include_provenance=False``.
 
-    See backlog #5031 for the structurally correct fix (namespacing sink-written keys so
-    the digest can skip exactly them).
+    Pass ``include_provenance=True`` to digest all attrs including reserved
+    ``xtrax.*`` attrs and sink-recorded provenance fields.
 
     Requires the optional ``zarr`` dependency at call time (not import time).
     """
@@ -151,31 +167,10 @@ def update_zarr_node_digest(
     digest.update(path.encode("utf-8"))
     digest.update(b"\n")
 
-    # Determine which attr names to exclude based on node type and path.
-    if isinstance(node, zarr.Array):
-        # Arrays skip no provenance names (the reserved-prefix filter below still applies).
-        exclude_keys = set()
-    elif include_provenance:
-        # Caller explicitly wants provenance included.
-        exclude_keys = set()
-    elif path.strip("/") == "":
-        # Root group: exclude all core provenance fields.
-        #
-        # Matched on the STRIPPED path, not the literal "/", because zarr's own
-        # root group reports `path == ""` (only `name` is "/"). A caller passing
-        # the natural `root.path` would otherwise land in the non-root branch and
-        # silently keep created_at/git_branch/git_dirty in the digest -- exactly
-        # the #5013 bug, reintroduced through the public API with no error.
-        # ``seed`` is root-stamped run metadata. Callers may still stage an
-        # attr of that name on a non-root group (it is not a reserved field).
-        exclude_keys = _CORE_PROVENANCE_FIELDS | _ROOT_STAMPED_FIELDS
-    else:
-        # Non-root group: exclude only run_id and git_sha (the per-key pointer pair).
-        exclude_keys = _CORE_PROVENANCE_FIELDS & {"run_id", "git_sha"}
-
-    # When include_provenance=True, we skip only the named exclusions.
-    # When include_provenance=False, we also skip reserved attrs.
     exclude_reserved = not include_provenance
+    exclude_keys: frozenset[str] = (
+        frozenset() if include_provenance else _provenance_exclusion_keys(node)
+    )
     attrs_payload = {
         str(key): normalize_json_value(value)
         for key, value in sorted(node.attrs.items())
@@ -211,25 +206,19 @@ def zarr_content_digest(path: Path, *, include_provenance: bool = False) -> str:
     That second guarantee holds *because of* the exclusion below, not
     independently of it.
 
-    By default, excludes provenance-tracking attrs:
-    - ROOT GROUP: excludes ``git_sha``, ``git_branch``, ``git_dirty``, ``run_id``,
-      ``created_at``, ``seed``, ``producer``, ``xtrax_version``, plus attrs
-      starting with ``RESERVED_ATTR_PREFIX`` (``"xtrax."``).
-    - NON-ROOT GROUPS: excludes ``run_id`` and ``git_sha`` (the per-key pointer pair),
-      plus attrs starting with ``RESERVED_ATTR_PREFIX`` (``"xtrax."``).
-    - ARRAYS: excludes no provenance field names, but attrs starting with
-      ``RESERVED_ATTR_PREFIX`` (``"xtrax."``) are excluded on array nodes too.
+    By default, excludes only provenance attrs recorded by ``ZarrStagingSink``:
+    - Each sink-written group records the provenance keys it stamped under
+      ``PROVENANCE_KEYS_ATTR`` (``"xtrax.provenance_keys"``); only those listed
+      keys are excluded on that node.
+    - Any attr whose key starts with ``RESERVED_ATTR_PREFIX`` (``"xtrax."``) is
+      also excluded on groups and arrays.
 
-    This exclusion is unconditional by attr **name**, regardless of origin. A
-    hand-built store whose root group carries a domain-meaningful attr named
-    ``git_branch``, ``created_at``, ``run_id``, ``git_sha``, or ``git_dirty``
-    will have that attr silently excluded from the digest by default. Likewise,
-    any non-root group with a caller-authored ``run_id`` or ``git_sha`` attr
-    loses it from the default digest. Pass ``include_provenance=True`` to digest
-    all attrs, including these collisions.
-
-    See backlog #5031 for the structurally correct fix (namespacing sink-written
-    keys so the digest can skip exactly them).
+    Hand-built stores without ``"xtrax.provenance_keys"`` keep all caller-authored
+    attrs (including ``run_id``, ``git_sha``, ``git_branch``, ``created_at``, and
+    ``git_dirty``) in the default digest (#5031). Pass ``include_provenance=True``
+    to digest all attrs, including ``xtrax.*`` and sink-stamped provenance fields.
+    Consumer note: legacy pre-0.4.1b14 sink stores without ``xtrax.provenance_keys``
+    include their flat provenance attrs unless read as a pair of legacy stores.
 
     Raises:
         ImportError: If the optional ``zarr`` dependency is not installed.
