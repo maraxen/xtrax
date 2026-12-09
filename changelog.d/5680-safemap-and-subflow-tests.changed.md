@@ -1,2 +1,0 @@
-- Removed legacy `"SafeMap"` from name-based strategy matching (`CHUNKED_MAP_NAMES` in `xtrax._renamed`, `xtrax.export.composer`, and `xtrax.stages.topology._EXPORTABLE_STRATEGIES`) after `aminx #2371` shipped (#5680).
-- Aligned `tests/composition/test_plugin_subflow_integration.py` with `praxia 0.2.0` in-place plugin workflow resolution and load-time `sub_flow` qualification (#4583).
