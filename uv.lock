@@ -4330,6 +4330,7 @@ all = [
     { name = "jaxlint" },
     { name = "libcst" },
     { name = "matplotlib" },
+    { name = "mcp" },
     { name = "optax" },
     { name = "orbax-checkpoint" },
     { name = "pandas" },
@@ -4444,6 +4445,7 @@ pack = [
 ]
 plugin = [
     { name = "cisternal" },
+    { name = "mcp" },
 ]
 training = [
     { name = "optax" },
@@ -4513,6 +4515,8 @@ requires-dist = [
     { name = "matplotlib", marker = "extra == 'all'", specifier = ">=3.8" },
     { name = "matplotlib", marker = "extra == 'eda'", specifier = ">=3.8" },
     { name = "matplotlib", marker = "extra == 'eda-matplotlib'", specifier = ">=3.8" },
+    { name = "mcp", marker = "extra == 'all'", specifier = ">=1.8.0" },
+    { name = "mcp", marker = "extra == 'plugin'", specifier = ">=1.8.0" },
     { name = "numpy", specifier = ">=2.1" },
     { name = "onnx", marker = "extra == 'onnx'", specifier = ">=1.23,<2" },
     { name = "onnxruntime", marker = "extra == 'onnx'", specifier = ">=1.30,<2" },

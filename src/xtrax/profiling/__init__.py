@@ -52,6 +52,15 @@ from xtrax.profiling.fit import (
     probe_aot_memory_ceiling,
 )
 from xtrax.profiling.heartbeat import PhaseHeartbeat
+from xtrax.profiling.hlo_passes import (
+    HloPassArtifact,
+    HloPassDiff,
+    HloPassDumpReport,
+    build_hlo_pass_dump_xla_flags,
+    capture_hlo_pass_dump,
+    collect_hlo_pass_dump,
+    parse_hlo_op_counts,
+)
 from xtrax.profiling.jaxpr import (
     NestedJitInLoopFinding,
     detect_nested_jit_in_loops,
@@ -78,6 +87,9 @@ __all__ = [
     "CONTRACT_VERSION",
     "CallSignature",
     "HardwareFloor",
+    "HloPassArtifact",
+    "HloPassDiff",
+    "HloPassDumpReport",
     "LeafSignature",
     "MemoryCeilingReport",
     "NestedJitInLoopFinding",
@@ -93,6 +105,9 @@ __all__ = [
     "UnitProbeResult",
     "assert_claim_supported",
     "assert_no_recompile_after",
+    "build_hlo_pass_dump_xla_flags",
+    "capture_hlo_pass_dump",
+    "collect_hlo_pass_dump",
     "count_backend_compiles",
     "detect_nested_jit_in_loops",
     "detect_nested_jit_in_loops_from_jaxpr",
@@ -107,6 +122,7 @@ __all__ = [
     "measure_gemm_flops_per_sec",
     "measure_piece_split",
     "paired_configs",
+    "parse_hlo_op_counts",
     "permitted_claims",
     "probe_aot_memory_ceiling",
     "probe_unit",

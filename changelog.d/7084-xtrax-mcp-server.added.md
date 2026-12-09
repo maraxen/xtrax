@@ -1,0 +1,1 @@
+- Added the bundled cisternal plugin MCP server (`xtrax-mcp` console script in `xtrax[plugin]`, registered via `[plugin.mcp]` in `.praxia/manifest.toml`) exposing read-only/planning tools (`xtrax_version`, `xtrax_capabilities`, `xtrax_plan`, `xtrax_explain`, `xtrax_graph_validate`, `xtrax_graph_plan`, `xtrax_ledger`, `xtrax_profile_check`) in `xtrax.mcp` (`#7084`).

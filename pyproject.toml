@@ -134,7 +134,7 @@ onnx = [
 # without --prerelease=allow. cisternal 0.1.3 is stable and requires fastmcp>=4, so
 # the extra now resolves on the default index (verified by `uv lock`). >=0.1.8
 # includes commit 8651a3b fixing the EventPipeline.shutdown() queue-drain race.
-plugin = [ "cisternal>=0.1.8",]
+plugin = [ "cisternal>=0.1.8", "mcp>=1.8.0",]
 authoring-smoke = [ "outlines>=1.0", "transformers>=4.40", "torch>=2.0",]
 # WP27: renamed from `controller` to `bathos` (keeps CI resolvable against PyPI
 # while allowing 0.20/0.21; tier4_controller uses this extra for controller/profiling_bathos.py).
@@ -155,6 +155,7 @@ all = [
 
 [project.scripts]
 xtrax = "xtrax.cli:main"
+xtrax-mcp = "xtrax.mcp.__main__:main"
 
 [project.urls]
 Homepage = "https://github.com/maraxen/xtrax"
@@ -269,6 +270,7 @@ source_modules = [
   "xtrax.io",
   "xtrax.inference",
   "xtrax.loop",
+  "xtrax.mcp",
   "xtrax.profiling",
   "xtrax.cli",
   "xtrax.composition",

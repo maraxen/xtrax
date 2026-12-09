@@ -115,7 +115,9 @@ _PRECISION_UNANIMITY_FIELDS: tuple[str, ...] = (
     "bucket_capacity",
 )
 
-_TRANSIENT_DUMP_FLAGS = frozenset({"--xla_dump_to", "--xla_dump_hlo_as_text"})
+_TRANSIENT_DUMP_FLAGS = frozenset(
+    {"--xla_dump_to", "--xla_dump_hlo_as_text", "--xla_dump_hlo_pass_re"}
+)
 _VALID_PTX_MODES = frozenset({"off", "cache_first", "force"})
 _DEFAULT_DIAG_DIR = Path("outputs/profiling/diagnostics")
 _PTX_TARGET_RE = re.compile(r"(?m)^\s*\.target\s+(sm_\d+[a-z]?)\b")

@@ -112,6 +112,10 @@ def test_decompose_precision_floor_validation_errors() -> None:
     b = np.array([1.0, 2.0], dtype=np.float64)
     with pytest.raises(ValueError, match="safety_factor"):
         decompose_precision_floor(a, b, a, safety_factor=0.5)
+    with pytest.raises(ValueError, match="not bool"):
+        decompose_precision_floor(a, b, a, safety_factor=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="not bool"):
+        evaluate_mutant_control("m", lambda: a, a, atol=False)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="shape"):
         decompose_precision_floor(a, b.reshape(1, 2), a)
     with pytest.raises(ValueError, match="floating dtype"):
@@ -229,3 +233,14 @@ def test_evaluate_mutant_suite_counts_only_finite_trips_and_fails_closed() -> No
         atol=0.0,
     )
     assert int_rep.all_tripped_cleanly is True
+
+    # Large int64 arrays differing by 1 (> 2**53) must NOT be misclassified as constant
+    big_base = np.int64(2**53)
+    big_ref = np.array([big_base, big_base + 1], dtype=np.int64)
+    big_rep = evaluate_mutant_suite(
+        clean_fn=lambda: np.array([big_base, big_base + 1], dtype=np.int64),
+        mutants={"flip": lambda: np.array([big_base + 2, big_base + 1], dtype=np.int64)},
+        reference=big_ref,
+        atol=0.0,
+    )
+    assert big_rep.all_tripped_cleanly is True

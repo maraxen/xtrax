@@ -30,6 +30,7 @@ _PACKAGES = [
     "xtrax.kernel_seam",
     "xtrax.loop",
     "xtrax.loop.admission",
+    "xtrax.mcp",
     "xtrax.pack",
     "xtrax.profiling",
     "xtrax.profiling.compare",
