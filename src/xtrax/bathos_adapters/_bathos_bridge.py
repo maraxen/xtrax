@@ -25,12 +25,10 @@ def resolve_bathos_module(dotted_name: str) -> Any | None:
     try:
         return importlib.import_module(dotted_name)
     except ModuleNotFoundError as exc:
-        missing = exc.name or ""
-        if missing == "bathos" or missing.startswith("bathos.") or missing == dotted_name:
+        missing = str(exc.name or "")
+        if missing == "bathos" or missing.startswith("bathos."):
             return None
         raise
-    except ImportError:
-        return None
 
 
 _errors_mod = resolve_bathos_module("bathos.errors")
@@ -323,7 +321,10 @@ def digest_value(value: Any) -> str:
     elif isinstance(value, (list, tuple)):
         tag = ["seq", [digest_value(v) for v in value]]
     else:
-        cdig, _ = canonical_array_digest_from_numpy(np.asarray(value))
+        arr = np.asarray(value)
+        if arr.dtype == object:
+            raise TypeError(f"unsupported object type {type(value).__qualname__}")
+        cdig, _ = canonical_array_digest_from_numpy(arr)
         tag = ["array", cdig]
     encoded = json.dumps(tag, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode(
         "ascii"
@@ -417,9 +418,19 @@ def require_bathos_evidence_writer() -> tuple[Callable[..., Any], type[Any]]:
     return ev_mod.write_cell_evidence, store_mod.ParityStore
 
 
-def get_rng_interceptor() -> Any | None:
-    """Return ``bathos.parity.rng._intercept_generators`` if available."""
+def get_rng_helpers() -> dict[str, Any]:
+    """Return available ``bathos.parity.rng`` inspection helpers (interceptor/snapshot/discover)."""
     mod = resolve_bathos_module("bathos.parity.rng")
-    if mod is not None and hasattr(mod, "_intercept_generators"):
-        return mod._intercept_generators
-    return None
+    if mod is None:
+        return {}
+    out: dict[str, Any] = {}
+    for attr in (
+        "_intercept_generators",
+        "_snapshot_global_states",
+        "_discover_generators",
+        "_generator_kind_and_hash",
+    ):
+        fn = getattr(mod, attr, None)
+        if callable(fn):
+            out[attr] = fn
+    return out

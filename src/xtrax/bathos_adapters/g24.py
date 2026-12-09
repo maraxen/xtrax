@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import jax
+import jax.core as jax_core
 import jax.extend.core as jec
 import numpy as np
 
@@ -217,6 +218,12 @@ def _collect_callable_bindings(
     return globals_list, cells_list
 
 
+def _has_jax_tracer(args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
+    return any(
+        isinstance(leaf, jax_core.Tracer) for leaf in jax.tree_util.tree_leaves((args, kwargs))
+    )
+
+
 @contextmanager
 def _instrument_reference_target(
     entry_context: Any,
@@ -226,6 +233,18 @@ def _instrument_reference_target(
     if target is None:
         yield
         return
+
+    active = True
+
+    def _runtime_ref_hit() -> None:
+        if active:
+            on_call()
+
+    def _record_invocation(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        if _has_jax_tracer(args, kwargs):
+            io_callback(_runtime_ref_hit, None, ordered=False)
+        else:
+            _runtime_ref_hit()
 
     restores: list[Callable[[], None]] = []
     resolved_target = _resolve_callable(target)
@@ -238,7 +257,7 @@ def _instrument_reference_target(
             if cur_attr is target or cur_attr is resolved_target:
 
                 def _wrapped_mod(*args: Any, _orig: Any = cur_attr, **kwargs: Any) -> Any:
-                    on_call()
+                    _record_invocation(args, kwargs)
                     return _orig(*args, **kwargs)
 
                 mod_obj.__dict__[attr_name] = _wrapped_mod
@@ -250,7 +269,7 @@ def _instrument_reference_target(
 
     def _make_wrapper(orig_fn: Any) -> Callable[..., Any]:
         def _wrapped(*args: Any, **kwargs: Any) -> Any:
-            on_call()
+            _record_invocation(args, kwargs)
             return orig_fn(*args, **kwargs)
 
         return _wrapped
@@ -272,12 +291,15 @@ def _instrument_reference_target(
                 cell.cell_contents = _make_wrapper(cval)
                 restores.append(lambda c=cell, ov=cval: setattr(c, "cell_contents", ov))
 
+    jax.clear_caches()
     try:
         yield
     finally:
+        active = False
         for restore in reversed(restores):
             with contextlib.suppress(Exception):
                 restore()
+        jax.clear_caches()
 
 
 def _evaluate_code_keys(

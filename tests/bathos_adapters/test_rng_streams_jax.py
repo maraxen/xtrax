@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import importlib.util
 import random
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -191,3 +193,78 @@ def test_nc_python_numpy_generator_construction_fails_c_rng0() -> None:
     assert res.passed is False
     assert "numpy.random.default_rng" in res.generator_constructions
     assert "random.Random" in res.generator_constructions
+
+
+_PREBUILT_NP_RNG = np.random.default_rng(2026)
+_PREBUILT_PY_RNG = random.Random(2026)
+
+
+def test_nc_global_rng_and_prebuilt_generators_and_warm_jit_fail_c_rng0(
+    tmp_path: Path,
+) -> None:
+    x = jnp.zeros((2,), dtype=jnp.float32)
+
+    # 1. Pre-built module-level np.random.Generator draw during trace
+    def uses_prebuilt_np(arr: jax.Array) -> jax.Array:
+        return arr + np.float32(_PREBUILT_NP_RNG.normal())
+
+    res_prebuilt_np = verify_jax_c_rng0(uses_prebuilt_np, (x,))
+    assert res_prebuilt_np.passed is False
+    assert any("numpy.random.Generator" in g for g in res_prebuilt_np.generator_constructions)
+
+    # 2. Pre-built closure/module random.Random draw during trace
+    def uses_prebuilt_py(arr: jax.Array) -> jax.Array:
+        return arr + np.float32(_PREBUILT_PY_RNG.random())
+
+    res_prebuilt_py = verify_jax_c_rng0(uses_prebuilt_py, (x,))
+    assert res_prebuilt_py.passed is False
+    assert any("random.Random" in g for g in res_prebuilt_py.generator_constructions)
+
+    # 3. Global np.random.rand()
+    def uses_np_global(arr: jax.Array) -> jax.Array:
+        return arr + np.float32(np.random.rand())
+
+    res_np_global = verify_jax_c_rng0(uses_np_global, (x,))
+    assert res_np_global.passed is False
+    assert "numpy_legacy_global_state" in res_np_global.generator_constructions
+
+    # 4. Global random.random()
+    def uses_py_global(arr: jax.Array) -> jax.Array:
+        return arr + np.float32(random.random())
+
+    res_py_global = verify_jax_c_rng0(uses_py_global, (x,))
+    assert res_py_global.passed is False
+    assert "python_random_global_state" in res_py_global.generator_constructions
+
+    # 5. Warmed @jax.jit calling np.random.default_rng(0) at trace time STILL fails C-RNG0
+    @jax.jit
+    def warmed_trace_rng(arr: jax.Array) -> jax.Array:
+        g = np.random.default_rng(0)
+        return arr + np.float32(g.normal())
+
+    # Warm up JIT cache before verify_jax_c_rng0 and write_cell_evidence!
+    _ = warmed_trace_rng(x)
+    res_warmed = verify_jax_c_rng0(warmed_trace_rng, (x,))
+    assert res_warmed.passed is False
+    assert "numpy.random.default_rng" in res_warmed.generator_constructions
+
+    if importlib.util.find_spec("bathos") is not None:
+        from bathos.parity.store import ParityStore
+
+        from xtrax.bathos_adapters import write_cell_evidence
+
+        store = ParityStore(tmp_path / "warm_jit_c_rng0")
+        _, manifest = write_cell_evidence(
+            store=store,
+            record_id="rec_warm_rng",
+            cell_id="cell_0",
+            run_id="run_0",
+            ours_fn=warmed_trace_rng,
+            inputs=(x,),
+        )
+        assert manifest["witnesses"]["rng_streams"]["passed"] is False
+        assert manifest["witnesses"]["rng_streams"]["c_rng0"]["passed"] is False
+        assert (
+            "numpy.random.default_rng"
+            in manifest["witnesses"]["rng_streams"]["c_rng0"]["generator_constructions"]
+        )

@@ -15,7 +15,12 @@ Implements:
 from __future__ import annotations
 
 import contextlib
+import functools
+import hashlib
+import inspect
+import json
 import random as _py_random
+import types
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -32,7 +37,7 @@ from xtrax.bathos_adapters._bathos_bridge import (
     StreamExhaustedError,
     StreamUnusedError,
     apply_transform,
-    get_rng_interceptor,
+    get_rng_helpers,
     load_stream_bundle,
     normalize_dtype_str,
     verify_stream_cursors,
@@ -507,11 +512,173 @@ def scan_jaxpr_random_primitives(closed_jaxpr: Any) -> dict[str, list[str]]:
     }
 
 
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _hash_np_legacy_state(state: Any) -> str:
+    name, keys, pos, has_gauss, cached_gaussian = state
+    raw_keys = keys.tobytes() if hasattr(keys, "tobytes") else repr(keys).encode("utf-8")
+    meta = json.dumps(
+        [str(name), int(pos), int(has_gauss), float(cached_gaussian)],
+        separators=(",", ":"),
+    )
+    return _sha256_bytes(meta.encode("utf-8") + b"|" + raw_keys)
+
+
+def _local_snapshot_global_states() -> dict[str, str]:
+    snap: dict[str, str] = {
+        "python_random": _sha256_bytes(repr(_py_random.getstate()).encode("utf-8")),
+    }
+    try:
+        np_state = np.random.get_state(legacy=True)
+    except TypeError:
+        np_state = np.random.get_state()
+    snap["numpy_legacy"] = _hash_np_legacy_state(np_state)
+    return snap
+
+
+def _local_generator_kind_and_hash(obj: Any) -> tuple[str, str] | None:
+    global_py_inst = getattr(_py_random, "_inst", None)
+    if isinstance(obj, _py_random.Random) and obj is not global_py_inst:
+        return "random.Random", _sha256_bytes(repr(obj.getstate()).encode("utf-8"))
+    if isinstance(obj, np.random.Generator):
+        state_json = json.dumps(obj.bit_generator.state, sort_keys=True, separators=(",", ":"))
+        return "numpy.random.Generator", _sha256_bytes(state_json.encode("utf-8"))
+    global_np_inst = getattr(getattr(np.random, "mtrand", None), "_rand", None)
+    if isinstance(obj, np.random.RandomState) and obj is not global_np_inst:
+        try:
+            st = obj.get_state(legacy=True)
+        except TypeError:
+            st = obj.get_state()
+        return "numpy.random.RandomState", _hash_np_legacy_state(st)
+    return None
+
+
+def _unwrap_callable_roots(fn: Any) -> list[tuple[str, Any]]:
+    roots: list[tuple[str, Any]] = []
+    cur = fn
+    seen: set[int] = set()
+    for step in range(32):
+        if cur is None or id(cur) in seen:
+            break
+        seen.add(id(cur))
+        g = getattr(cur, "__globals__", None)
+        if isinstance(g, dict):
+            roots.append((f"globals@{step}", g))
+        closure = getattr(cur, "__closure__", None)
+        if closure:
+            for idx, cell in enumerate(closure):
+                with contextlib.suppress(ValueError):
+                    roots.append((f"closure[{idx}]@{step}", cell.cell_contents))
+        with contextlib.suppress(Exception):
+            cv = inspect.getclosurevars(cur)
+            roots.append((f"closurevars.nonlocals@{step}", cv.nonlocals))
+            roots.append((f"closurevars.globals@{step}", cv.globals))
+        if isinstance(cur, functools.partial):
+            roots.append((f"partial.args@{step}", cur.args))
+            roots.append((f"partial.keywords@{step}", cur.keywords))
+            cur = cur.func
+            continue
+        if inspect.ismethod(cur):
+            roots.append((f"method.__self__@{step}", cur.__self__))
+            cur = cur.__func__
+            continue
+        wrapped = getattr(cur, "__wrapped__", None) or getattr(cur, "_fun", None)
+        if wrapped is not None:
+            cur = wrapped
+            continue
+        break
+    return roots
+
+
+def _local_discover_generators(fn: Any) -> list[tuple[str, str, Any, str]]:
+    if fn is None:
+        return []
+    found: list[tuple[str, str, Any, str]] = []
+    seen_ids: set[int] = set()
+    visited_containers: set[int] = set()
+    nodes = 0
+
+    def _walk(obj: Any, path: str, depth: int) -> None:
+        nonlocal nodes
+        if nodes >= 4096 or depth > 5 or obj is None:
+            return
+        nodes += 1
+        oid = id(obj)
+        info = _local_generator_kind_and_hash(obj)
+        if info is not None:
+            if oid not in seen_ids:
+                seen_ids.add(oid)
+                found.append((info[0], path, obj, info[1]))
+            return
+        if isinstance(
+            obj, (str, bytes, bytearray, int, float, bool, complex, types.ModuleType, type)
+        ):
+            return
+        if oid in visited_containers:
+            return
+        visited_containers.add(oid)
+        if isinstance(obj, Mapping):
+            for k, v in list(obj.items()):
+                if str(k) == "__builtins__":
+                    continue
+                _walk(v, f"{path}[{k!r}]", depth + 1)
+        elif isinstance(obj, (list, tuple, set, frozenset)):
+            for idx, item in enumerate(list(obj)):
+                _walk(item, f"{path}[{idx}]", depth + 1)
+        elif hasattr(obj, "__dict__") and not inspect.isroutine(obj):
+            with contextlib.suppress(Exception):
+                obj_dict = vars(obj)
+                if isinstance(obj_dict, Mapping):
+                    for k, v in list(obj_dict.items()):
+                        _walk(v, f"{path}.{k}", depth + 1)
+
+    for root_name, root_val in _unwrap_callable_roots(fn):
+        _walk(root_val, root_name, 0)
+    return found
+
+
+def _collect_callable_bindings(fn: Any) -> tuple[list[dict[str, Any]], list[Any]]:
+    globals_list: list[dict[str, Any]] = []
+    cells_list: list[Any] = []
+    seen_globals: set[int] = set()
+    seen_cells: set[int] = set()
+    cur = fn
+    seen_fn: set[int] = set()
+    for _ in range(32):
+        if cur is None or id(cur) in seen_fn:
+            break
+        seen_fn.add(id(cur))
+        g = getattr(cur, "__globals__", None)
+        if isinstance(g, dict) and id(g) not in seen_globals:
+            seen_globals.add(id(g))
+            globals_list.append(g)
+        closure = getattr(cur, "__closure__", None)
+        if closure:
+            for cell in closure:
+                if id(cell) not in seen_cells:
+                    seen_cells.add(id(cell))
+                    cells_list.append(cell)
+        if isinstance(cur, functools.partial):
+            cur = cur.func
+        elif inspect.ismethod(cur):
+            cur = cur.__func__
+        else:
+            nxt = getattr(cur, "__wrapped__", None) or getattr(cur, "_fun", None)
+            if nxt is not None:
+                cur = nxt
+            else:
+                break
+    return globals_list, cells_list
+
+
 @contextmanager
 def _local_generator_interception(fn: Any = None) -> Iterator[list[dict[str, Any]]]:
     """Fallback interception of NumPy/stdlib generator construction when bathos is absent."""
     events: list[dict[str, Any]] = []
     restores: list[Callable[[], None]] = []
+    target_map: dict[int, Any] = {}
 
     orig_py_init = _py_random.Random.__init__
 
@@ -523,6 +690,7 @@ def _local_generator_interception(fn: Any = None) -> Iterator[list[dict[str, Any
     restores.append(lambda: setattr(_py_random.Random, "__init__", orig_py_init))
 
     npr: Any = np.random
+    np_gen_mod = getattr(npr, "_generator", None)
     orig_default_rng = getattr(npr, "default_rng", None)
     if callable(orig_default_rng):
 
@@ -532,6 +700,10 @@ def _local_generator_interception(fn: Any = None) -> Iterator[list[dict[str, Any
 
         npr.default_rng = _wrapped_default_rng
         restores.append(lambda: setattr(npr, "default_rng", orig_default_rng))
+        target_map[id(orig_default_rng)] = _wrapped_default_rng
+        if np_gen_mod is not None and getattr(np_gen_mod, "default_rng", None) is orig_default_rng:
+            np_gen_mod.default_rng = _wrapped_default_rng
+            restores.append(lambda: setattr(np_gen_mod, "default_rng", orig_default_rng))
 
     orig_generator = getattr(npr, "Generator", None)
     if isinstance(orig_generator, type):
@@ -547,6 +719,7 @@ def _local_generator_interception(fn: Any = None) -> Iterator[list[dict[str, Any
 
         npr.Generator = _InterceptedGenerator  # type: ignore[misc]
         restores.append(lambda: setattr(npr, "Generator", orig_generator))
+        target_map[id(orig_generator)] = _InterceptedGenerator
 
     orig_rs = getattr(npr, "RandomState", None)
     if isinstance(orig_rs, type):
@@ -562,6 +735,23 @@ def _local_generator_interception(fn: Any = None) -> Iterator[list[dict[str, Any
 
         npr.RandomState = _InterceptedRandomState  # type: ignore[misc]
         restores.append(lambda: setattr(npr, "RandomState", orig_rs))
+        target_map[id(orig_rs)] = _InterceptedRandomState
+
+    if fn is not None and target_map:
+        globals_list, cells_list = _collect_callable_bindings(fn)
+        for g in globals_list:
+            for k, val in list(g.items()):
+                replacement = target_map.get(id(val))
+                if replacement is not None:
+                    g[k] = replacement
+                    restores.append(lambda gd=g, key=k, ov=val: gd.__setitem__(key, ov))
+        for cell in cells_list:
+            with contextlib.suppress(ValueError):
+                cval = cell.cell_contents
+                replacement = target_map.get(id(cval))
+                if replacement is not None:
+                    cell.cell_contents = replacement
+                    restores.append(lambda c=cell, ov=cval: setattr(c, "cell_contents", ov))
 
     try:
         yield events
@@ -569,6 +759,60 @@ def _local_generator_interception(fn: Any = None) -> Iterator[list[dict[str, Any
         for restore in reversed(restores):
             with contextlib.suppress(Exception):
                 restore()
+
+
+@contextmanager
+def monitor_python_numpy_rng(fn: Any) -> Iterator[list[str]]:
+    """Monitor Python/NumPy global RNG, pre-built generators, and constructors around a call."""
+    helpers = get_rng_helpers()
+    snapshot_fn = helpers.get("_snapshot_global_states") or _local_snapshot_global_states
+    intercept_fn = helpers.get("_intercept_generators")
+    discover_fn = helpers.get("_discover_generators")
+    kind_hash_fn = helpers.get("_generator_kind_and_hash")
+
+    before_global = snapshot_fn()
+    if discover_fn is not None and kind_hash_fn is not None:
+        discovered_bathos = discover_fn(fn)
+        discovered_local = []
+    else:
+        discovered_bathos = []
+        discovered_local = _local_discover_generators(fn)
+
+    violations: list[str] = []
+    intercepted: list[dict[str, Any]] = []
+    cm = (
+        intercept_fn(fn, intercepted)
+        if intercept_fn is not None
+        else _local_generator_interception(fn)
+    )
+    with cm as local_events:
+        if intercept_fn is None:
+            intercepted = local_events
+        try:
+            yield violations
+        finally:
+            after_global = snapshot_fn()
+            if before_global.get("python_random") != after_global.get("python_random"):
+                violations.append("python_random_global_state")
+            if before_global.get("numpy_legacy") != after_global.get("numpy_legacy"):
+                violations.append("numpy_legacy_global_state")
+
+            if kind_hash_fn is not None:
+                for gen_rec in discovered_bathos:
+                    with contextlib.suppress(Exception):
+                        info = kind_hash_fn(gen_rec.obj, np_mod=np, torch_mod=None)
+                        if info is not None and info[1] != gen_rec.before_hash:
+                            violations.append(f"discovered:{gen_rec.kind}")
+            for kind, _path, obj, before_h in discovered_local:
+                with contextlib.suppress(Exception):
+                    info = _local_generator_kind_and_hash(obj)
+                    if info is not None and info[1] != before_h:
+                        violations.append(f"discovered:{kind}")
+
+            for ev in intercepted:
+                kind = str(ev.get("kind") or "")
+                if kind and kind not in violations:
+                    violations.append(kind)
 
 
 @dataclass(frozen=True)
@@ -594,28 +838,28 @@ def verify_jax_c_rng0(
     args: Sequence[Any] = (),
     *,
     allowed_primitives: Sequence[str] = (),
+    clear_jit_caches: bool = True,
 ) -> CRng0Result:
-    """Lower *fn* at *args* and verify C-RNG0 (no undeclared JAX random primitives/generators)."""
+    """Lower *fn* at *args* and verify C-RNG0 (JAX primitives, Python/NumPy RNG, pre-built gens)."""
     allowed = frozenset(str(p) for p in allowed_primitives)
     arg_tuple = tuple(args)
 
-    bathos_interceptor = get_rng_interceptor()
-    intercepted: list[dict[str, Any]] = []
-    if bathos_interceptor is not None:
-        with bathos_interceptor(fn, intercepted):
-            closed_jaxpr = _make_closed_jaxpr(fn, arg_tuple)
-    else:
-        with _local_generator_interception(fn) as local_events:
-            closed_jaxpr = _make_closed_jaxpr(fn, arg_tuple)
-            intercepted = local_events
+    if clear_jit_caches:
+        clear_fn = getattr(fn, "clear_cache", None)
+        if callable(clear_fn):
+            with contextlib.suppress(Exception):
+                clear_fn()
+        jax.clear_caches()
+
+    with monitor_python_numpy_rng(fn) as host_violations:
+        closed_jaxpr = _make_closed_jaxpr(fn, arg_tuple)
 
     scan_data = scan_jaxpr_random_primitives(closed_jaxpr)
     found_prims = [p for p in scan_data["random_primitives"] if p not in allowed]
     gens = list(scan_data["generator_constructions"])
-    for ev in intercepted:
-        kind = str(ev.get("kind") or "")
-        if kind and kind not in gens:
-            gens.append(kind)
+    for item in host_violations:
+        if item not in gens:
+            gens.append(item)
 
     passed = (not found_prims) and (not gens)
     if found_prims:
@@ -637,6 +881,7 @@ __all__ = [
     "CRng0Result",
     "JaxRngState",
     "JaxStreamInjector",
+    "monitor_python_numpy_rng",
     "scan_jaxpr_random_primitives",
     "verify_jax_c_rng0",
 ]

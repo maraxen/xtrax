@@ -7,12 +7,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from xtrax._tree import Struct
 from xtrax.bathos_adapters import (
     CNPResult,
     JaxAdapterError,
     JaxStageSink,
     StageCaptureRecorder,
     canonical_output_digests,
+    flatten_leaf_arrays,
     make_callback_sink,
     run_c_np,
     run_stage_pipeline_c_np,
@@ -210,3 +212,38 @@ def test_c_np_records_missing_components_and_canonical_digests() -> None:
     combined, per_arr = canonical_output_digests(on_out)
     assert len(combined) == 64
     assert per_arr["output"]
+
+
+def test_flatten_pytree_struct_and_sink_receives_index() -> None:
+    class _StageStruct(Struct):
+        hidden: jax.Array
+        score: jax.Array
+
+    def pipeline(x: jax.Array, boundaries: dict[str, AxisBoundary]) -> _StageStruct:
+        ys = execute_map_axis(
+            lambda row: _StageStruct(hidden=row * np.float32(2.0), score=jnp.sum(row)),
+            x,
+            strategy=Vmap(),
+            boundary=boundaries.get("pytree_stage"),
+        )
+        return ys
+
+    x = jnp.asarray(np.arange(6, dtype=np.float32).reshape(3, 2))
+    recorder = StageCaptureRecorder()
+    base_b = AxisBoundary(sink_receives_index=True)
+    on_b = recorder.make_boundary("pytree_stage", ordered=False, sink_receives_index=True)
+
+    c_np, captured, on_out = run_c_np(
+        call_off=lambda inp: pipeline(inp, {"pytree_stage": base_b}),
+        call_on=lambda inp: pipeline(inp, {"pytree_stage": on_b}),
+        inputs=x,
+        recorder=recorder,
+        expected_components=("pytree_stage",),
+    )
+    assert c_np.passed is True
+    assert set(captured) == {"pytree_stage.hidden", "pytree_stage.score"}
+    assert captured["pytree_stage.hidden"].shape == (3, 2)
+    assert np.array_equal(captured["pytree_stage.score"].ravel(), np.asarray(on_out.score))
+    flat_out = flatten_leaf_arrays(on_out)
+    assert set(flat_out) == {"output.hidden", "output.score"}
+    assert flat_out["output.score"].shape == (3,)

@@ -42,35 +42,53 @@ def jax_to_numpy(value: Any) -> Any:
         return np.array(np.asarray(value), copy=True)
     if hasattr(value, "__array__"):
         return np.array(np.asarray(value), copy=True)
-    return value
+    # Registered custom JAX PyTree nodes (e.g. xtrax._tree.Struct, dataclasses)
+    try:
+        return jax.tree_util.tree_map(jax_to_numpy, value)
+    except Exception:  # noqa: BLE001
+        return value
+
+
+def _format_tree_path(path: tuple[Any, ...], prefix: str) -> str:
+    key = prefix
+    for elem in path:
+        if hasattr(elem, "key"):
+            key = f"{key}.{elem.key}"
+        elif hasattr(elem, "name"):
+            key = f"{key}.{elem.name}"
+        elif hasattr(elem, "idx"):
+            key = f"{key}_{elem.idx}"
+        else:
+            key = f"{key}.{elem}"
+    return key
 
 
 def flatten_leaf_arrays(value: Any, prefix: str = "output") -> dict[str, np.ndarray]:
-    """Flatten nested JAX/NumPy outputs into a deterministic ``name -> ndarray`` mapping."""
-    conv = jax_to_numpy(value)
+    """Flatten nested JAX/NumPy outputs and registered PyTrees into ``name -> ndarray``."""
     out: dict[str, np.ndarray] = {}
-
-    def _visit(node: Any, key: str) -> None:
-        if isinstance(node, Mapping):
-            for sub_k in sorted(node):
-                _visit(node[sub_k], f"{key}.{sub_k}")
-        elif isinstance(node, (list, tuple)):
-            for idx, item in enumerate(node):
-                _visit(item, f"{key}_{idx}")
-        elif isinstance(node, np.ndarray):
-            out[key] = np.ascontiguousarray(node)
-        elif isinstance(node, (int, float, bool)):
-            out[key] = np.asarray(node)
-
-    _visit(conv, prefix)
-    return out
+    for path, raw_leaf in jax.tree_util.tree_leaves_with_path(value):
+        leaf = jax_to_numpy(raw_leaf)
+        leaf_key = _format_tree_path(path, prefix)
+        if isinstance(leaf, np.ndarray):
+            out[leaf_key] = np.ascontiguousarray(leaf)
+        elif isinstance(leaf, (int, float, bool)):
+            out[leaf_key] = np.asarray(leaf)
+    return {k: out[k] for k in sorted(out)}
 
 
 def canonical_output_digests(value: Any, *, prefix: str = "output") -> tuple[str, dict[str, str]]:
     """Return ``(combined_sha256, per_array_canonical_digests)`` for a JAX computation output."""
     conv = jax_to_numpy(value)
-    combined = digest_value(conv)
     leaf_arrays = flatten_leaf_arrays(conv, prefix=prefix)
+    if isinstance(
+        conv, (type(None), bool, int, float, str, bytes, np.ndarray, Mapping, list, tuple)
+    ):
+        try:
+            combined = digest_value(conv)
+        except TypeError:
+            combined = digest_value(leaf_arrays)
+    else:
+        combined = digest_value(leaf_arrays)
     per_array: dict[str, str] = {}
     for key, arr in sorted(leaf_arrays.items()):
         cdig, _ = canonical_array_digest_from_numpy(arr)
@@ -98,7 +116,7 @@ class JaxStageSink:
         self.recorder = recorder
         self.ordered = bool(ordered)
 
-    def __call__(self, x: Any) -> None:
+    def __call__(self, x: Any, *_extra: Any) -> None:
         cid = self.component_id
         rec = self.recorder
 

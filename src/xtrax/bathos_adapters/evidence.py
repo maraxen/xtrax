@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 from collections.abc import Callable, Mapping, Sequence
@@ -30,7 +31,7 @@ from xtrax.bathos_adapters.g24 import (
     has_marker_in_lowering,
     obtain_code_key,
 )
-from xtrax.bathos_adapters.rng_streams import verify_jax_c_rng0
+from xtrax.bathos_adapters.rng_streams import monitor_python_numpy_rng, verify_jax_c_rng0
 from xtrax.stages.boundaries import AxisBoundary
 
 
@@ -106,42 +107,16 @@ def _apply_code_key_to_last_record(
         last["code_key"] = formatted
 
 
-def write_cell_evidence(
-    *,
-    store: Any,
-    record_id: str,
-    cell_id: str,
-    run_id: str,
-    ours_fn: Callable[..., Any],
-    inputs: Any,
-    reference_fn: Callable[..., Any] | None = None,
-    reference_arrays: Mapping[str, Any] | None = None,
-    reference_dump_sha256: str | None = None,
-    reference_dump_keys: Mapping[str, str] | None = None,
-    component_ordered: Mapping[str, bool] | None = None,
-    base_boundaries: Mapping[str, AxisBoundary] | None = None,
-    boundary_overrides: Mapping[str, AxisBoundary] | None = None,
-    tolerance: Mapping[str, Any] | None = None,
-    marker: G24PathMarker | None = None,
-    declared_impl: str | None = None,
-    require_code_keys: bool = False,
-    rng_strategy: str | None = None,
-    declared_draw_sites: Sequence[Any] = (),
-    witnesses: Mapping[str, Any] | None = None,
-    ref_env_blob_sha256: str | None = None,
-    run_c_rng0: bool = True,
-) -> tuple[str, dict[str, Any]]:
-    """Run C-NP, ``compared_call(frameworks=["jax"])``, and emit ``cell_evidence.v1``."""
-    compared_call_cm = require_bathos_compared_call()
-    core_write_cell_evidence, parity_store_cls = require_bathos_evidence_writer()
-
-    call_args, call_kwargs = _unpack_inputs(inputs)
-
-    use_stage_boundaries = (
-        component_ordered is not None
-        or base_boundaries is not None
-        or boundary_overrides is not None
-    )
+def _build_stage_boundaries(
+    component_ordered: Mapping[str, bool] | None,
+    base_boundaries: Mapping[str, AxisBoundary] | None,
+    boundary_overrides: Mapping[str, AxisBoundary] | None,
+) -> tuple[
+    StageCaptureRecorder,
+    list[str],
+    dict[str, AxisBoundary],
+    dict[str, AxisBoundary],
+]:
     ordered_map = dict(component_ordered or {})
     base_map = dict(base_boundaries or {})
     overrides = dict(boundary_overrides or {})
@@ -168,8 +143,81 @@ def write_cell_evidence(
                 fuse=base_b.fuse if base_b is not None else None,
                 sink_receives_index=base_b.sink_receives_index if base_b is not None else False,
             )
+    return recorder, all_cids, off_boundaries, on_boundaries
 
+
+def write_cell_evidence(
+    *,
+    store: Any,
+    record_id: str,
+    cell_id: str,
+    run_id: str,
+    ours_fn: Callable[..., Any],
+    inputs: Any,
+    reference_fn: Callable[..., Any] | None = None,
+    reference_arrays: Mapping[str, Any] | None = None,
+    reference_dump_sha256: str | None = None,
+    reference_dump_keys: Mapping[str, str] | None = None,
+    component_ordered: Mapping[str, bool] | None = None,
+    base_boundaries: Mapping[str, AxisBoundary] | None = None,
+    boundary_overrides: Mapping[str, AxisBoundary] | None = None,
+    reference_component_ordered: Mapping[str, bool] | None = None,
+    reference_base_boundaries: Mapping[str, AxisBoundary] | None = None,
+    reference_boundary_overrides: Mapping[str, AxisBoundary] | None = None,
+    reference_pass_boundaries: bool | None = None,
+    tolerance: Mapping[str, Any] | None = None,
+    marker: G24PathMarker | None = None,
+    declared_impl: str | None = None,
+    require_code_keys: bool = False,
+    rng_strategy: str | None = None,
+    declared_draw_sites: Sequence[Any] = (),
+    witnesses: Mapping[str, Any] | None = None,
+    ref_env_blob_sha256: str | None = None,
+    run_c_rng0: bool = True,
+) -> tuple[str, dict[str, Any]]:
+    """Run C-NP, ``compared_call(frameworks=["jax"])``, and emit ``cell_evidence.v1``."""
+    compared_call_cm = require_bathos_compared_call()
+    core_write_cell_evidence, parity_store_cls = require_bathos_evidence_writer()
+
+    call_args, call_kwargs = _unpack_inputs(inputs)
+
+    use_stage_boundaries = (
+        component_ordered is not None
+        or base_boundaries is not None
+        or boundary_overrides is not None
+    )
+    recorder, all_cids, off_boundaries, on_boundaries = _build_stage_boundaries(
+        component_ordered,
+        base_boundaries,
+        boundary_overrides,
+    )
     pass_boundaries = use_stage_boundaries or _accepts_boundaries_kwarg(ours_fn)
+
+    use_ref_stage_boundaries = (
+        reference_component_ordered is not None
+        or reference_base_boundaries is not None
+        or reference_boundary_overrides is not None
+    )
+    ref_recorder, ref_all_cids, ref_off_boundaries, ref_on_boundaries = _build_stage_boundaries(
+        reference_component_ordered,
+        reference_base_boundaries,
+        reference_boundary_overrides,
+    )
+    if reference_pass_boundaries is not None:
+        ref_pass_boundaries = bool(reference_pass_boundaries)
+    elif reference_fn is not None:
+        ref_pass_boundaries = use_ref_stage_boundaries or _accepts_boundaries_kwarg(reference_fn)
+    else:
+        ref_pass_boundaries = False
+
+    # 0. Run static + trace-time C-RNG0 BEFORE warmup off_1/off_2 so JIT caching never hides draws
+    c_rng0_res = None
+    if (witnesses is None or "rng_streams" not in witnesses) and run_c_rng0:
+        c_rng0_target = (
+            functools.partial(ours_fn, boundaries=off_boundaries) if pass_boundaries else ours_fn
+        )
+        c_rng0_fn = (lambda *a: c_rng0_target(*a, **call_kwargs)) if call_kwargs else c_rng0_target
+        c_rng0_res = verify_jax_c_rng0(c_rng0_fn, call_args)
 
     def _invoke_ours(boundaries: dict[str, AxisBoundary]) -> Any:
         if pass_boundaries:
@@ -190,6 +238,7 @@ def write_cell_evidence(
     on_out: Any = None
     ours_arrays: dict[str, np.ndarray] = {}
     ref_calls_during_ours = 0
+    runtime_rng_violations: list[str] = []
 
     direct_alias = reference_fn is not None and (
         ours_fn is reference_fn or _resolve_callable(ours_fn) is _resolve_callable(reference_fn)
@@ -207,21 +256,29 @@ def write_cell_evidence(
             if (marker is not None and reference_fn is not None and not direct_alias)
             else None
         )
-        if ref_cm is not None:
-            with ref_cm:
+        rng_cm = (
+            monitor_python_numpy_rng(ours_fn)
+            if (witnesses is None or "rng_streams" not in witnesses) and run_c_rng0
+            else None
+        )
+        with rng_cm or contextlib.nullcontext([]) as rt_viols:
+            if ref_cm is not None:
+                with ref_cm:
+                    on_out = (
+                        ours_fn(*a, **kw, boundaries=on_boundaries)
+                        if pass_boundaries
+                        else ours_fn(*a, **kw)
+                    )
+            else:
                 on_out = (
                     ours_fn(*a, **kw, boundaries=on_boundaries)
                     if pass_boundaries
                     else ours_fn(*a, **kw)
                 )
-        else:
-            on_out = (
-                ours_fn(*a, **kw, boundaries=on_boundaries)
-                if pass_boundaries
-                else ours_fn(*a, **kw)
-            )
-        jax.block_until_ready(on_out)
-        jax.effects_barrier()
+            jax.block_until_ready(on_out)
+            jax.effects_barrier()
+        if rt_viols:
+            runtime_rng_violations.extend(rt_viols)
         captured = recorder.captured_arrays() if all_cids else {}
         ours_arrays = _assemble_arrays_dict(on_out, captured, prefix="output")
         return ours_arrays
@@ -235,7 +292,10 @@ def write_cell_evidence(
         cc_ours.call(_ours_capture_call, *call_args, **call_kwargs)
 
     ours_records = cc_ours.records
-    ours_ck = obtain_code_key(ours_fn, call_args, call_kwargs)
+    ours_ck_target = (
+        functools.partial(ours_fn, boundaries=off_boundaries) if pass_boundaries else ours_fn
+    )
+    ours_ck = obtain_code_key(ours_ck_target, call_args, call_kwargs)
     _apply_code_key_to_last_record(ours_records, ours_ck)
 
     missing_ours = recorder.missing_components(all_cids) if all_cids else ()
@@ -256,12 +316,19 @@ def write_cell_evidence(
     ref_records: list[dict[str, Any]] = []
     ref_ck: dict[str, Any] | None = None
     if reference_fn is not None:
+        ref_recorder.reset()
 
         @functools.wraps(reference_fn)
         def _ref_capture_call(*a: Any, **kw: Any) -> dict[str, np.ndarray]:
-            ref_out = reference_fn(*a, **kw)
+            ref_out = (
+                reference_fn(*a, **kw, boundaries=ref_on_boundaries)
+                if ref_pass_boundaries
+                else reference_fn(*a, **kw)
+            )
             jax.block_until_ready(ref_out)
-            return dict(flatten_leaf_arrays(ref_out, prefix="output"))
+            jax.effects_barrier()
+            ref_captured = ref_recorder.captured_arrays() if ref_all_cids else {}
+            return _assemble_arrays_dict(ref_out, ref_captured, prefix="output")
 
         with compared_call_cm(
             side="reference",
@@ -271,7 +338,12 @@ def write_cell_evidence(
         ) as cc_ref:
             ref_arrays_out = cc_ref.call(_ref_capture_call, *call_args, **call_kwargs)
         ref_records = cc_ref.records
-        ref_ck = obtain_code_key(reference_fn, call_args, call_kwargs)
+        ref_ck_target = (
+            functools.partial(reference_fn, boundaries=ref_off_boundaries)
+            if ref_pass_boundaries
+            else reference_fn
+        )
+        ref_ck = obtain_code_key(ref_ck_target, call_args, call_kwargs)
         _apply_code_key_to_last_record(ref_records, ref_ck)
 
     all_calls = [*ours_records, *ref_records]
@@ -287,10 +359,11 @@ def write_cell_evidence(
             mod = getattr(resolved, "__module__", "<unknown>")
             qual = getattr(resolved, "__qualname__", type(resolved).__qualname__)
             impl_label = f"{mod}.{qual}"
+        marker_target = (
+            functools.partial(ours_fn, boundaries=on_boundaries) if pass_boundaries else ours_fn
+        )
         marker_present = has_marker_in_lowering(
-            (lambda *a, **kw: ours_fn(*a, **kw, boundaries=on_boundaries))
-            if pass_boundaries
-            else ours_fn,
+            marker_target,
             call_args,
             marker,
             kwargs=call_kwargs,
@@ -318,28 +391,34 @@ def write_cell_evidence(
         )
         merged_witnesses["g24_dispatch"] = g24_witness.to_dict()
 
-    if "rng_streams" not in merged_witnesses and run_c_rng0:
-        c_rng0_fn = (
-            (lambda *a: ours_fn(*a, **call_kwargs, boundaries=off_boundaries))
-            if pass_boundaries
-            else (lambda *a: ours_fn(*a, **call_kwargs))
+    if "rng_streams" not in merged_witnesses and c_rng0_res is not None:
+        gens = list(c_rng0_res.generator_constructions)
+        for item in runtime_rng_violations:
+            if item not in gens:
+                gens.append(item)
+        c_rng0_passed = (not c_rng0_res.random_primitives) and (not gens)
+        c_rng0_reason = (
+            c_rng0_res.reason
+            if c_rng0_res.reason is not None
+            else ("unexpected_generator_construction" if gens else None)
         )
-        c_rng0_res = verify_jax_c_rng0(c_rng0_fn, call_args)
         merged_witnesses["rng_streams"] = {
-            "passed": c_rng0_res.passed,
-            "status": "pass" if c_rng0_res.passed else "fail",
-            "reason": c_rng0_res.reason,
+            "passed": c_rng0_passed,
+            "status": "pass" if c_rng0_passed else "fail",
+            "reason": c_rng0_reason,
             "sites": [],
-            "c_rng0": c_rng0_res.to_dict(),
+            "c_rng0": {
+                "passed": c_rng0_passed,
+                "reason": c_rng0_reason,
+                "random_primitives": list(c_rng0_res.random_primitives),
+                "generator_constructions": gens,
+            },
         }
 
     inp_sha, _ = canonical_output_digests(inputs, prefix="input")
-    has_ref = (
-        reference_fn is not None or ref_arrays_out is not None or reference_dump_sha256 is not None
-    )
     inp_map = {
         "ours": [inp_sha],
-        "reference": [inp_sha] if has_ref else [],
+        "reference": [inp_sha],
     }
     parity_store = store if isinstance(store, parity_store_cls) else parity_store_cls(store)
     return core_write_cell_evidence(
