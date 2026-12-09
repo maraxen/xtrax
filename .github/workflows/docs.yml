@@ -9,10 +9,59 @@ on:
       - main
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  already-tested:
+    name: Check tested tree
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v4
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        with:
+          fetch-depth: 0
+
+      - name: Check if merged tree was already tested on PR
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" != "push" ] || [ "${{ github.ref }}" != "refs/heads/main" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE="${{ github.event.before }}"
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            echo "No valid base commit ($BASE); failing closed (skip=false)."
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git show "$BASE:scripts/ci_already_tested.py" > /tmp/ci_already_tested.py 2>/dev/null; then
+            echo "scripts/ci_already_tested.py absent on base commit $BASE; failing closed (skip=false)."
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! python3 /tmp/ci_already_tested.py check \
+            --repo "${{ github.repository }}" \
+            --base "$BASE" \
+            --head "${{ github.sha }}" \
+            --context "docs/tested-tree" \
+            --github-output "$GITHUB_OUTPUT"; then
+            echo "ci_already_tested.py failed; failing closed (skip=false)."
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
   docs:
     name: Build documentation
+    needs: already-tested
+    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -34,3 +83,25 @@ jobs:
           name: html-docs
           path: docs/_build/
           retention-days: 7
+
+  record-tested-tree:
+    name: Record tested tree
+    needs: [already-tested, docs]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.already-tested.result == 'success' && needs.docs.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Record docs tested-tree commit status
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/ci_already_tested.py record \
+            --repo "${{ github.repository }}" \
+            --commit-sha "${{ github.event.pull_request.head.sha }}" \
+            --context "docs/tested-tree" \
+            --target-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

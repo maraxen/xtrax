@@ -6,9 +6,57 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  port-changes:
+  already-tested:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v4
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        with:
+          fetch-depth: 0
+
+      - name: Check if merged tree was already tested on PR
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" != "push" ] || [ "${{ github.ref }}" != "refs/heads/main" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE="${{ github.event.before }}"
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            echo "No valid base commit ($BASE); failing closed (skip=false)."
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git show "$BASE:scripts/ci_already_tested.py" > /tmp/ci_already_tested.py 2>/dev/null; then
+            echo "scripts/ci_already_tested.py absent on base commit $BASE; failing closed (skip=false)."
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! python3 /tmp/ci_already_tested.py check \
+            --repo "${{ github.repository }}" \
+            --base "$BASE" \
+            --head "${{ github.sha }}" \
+            --context "ci/tested-tree" \
+            --github-output "$GITHUB_OUTPUT"; then
+            echo "ci_already_tested.py failed; failing closed (skip=false)."
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  port-changes:
+    needs: already-tested
+    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       port: ${{ steps.filter.outputs.port }}
     steps:
@@ -28,7 +76,10 @@ jobs:
               - 'Justfile'
 
   controller-changes:
+    needs: already-tested
+    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       controller: ${{ steps.filter.outputs.controller }}
     steps:
@@ -44,7 +95,10 @@ jobs:
               - 'Justfile'
 
   audit-deterministic:
+    needs: already-tested
+    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -71,7 +125,10 @@ jobs:
             --exit-code "$status"
 
   lint-format-type-test:
+    needs: already-tested
+    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -96,6 +153,7 @@ jobs:
         run: uv run ruff format --check .
 
       - name: Type check with ty
+        if: ${{ !cancelled() }}
         run: uv run ty check src/
 
       - name: Changelog fragments & new module check
@@ -133,6 +191,7 @@ jobs:
             --exit-code "$status"
 
       - name: Doctest canonical import paths
+        if: ${{ !cancelled() }}
         run: |
           set +e
           uv run pytest --doctest-modules src/xtrax/io/ -q --junitxml=junit-doctest.xml
@@ -151,7 +210,10 @@ jobs:
     # debt #738 found equinox>=0.11.0 and orbax-checkpoint>=0.6.0 could not even
     # `import xtrax` under the jax>=0.10.2 floor, and numpy/zarr/tyro floors
     # the resolver could never select.
+    needs: already-tested
+    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -174,6 +236,7 @@ jobs:
             pytest pytest-asyncio equinox beartype chex pyyaml
 
       - name: Dependency-sensitive tests at the floors
+        if: ${{ !cancelled() }}
         env:
           OMP_NUM_THREADS: "4"
         run: |
@@ -198,7 +261,10 @@ jobs:
     # (pytest and beartype only; tests/conftest.py installs a beartype import hook),
     # asserts equinox is absent, and runs the gate files plus the dict-model training
     # tests; the equinox-fixture tests in the latter skip through pytest.importorskip.
+    needs: already-tested
+    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -219,6 +285,7 @@ jobs:
           fi
 
       - name: No-equinox gates and dict-model tests
+        if: ${{ !cancelled() }}
         env:
           OMP_NUM_THREADS: "4"
         run: |
@@ -238,7 +305,10 @@ jobs:
     # Node-embeddable cores (fileguard/_node.py, pack/_node.py, run/writer_liveness.py) must run under
     # Python 3.9 on compute nodes (spec 261030, A8). Their standalone tests skip when no 3.9
     # interpreter exists, so this job installs one and fails on any skip.
+    needs: already-tested
+    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -253,6 +323,7 @@ jobs:
           uv python install 3.9
 
       - name: Standalone 3.9 runs (no skips allowed)
+        if: ${{ !cancelled() }}
         run: |
           set +e
           set -o pipefail
@@ -283,7 +354,10 @@ jobs:
     # tier4 is its own tier rather than a widening of tier1 because the `bathos`
     # extra pulls bathos and ~62 transitive packages; tier1 stays lean and this job
     # pays that cost alone.
+    needs: already-tested
+    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -313,7 +387,10 @@ jobs:
     # tests/export/ runs twice on purpose: once in lint-format-type-test with no
     # toolchain at all (proving the fakes hold and xtrax.export imports on a base
     # install), and once here against real IREE.
+    needs: already-tested
+    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -376,7 +453,10 @@ jobs:
   # split's entire advertised benefit is an unenforced claim in a CHANGELOG --
   # which is the failure class the rest of this sprint exists to remove.
   export-runtime-only:
+    needs: already-tested
+    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -425,9 +505,10 @@ jobs:
           PY
 
   audit-port:
-    needs: port-changes
-    if: needs.port-changes.outputs.port == 'true'
+    needs: [already-tested, port-changes]
+    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' && needs.port-changes.outputs.port == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -445,9 +526,11 @@ jobs:
         run: just audit-port
 
   wheel-smoke:
-    needs: [port-changes, controller-changes]
-    if: needs.port-changes.outputs.port == 'true' || needs.controller-changes.outputs.controller == 'true'
+    needs: [already-tested, port-changes, controller-changes]
+    # contains(format(...), 'true') combines the OR filter without putting `||` on a `!cancelled()` line.
+    if: ${{ !cancelled() && needs.already-tested.outputs.skip != 'true' && contains(format('{0},{1}', needs.port-changes.outputs.port, needs.controller-changes.outputs.controller), 'true') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -495,3 +578,37 @@ jobs:
                   raise SystemExit("xtrax/agent_plugin.json missing from wheel")
           print(f"wheel-smoke OK: {wheel.name} has no port/ or controller/ entries")
           PY
+
+  record-tested-tree:
+    needs:
+      - already-tested
+      - port-changes
+      - controller-changes
+      - audit-deterministic
+      - lint-format-type-test
+      - dependency-floors
+      - no-equinox
+      - node-py39
+      - controller-tests
+      - export-toolchain-tests
+      - export-runtime-only
+      - audit-port
+      - wheel-smoke
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && needs.already-tested.result == 'success' && needs.port-changes.result == 'success' && needs.controller-changes.result == 'success' && needs.audit-deterministic.result == 'success' && needs.lint-format-type-test.result == 'success' && needs.dependency-floors.result == 'success' && needs.no-equinox.result == 'success' && needs.node-py39.result == 'success' && needs.controller-tests.result == 'success' && needs.export-toolchain-tests.result == 'success' && needs.export-runtime-only.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.audit-port.result) && contains(fromJSON('["success","skipped"]'), needs.wheel-smoke.result) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Record CI tested-tree commit status
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/ci_already_tested.py record \
+            --repo "${{ github.repository }}" \
+            --commit-sha "${{ github.event.pull_request.head.sha }}" \
+            --context "ci/tested-tree" \
+            --target-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
