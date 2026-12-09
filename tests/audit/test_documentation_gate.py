@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
-import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -262,6 +262,7 @@ def test_committed_baseline_has_documentation_metrics() -> None:
 
 def test_audit_documentation_gate_cli_exits_zero_on_mocked_clean_tree(
     tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     baseline_path = tmp_path / "audit_baseline.json"
     audits_path = tmp_path / "audits.jsonl"
@@ -283,6 +284,12 @@ def test_audit_documentation_gate_cli_exits_zero_on_mocked_clean_tree(
     )
     save_baseline(seed, path=baseline_path)
 
+    script_path = ROOT / "scripts" / "audit_documentation_gate.py"
+    spec = importlib.util.spec_from_file_location("audit_documentation_gate", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
     with (
         patch(
             "xtrax.devtools.gates.documentation.run_interrogate_coverage",
@@ -293,22 +300,17 @@ def test_audit_documentation_gate_cli_exits_zero_on_mocked_clean_tree(
             return_value=[],
         ),
     ):
-        result = subprocess.run(
+        rc = mod.main(
             [
-                "uv",
-                "run",
-                "python",
-                "scripts/audit_documentation_gate.py",
                 "--baseline-path",
                 str(baseline_path),
                 "--audits-path",
                 str(audits_path),
                 "--no-write-baseline",
-            ],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
+            ]
         )
 
-    assert result.returncode == 0, result.stderr or result.stdout
-    assert "PASS" in result.stdout
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "PASS" in out
+    assert "70.0" in out
