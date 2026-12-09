@@ -571,3 +571,167 @@ def test_paired_configs_returns_no_pair_for_single_axis_value():
         records, ClaimClass.END_TO_END, axis="mode", hold_fixed=("grid_spacing",)
     )
     assert pairs == []
+
+
+# --- T3.3: Non-JAX CPU ProbeRecord decoupling ----------------------------
+
+
+def test_non_jax_capture_helpers_and_fail_closed_x64(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    import xtrax.profiling.record as rec_mod
+
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "jax", None)
+        mp.setitem(sys.modules, "jaxlib", None)
+
+        assert rec_mod._capture_x64_enabled() is False
+        assert rec_mod._capture_jax_version() == "n/a"
+        assert rec_mod._capture_jaxlib_version() == "n/a"
+        assert rec_mod._capture_device_kind() is None
+
+        # Default non-JAX CPU record stays fail-closed (x64_enabled=False)
+        default_rec = ProbeRecord(
+            probe_id="rust-default",
+            stage=0,
+            n_atoms=100,
+            platform="cpu",
+            xla_flags="none",
+            metrics={"total_step_seconds": 0.4},
+            git_sha="a" * 40,
+        )
+        assert default_rec.x64_enabled is False
+        assert default_rec.jax_version == "n/a"
+        assert default_rec.jaxlib_version == "n/a"
+        assert default_rec.device_kind is None
+        restored_default = ProbeRecord.from_json(default_rec.to_json())
+        assert restored_default == default_rec
+
+        # Explicit x64_enabled=True non-JAX CPU record succeeds and supports END_TO_END claims
+        rec_a = ProbeRecord(
+            probe_id="rust-release-a",
+            stage=0,
+            n_atoms=100,
+            platform="cpu",
+            x64_enabled=True,
+            jax_version="n/a",
+            jaxlib_version="n/a",
+            xla_flags="none",
+            device_kind=None,
+            metrics={"total_step_seconds": 0.4},
+            scopes={"r3": (0.2, 1)},
+            attribution_method={"r3": "named_scope"},
+            config={"profile": "release"},
+            git_sha="a" * 40,
+        )
+        rec_b = ProbeRecord(
+            probe_id="rust-release-b",
+            stage=0,
+            n_atoms=100,
+            platform="cpu",
+            x64_enabled=True,
+            jax_version="n/a",
+            jaxlib_version="n/a",
+            xla_flags="none",
+            device_kind=None,
+            metrics={"total_step_seconds": 0.35},
+            scopes={"r3": (0.18, 1)},
+            attribution_method={"r3": "named_scope"},
+            config={"profile": "release"},
+            git_sha="a" * 40,
+        )
+        assert rec_a.x64_enabled is True
+        assert_claim_supported([rec_a, rec_b], ClaimClass.END_TO_END, target_n_atoms=100)
+
+        # Mismatch between fail-closed False and explicit True is caught by unanimity
+        with pytest.raises(ClaimValidityError, match="x64_enabled"):
+            assert_claim_supported([default_rec, rec_a], ClaimClass.END_TO_END, target_n_atoms=100)
+
+        # Non-CPU platform fails closed when JAX is absent
+        with pytest.raises(ClaimValidityError):
+            ProbeRecord(
+                probe_id="bad-gpu",
+                stage=0,
+                n_atoms=64,
+                platform="gpu",
+                device_kind="h200",
+                git_sha="a" * 40,
+            )
+
+
+def test_non_jax_cc_record_subclass_guard_when_cisternal_core_present(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    import sys
+
+    fake_pkg = tmp_path / "cisternal_core" / "probe"
+    fake_pkg.mkdir(parents=True)
+    (tmp_path / "cisternal_core" / "__init__.py").write_text("", encoding="utf-8")
+    (fake_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (fake_pkg / "record.py").write_text(
+        """import dataclasses
+from xtrax.profiling.claims import ClaimValidityError
+
+def _capture_timestamp():
+    return "2026-12-09T00:00:00+00:00"
+
+def _capture_xla_flags():
+    return ""
+
+def _decode_fields(d):
+    return d
+
+def _normalize_device_kind(raw):
+    return raw.strip().lower()
+
+@dataclasses.dataclass(frozen=True)
+class ProbeRecord:
+    probe_id: str
+    stage: int
+    n_atoms: int
+    platform: str
+    git_sha: str = "a" * 40
+    x64_enabled: bool = False
+    jax_version: str = "n/a"
+    jaxlib_version: str = "n/a"
+    device_kind: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.stage >= 2 and self.platform != "gpu":
+            raise ClaimValidityError("stage>=2 requires gpu")
+""",
+        encoding="utf-8",
+    )
+    script = """import sys
+sys.modules["jax"] = None
+sys.modules["jaxlib"] = None
+from xtrax.profiling.claims import ClaimValidityError
+from xtrax.profiling.record import ProbeRecord
+
+cpu_rec = ProbeRecord(probe_id="cc-cpu", stage=0, n_atoms=16, platform="cpu")
+assert cpu_rec.x64_enabled is False
+assert cpu_rec.jax_version == "n/a"
+assert cpu_rec.jaxlib_version == "n/a"
+assert cpu_rec.device_kind is None
+
+cpu_x64 = ProbeRecord(probe_id="cc-cpu-x64", stage=0, n_atoms=16, platform="cpu", x64_enabled=True)
+assert cpu_x64.x64_enabled is True
+
+try:
+    ProbeRecord(probe_id="cc-gpu", stage=0, n_atoms=16, platform="gpu", device_kind="h200")
+except ClaimValidityError:
+    pass
+else:
+    raise AssertionError("expected ClaimValidityError for non-CPU non-JAX record")
+"""
+    src_dir = Path(__file__).resolve().parents[2] / "src"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{tmp_path}{os.pathsep}{src_dir}"
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"

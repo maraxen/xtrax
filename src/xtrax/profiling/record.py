@@ -627,7 +627,10 @@ def _capture_git_sha(repo_root: Path | None = None) -> str:
 
 
 def _capture_x64_enabled() -> bool:
-    import jax
+    try:
+        import jax
+    except ImportError:
+        return False
 
     # getattr (not attribute access): ty cannot resolve jax.config's
     # dynamic attrs; default False is the fail-closed reading.
@@ -635,13 +638,19 @@ def _capture_x64_enabled() -> bool:
 
 
 def _capture_jax_version() -> str:
-    import jax
+    try:
+        import jax
+    except ImportError:
+        return "n/a"
 
     return jax.__version__
 
 
 def _capture_jaxlib_version() -> str:
-    import jaxlib
+    try:
+        import jaxlib
+    except ImportError:
+        return "n/a"
 
     return jaxlib.__version__
 
@@ -649,17 +658,28 @@ def _capture_jaxlib_version() -> str:
 def _capture_device_kind() -> str | None:
     """Auto-detect device_kind from the running JAX environment.
 
-    Returns None on CPU (or if no devices are visible) -- callers on Stage
-    0/1 (CPU-only) never need a device_kind; Stage 2+ construction requires
-    one, so an unset value there fails __post_init__ rather than silently
-    stamping a wrong platform's hardware string.
+    Returns None when JAX is absent or on CPU (or if no devices are visible) --
+    callers on Stage 0/1 (CPU-only) never need a device_kind; Stage 2+
+    construction requires one, so an unset value there fails __post_init__
+    rather than silently stamping a wrong platform's hardware string.
     """
-    import jax
+    try:
+        import jax
+    except ImportError:
+        return None
 
     devices = jax.devices()
     if not devices or getattr(devices[0], "platform", None) != "gpu":
         return None
     return _normalize_device_kind(getattr(devices[0], "device_kind", "unknown"))
+
+
+def _validate_non_jax_platform(record: Any) -> None:
+    if (record.jax_version == "n/a" or record.jaxlib_version == "n/a") and record.platform != "cpu":
+        raise ClaimValidityError(
+            f"non-JAX ProbeRecord mode is permitted only with platform='cpu', "
+            f"got platform={record.platform!r}"
+        )
 
 
 # --- BEGIN REMOVE AT RING 3 CLOSEOUT: offline fallback below is retained ONLY
@@ -779,6 +799,7 @@ class ProbeRecord:
             )
         if self.stage >= 2 and self.device_kind is None:
             raise ClaimValidityError(f"stage={self.stage} requires device_kind, got None")
+        _validate_non_jax_platform(self)
         coerced_metrics: dict[str, float] = {}
         for key, value in self.metrics.items():
             if isinstance(value, bool):
@@ -1065,6 +1086,12 @@ if not TYPE_CHECKING and _cc_record is not None:
         jax_version: str = dataclasses.field(default_factory=_capture_jax_version)
         jaxlib_version: str = dataclasses.field(default_factory=_capture_jaxlib_version)
         device_kind: str | None = dataclasses.field(default_factory=_capture_device_kind)
+
+        def __post_init__(self) -> None:
+            parent_post_init = getattr(super(), "__post_init__", None)
+            if callable(parent_post_init):
+                parent_post_init()
+            _validate_non_jax_platform(self)
 
     _capture_timestamp = _cc_record._capture_timestamp
     _capture_xla_flags = _cc_record._capture_xla_flags
