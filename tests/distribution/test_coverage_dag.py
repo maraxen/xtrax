@@ -1203,13 +1203,16 @@ def test_committed_tier1_durations_spreads_heavy_files_across_5_shards() -> None
     assert (
         len(
             {
-                shard_for["tests/controller/test_main_loop.py"],
-                shard_for["tests/export/test_rings.py"],
-                shard_for["tests/inference/test_memo.py"],
+                shard_for["tests/categorical/test_counts_grad.py"],
+                shard_for["tests/campaign/executors/test_local.py"],
+                shard_for["tests/categorical/test_counts_exact.py"],
             }
         )
         == 3
     )
+    loads = [sum(durations[f] for f in shard) for shard in shards]
+    assert min(loads) > 0
+    assert max(loads) / min(loads) <= 1.05
     tiling_shards = {idx for f, idx in shard_for.items() if f.startswith("tests/tiling/")}
     assert len(tiling_shards) >= 4
 
