@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -111,7 +112,7 @@ def test_audit_publish_oidc_fails_on_token_phrase(tmp_path: Path) -> None:
 
 def test_main_cli_passes_on_repo() -> None:
     result = subprocess.run(
-        ["uv", "run", "python", "scripts/audit_publish_oidc.py"],
+        [sys.executable, "scripts/audit_publish_oidc.py"],
         cwd=ROOT,
         capture_output=True,
         text=True,

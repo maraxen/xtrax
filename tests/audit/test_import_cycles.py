@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def test_import_linter_reports_no_cycles() -> None:
     result = subprocess.run(
-        ["uv", "run", "lint-imports"],
+        ["uv", "run", "--no-sync", "lint-imports"],
         cwd=ROOT,
         capture_output=True,
         text=True,

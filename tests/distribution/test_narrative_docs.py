@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -113,7 +114,7 @@ def test_audit_narrative_docs_fails_on_missing_marker(tmp_path: Path) -> None:
 
 def test_main_cli_passes_on_repo() -> None:
     result = subprocess.run(
-        ["uv", "run", "python", "scripts/audit_narrative_docs.py"],
+        [sys.executable, "scripts/audit_narrative_docs.py"],
         cwd=ROOT,
         capture_output=True,
         text=True,

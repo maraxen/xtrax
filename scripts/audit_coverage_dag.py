@@ -159,7 +159,34 @@ def load_coverage_dag(config_path: Path) -> CoverageDag:
             )
         )
 
-    return CoverageDag(version=version, state_path=state_path, tiers=tuple(tiers))
+    dag_obj = CoverageDag(version=version, state_path=state_path, tiers=tuple(tiers))
+    validate_coverage_dag(dag_obj)
+    return dag_obj
+
+
+def validate_coverage_dag(dag: CoverageDag) -> None:
+    """Validate structural invariants across parsed coverage DAG tier definitions."""
+    if not dag.tiers:
+        raise ValueError("coverage DAG must define at least one [[tiers]] entry")
+    seen_ids: set[str] = set()
+    for tier in dag.tiers:
+        if tier.id in seen_ids:
+            raise ValueError(f"duplicate tier id: {tier.id!r}")
+        seen_ids.add(tier.id)
+        if (
+            tier.enforce_line_pct is not None or tier.enforce_branch_pct is not None
+        ) and not tier.measure_coverage:
+            raise ValueError(
+                f"tiers[{tier.id!r}] declares enforce_* floors with measure_coverage=false"
+            )
+        for field_name, pct in (
+            ("target_line_pct", tier.target_line_pct),
+            ("target_branch_pct", tier.target_branch_pct),
+            ("enforce_line_pct", tier.enforce_line_pct),
+            ("enforce_branch_pct", tier.enforce_branch_pct),
+        ):
+            if pct is not None and not (0.0 <= pct <= 100.0):
+                raise ValueError(f"tiers[{tier.id!r}].{field_name} must be between 0 and 100")
 
 
 def run_uv_sync(root: Path, extras: tuple[str, ...]) -> tuple[bool, str]:
@@ -503,10 +530,32 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Fail when measured coverage is below enforce_* floors for this tier",
     )
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help="Validate coverage_dag.toml contract without running pytest",
+    )
     args = parser.parse_args(argv)
 
     root = args.root.resolve()
     config_path = args.config.resolve()
+
+    if args.check_only:
+        try:
+            dag = load_coverage_dag(config_path)
+            validate_coverage_dag(dag)
+            if args.tier is not None:
+                select_tiers(dag, tier_id=args.tier, all_tiers=args.all_tiers)
+            if args.enforce is not None:
+                tier_ids = {tier.id for tier in dag.tiers}
+                if args.enforce not in tier_ids:
+                    raise ValueError(f"unknown enforce tier: {args.enforce!r}")
+        except (OSError, ValueError) as exc:
+            print(f"FAIL: coverage DAG contract — {exc}", file=sys.stderr)
+            return 1
+        print("PASS: coverage DAG contract")
+        return 0
+
     dag = load_coverage_dag(config_path)
 
     try:

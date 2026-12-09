@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -206,7 +207,7 @@ def test_audit_output_sink_docs_fails_on_missing_ci_marker(tmp_path: Path) -> No
 
 def test_main_cli_passes_on_repo() -> None:
     result = subprocess.run(
-        ["uv", "run", "python", "scripts/audit_output_sink_docs.py"],
+        [sys.executable, "scripts/audit_output_sink_docs.py"],
         cwd=ROOT,
         capture_output=True,
         text=True,

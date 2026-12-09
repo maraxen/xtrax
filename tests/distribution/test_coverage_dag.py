@@ -899,3 +899,155 @@ def test_discover_enforce_recipes_detects_unmapped_recipe() -> None:
 
     # The report-only line (no --enforce) should contribute nothing
     assert len(discovered) == 3  # Only the three --enforce lines
+
+
+def test_main_check_only_passes_without_running_pytest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """--check-only validates coverage_dag.toml and exits 0 without invoking pytest."""
+    config_path = _write_contract(tmp_path)
+
+    def fail_if_called(*args, **kwargs):  # noqa: ANN002, ANN003
+        raise AssertionError("pytest must not run under --check-only")
+
+    monkeypatch.setattr("scripts.audit_coverage_dag.audit_coverage_dag", fail_if_called)
+    monkeypatch.setattr("scripts.audit_coverage_dag.run_tier_pytest", fail_if_called)
+
+    from scripts.audit_coverage_dag import main
+
+    exit_code = main(
+        [
+            "--root",
+            str(tmp_path),
+            "--config",
+            str(config_path),
+            "--check-only",
+        ]
+    )
+    assert exit_code == 0
+    captured = capsys.readouterr()
+    assert "PASS: coverage DAG contract" in captured.out
+    assert captured.err == ""
+
+
+def test_main_check_only_committed_toml_passes(capsys: pytest.CaptureFixture[str]) -> None:
+    """--check-only succeeds on the committed distribution/coverage_dag.toml."""
+    from scripts.audit_coverage_dag import main
+
+    exit_code = main(["--config", str(CONFIG_PATH), "--check-only"])
+    assert exit_code == 0
+    assert "PASS: coverage DAG contract" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "toml_body",
+    [
+        "[dag\n",
+        '[dag]\nversion = "0.1.0"\nstate_path = ".praxia/coverage.json"\n',
+        textwrap.dedent(
+            """
+            [dag]
+            version = "0.1.0"
+            state_path = ".praxia/coverage.json"
+
+            [[tiers]]
+            id = "dup"
+            measure_coverage = false
+            uv_sync_extras = ["dev"]
+            pytest_args = ["tests/", "-q"]
+
+            [[tiers]]
+            id = "dup"
+            measure_coverage = false
+            uv_sync_extras = ["dev"]
+            pytest_args = ["tests/", "-q"]
+            """
+        ).strip()
+        + "\n",
+        textwrap.dedent(
+            """
+            [dag]
+            version = "0.1.0"
+            state_path = ".praxia/coverage.json"
+
+            [[tiers]]
+            id = "bad_floor"
+            measure_coverage = false
+            uv_sync_extras = ["dev"]
+            pytest_args = ["tests/", "-q"]
+            enforce_line_pct = 90.0
+            """
+        ).strip()
+        + "\n",
+        textwrap.dedent(
+            """
+            [dag]
+            version = "0.1.0"
+            state_path = ".praxia/coverage.json"
+
+            [[tiers]]
+            id = "bad_pct"
+            measure_coverage = true
+            uv_sync_extras = ["dev"]
+            pytest_args = ["tests/", "-q"]
+            coverage_packages = ["xtrax"]
+            enforce_line_pct = 105.0
+            """
+        ).strip()
+        + "\n",
+    ],
+)
+def test_main_check_only_rejects_invalid_config(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    toml_body: str,
+) -> None:
+    """--check-only exits 1 and reports FAIL on stderr for invalid configs."""
+    config_path = tmp_path / "coverage_dag.toml"
+    config_path.write_text(toml_body, encoding="utf-8")
+
+    from scripts.audit_coverage_dag import main
+
+    exit_code = main(["--config", str(config_path), "--check-only"])
+    assert exit_code == 1
+    captured = capsys.readouterr()
+    assert "FAIL: coverage DAG contract" in captured.err
+    assert "PASS:" not in captured.out
+
+
+def test_main_check_only_rejects_missing_config_and_unknown_tiers(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts.audit_coverage_dag import main
+
+    missing_rc = main(["--config", str(tmp_path / "missing.toml"), "--check-only"])
+    assert missing_rc == 1
+    assert "FAIL: coverage DAG contract" in capsys.readouterr().err
+
+    config_path = _write_contract(tmp_path)
+    bad_tier_rc = main(["--config", str(config_path), "--tier", "nonexistent", "--check-only"])
+    assert bad_tier_rc == 1
+    assert "FAIL: coverage DAG contract" in capsys.readouterr().err
+
+    bad_enforce_rc = main(
+        ["--config", str(config_path), "--enforce", "nonexistent", "--check-only"]
+    )
+    assert bad_enforce_rc == 1
+    assert "FAIL: coverage DAG contract" in capsys.readouterr().err
+
+    valid_rc = main(
+        [
+            "--config",
+            str(config_path),
+            "--tier",
+            "tier1_core",
+            "--enforce",
+            "tier1_core",
+            "--check-only",
+        ]
+    )
+    assert valid_rc == 0
+    assert "PASS: coverage DAG contract" in capsys.readouterr().out

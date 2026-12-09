@@ -56,3 +56,7 @@ audit-release-readiness = 3000
 [skipped]
 audit-drift-check = "praxia not installed on the CI runner (`command -v praxia` failed): the check diffs authored workflow templates against the exports `praxia plugin install` writes to ~/.praxia/workflows, which do not exist there, so every template reports missing_export. Recorded SKIP, never PASS; runs when praxia is present. Locally: `just audit-drift-check`."
 
+# Deliberately unreached by CI without duplicating work weekly.
+[not_pinned]
+audit-coverage-dag = "Single-tier tier1_core baseline already enforced by CI audit-coverage-tier1 and weekly pinned audit-coverage-dag-all; audit-deterministic runs audit-coverage-dag-contract."
+

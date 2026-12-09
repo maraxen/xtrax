@@ -4,8 +4,10 @@ Tests validate end-to-end behavior of the installed `xtrax` CLI entry point
 via subprocess, covering AC1 (help), AC5/AC8 (explain end-to-end), and
 AC4 (fail-loud for undecorated functions).
 
-These tests use `uv run xtrax` to exercise the real installed console script
-as registered in [project.scripts], validating AC2 packaging.
+These tests locate the installed `xtrax` console script via
+`Path(sys.executable).parent / "xtrax"` (falling back to
+`uv run --no-sync xtrax`) to exercise the real `[project.scripts]`
+entrypoint via subprocess, validating AC2 packaging.
 """
 
 from __future__ import annotations
@@ -13,6 +15,8 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -22,7 +26,35 @@ from xtrax.inference.config import AxisOverride, axis_config
 # Module-level fixture function (used as --fn import target)
 # ---------------------------------------------------------------------------
 
-WORKTREE_ROOT = str(__import__("pathlib").Path(__file__).parent.parent.parent.resolve())
+WORKTREE_ROOT = str(Path(__file__).resolve().parents[2])
+
+
+def _xtrax_cmd(*args: str) -> list[str]:
+    """Return command args invoking the installed `xtrax` console script."""
+    console_script = Path(sys.executable).parent / "xtrax"
+    if console_script.is_file() and os.access(console_script, os.X_OK):
+        return [str(console_script), *args]
+    return ["uv", "run", "--no-sync", "xtrax", *args]
+
+
+def _run_xtrax_explain(fn_path: str) -> subprocess.CompletedProcess[str]:
+    """Invoke the installed `xtrax explain` CLI in a subprocess."""
+    env = {**os.environ, "PYTHONPATH": WORKTREE_ROOT}
+    return subprocess.run(
+        _xtrax_cmd(
+            "explain",
+            "--fn",
+            fn_path,
+            "--shapes",
+            "x=(4,)f32",
+            "--fmt",
+            "json",
+        ),
+        capture_output=True,
+        text=True,
+        cwd=WORKTREE_ROOT,
+        env=env,
+    )
 
 
 @axis_config(AxisOverride(name="batch", default_batch_size=2))
@@ -42,12 +74,12 @@ def bare_fn(x):
 
 
 class TestInstalledHelp:
-    """AC1: `uv run xtrax --help` exits 0 and lists plan + explain."""
+    """AC1: installed `xtrax --help` exits 0 and lists plan + explain."""
 
     def test_help_exits_zero(self):
-        """AC1: `uv run xtrax --help` must exit with code 0."""
+        """AC1: installed `xtrax --help` must exit with code 0."""
         result = subprocess.run(
-            ["uv", "run", "xtrax", "--help"],
+            _xtrax_cmd("--help"),
             capture_output=True,
             text=True,
             cwd=WORKTREE_ROOT,
@@ -60,7 +92,7 @@ class TestInstalledHelp:
     def test_help_lists_plan(self):
         """AC1: --help output must include the 'plan' verb."""
         result = subprocess.run(
-            ["uv", "run", "xtrax", "--help"],
+            _xtrax_cmd("--help"),
             capture_output=True,
             text=True,
             cwd=WORKTREE_ROOT,
@@ -71,7 +103,7 @@ class TestInstalledHelp:
     def test_help_lists_explain(self):
         """AC1: --help output must include the 'explain' verb."""
         result = subprocess.run(
-            ["uv", "run", "xtrax", "--help"],
+            _xtrax_cmd("--help"),
             capture_output=True,
             text=True,
             cwd=WORKTREE_ROOT,
@@ -82,7 +114,7 @@ class TestInstalledHelp:
     def test_help_no_mangled_names(self):
         """AC1: --help output must NOT list 'plan-args' or 'explain-args'."""
         result = subprocess.run(
-            ["uv", "run", "xtrax", "--help"],
+            _xtrax_cmd("--help"),
             capture_output=True,
             text=True,
             cwd=WORKTREE_ROOT,
@@ -102,28 +134,10 @@ class TestInstalledHelp:
 
 
 class TestInstalledExplain:
-    """AC5/AC8: `uv run xtrax explain` produces valid JSON with _meta and plan stats."""
+    """AC5/AC8: installed `xtrax explain` produces valid JSON with _meta and plan stats."""
 
-    def _run_explain(self, fn_path: str) -> subprocess.CompletedProcess:
-        env = {**os.environ, "PYTHONPATH": WORKTREE_ROOT}
-        return subprocess.run(
-            [
-                "uv",
-                "run",
-                "xtrax",
-                "explain",
-                "--fn",
-                fn_path,
-                "--shapes",
-                "x=(4,)f32",
-                "--fmt",
-                "json",
-            ],
-            capture_output=True,
-            text=True,
-            cwd=WORKTREE_ROOT,
-            env=env,
-        )
+    def _run_explain(self, fn_path: str) -> subprocess.CompletedProcess[str]:
+        return _run_xtrax_explain(fn_path)
 
     def test_explain_exits_zero(self):
         """AC5: explain with decorated_fn exits 0."""
@@ -183,25 +197,7 @@ class TestInstalledFailLoud:
 
     def test_bare_fn_nonzero_exit(self):
         """AC4: calling explain with a bare fn must exit nonzero."""
-        env = {**os.environ, "PYTHONPATH": WORKTREE_ROOT}
-        result = subprocess.run(
-            [
-                "uv",
-                "run",
-                "xtrax",
-                "explain",
-                "--fn",
-                "tests.cli.test_cli:bare_fn",
-                "--shapes",
-                "x=(4,)f32",
-                "--fmt",
-                "json",
-            ],
-            capture_output=True,
-            text=True,
-            cwd=WORKTREE_ROOT,
-            env=env,
-        )
+        result = _run_xtrax_explain("tests.cli.test_cli:bare_fn")
         assert result.returncode != 0, (
             f"Expected nonzero returncode for bare_fn, got {result.returncode}.\n"
             f"stdout: {result.stdout}\nstderr: {result.stderr}"
@@ -209,50 +205,14 @@ class TestInstalledFailLoud:
 
     def test_bare_fn_stderr_mentions_axis_config(self):
         """AC4: error output mentions @axis_config."""
-        env = {**os.environ, "PYTHONPATH": WORKTREE_ROOT}
-        result = subprocess.run(
-            [
-                "uv",
-                "run",
-                "xtrax",
-                "explain",
-                "--fn",
-                "tests.cli.test_cli:bare_fn",
-                "--shapes",
-                "x=(4,)f32",
-                "--fmt",
-                "json",
-            ],
-            capture_output=True,
-            text=True,
-            cwd=WORKTREE_ROOT,
-            env=env,
-        )
+        result = _run_xtrax_explain("tests.cli.test_cli:bare_fn")
         assert "axis_config" in result.stderr, (
             f"Expected '@axis_config' hint in stderr.\nstderr: {result.stderr}"
         )
 
     def test_bare_fn_no_traceback_in_stderr(self):
         """AC4: stderr must NOT contain a Python traceback (clean user-facing error)."""
-        env = {**os.environ, "PYTHONPATH": WORKTREE_ROOT}
-        result = subprocess.run(
-            [
-                "uv",
-                "run",
-                "xtrax",
-                "explain",
-                "--fn",
-                "tests.cli.test_cli:bare_fn",
-                "--shapes",
-                "x=(4,)f32",
-                "--fmt",
-                "json",
-            ],
-            capture_output=True,
-            text=True,
-            cwd=WORKTREE_ROOT,
-            env=env,
-        )
+        result = _run_xtrax_explain("tests.cli.test_cli:bare_fn")
         assert "Traceback" not in result.stderr, (
             f"Python traceback appeared in stderr — error is not clean.\nstderr: {result.stderr}"
         )
