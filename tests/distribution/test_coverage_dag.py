@@ -18,10 +18,14 @@ from scripts.audit_coverage_dag import (
     TierResult,
     audit_coverage_dag,
     build_state_payload,
+    discover_tier_files,
     evaluate_enforce,
     format_verdict,
     load_coverage_dag,
+    partition_files_lpt,
+    run_tier_pytest,
     select_tiers,
+    write_coverage_config,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -51,7 +55,7 @@ def _discover_enforce_recipes(justfile_text: str) -> set[tuple[str, str]]:
                     result.add((tier, current_recipe))
         else:
             # Non-indented line - check if it's a recipe header
-            header_match = re.match(r"^([A-Za-z0-9_-]+)\s*:(?!=)", line)
+            header_match = re.match(r"^([A-Za-z0-9_-]+)(?:\s+[^:=]+)?\s*:(?!=)", line)
             if header_match:
                 current_recipe = header_match.group(1)
 
@@ -1051,3 +1055,514 @@ def test_main_check_only_rejects_missing_config_and_unknown_tiers(
     )
     assert valid_rc == 0
     assert "PASS: coverage DAG contract" in capsys.readouterr().out
+
+
+def test_discover_enforce_recipes_matches_parameterized_recipes() -> None:
+    """Parameterized Justfile recipes (e.g. `audit-coverage-tier1 *args:`) must match."""
+    synthetic_justfile = textwrap.dedent("""
+        var := "not_a_recipe"
+
+        audit-coverage-tier1 *args:
+            uv run python scripts/audit_coverage_dag.py --tier tier1_core --enforce tier1_core
+
+        audit-coverage-tier2 +extra:
+            uv run python scripts/audit_coverage_dag.py --tier tier2_eda --enforce tier2_eda
+    """).strip()
+
+    discovered = _discover_enforce_recipes(synthetic_justfile)
+    assert discovered == {
+        ("tier1_core", "audit-coverage-tier1"),
+        ("tier2_eda", "audit-coverage-tier2"),
+    }
+
+
+def test_write_coverage_config_sets_relative_files(tmp_path: Path) -> None:
+    """write_coverage_config enables relative_files = True for cross-runner combine."""
+    tier = Tier(
+        id="tier1_core",
+        description="core",
+        measure_coverage=True,
+        uv_sync_extras=("dev",),
+        pytest_args=("tests/", "-q"),
+        coverage_packages=("xtrax",),
+        coverage_omit=("*/tests/*",),
+    )
+    cfg_path = tmp_path / "cov.ini"
+    write_coverage_config(cfg_path, tier)
+    text = cfg_path.read_text(encoding="utf-8")
+    assert "[run]\nbranch = True\nrelative_files = True\n" in text
+    assert "source = xtrax" in text
+    assert "    */tests/*" in text
+
+
+def test_discover_tier_files_honours_ignores_and_naming(tmp_path: Path) -> None:
+    """discover_tier_files finds test_*.py / *_test.py and honours both --ignore forms."""
+    for rel in (
+        "tests/test_alpha.py",
+        "tests/sub/beta_test.py",
+        "tests/sub/helper.py",
+        "tests/__pycache__/test_cached.py",
+        "tests/eda/test_eda.py",
+        "tests/audit/test_audit.py",
+        "tests/distribution/test_dist.py",
+        "tests/skip_dir/test_skip.py",
+    ):
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("def test_ok(): pass\n", encoding="utf-8")
+
+    tier = Tier(
+        id="tier1_core",
+        description="core",
+        measure_coverage=True,
+        uv_sync_extras=("dev",),
+        pytest_args=(
+            "tests/",
+            "-q",
+            "--ignore=tests/eda",
+            "--ignore",
+            "tests/audit",
+            "--ignore=tests/distribution",
+            "--ignore",
+            "tests/skip_dir/test_skip.py",
+        ),
+    )
+    discovered = discover_tier_files(tmp_path, tier)
+    assert discovered == ["tests/sub/beta_test.py", "tests/test_alpha.py"]
+
+
+def test_partition_files_lpt_determinism_and_disjoint_union(tmp_path: Path) -> None:
+    """partition_files_lpt is deterministic, pairwise disjoint, and preserves full union."""
+    files = ["tests/c.py", "tests/a.py", "tests/b.py", "tests/d.py", "tests/e.py"]
+    durations = {
+        "tests/a.py": 10.0,
+        "tests/b.py": 8.0,
+        "tests/c.py": 5.0,
+        "tests/d.py": 4.0,
+        "tests/e.py": 3.0,
+    }
+    shards_forward = partition_files_lpt(files, 3, durations, root=tmp_path)
+    shards_reversed = partition_files_lpt(list(reversed(files)), 3, durations, root=tmp_path)
+
+    assert shards_forward == shards_reversed
+    assert len(shards_forward) == 3
+
+    flattened = [item for shard in shards_forward for item in shard]
+    assert len(flattened) == len(files)
+    assert set(flattened) == set(files)
+
+    # Heaviest three files land on distinct shards first (10, 8, 5), then 4 -> shard2 (5+4=9),
+    # then 3 -> shard1 (8+3=11).
+    assert any("tests/a.py" in s for s in shards_forward)
+    assert sum(durations[p] for p in shards_forward[0]) == 10.0
+    assert sum(durations[p] for p in shards_forward[1]) == 11.0
+    assert sum(durations[p] for p in shards_forward[2]) == 9.0
+
+
+def test_partition_files_lpt_loads_json_and_falls_back_to_line_count_or_one(
+    tmp_path: Path,
+) -> None:
+    """When durations=None, loads distribution/tier1_durations.json and falls back gracefully."""
+    dist_dir = tmp_path / "distribution"
+    dist_dir.mkdir(parents=True)
+    (dist_dir / "tier1_durations.json").write_text(
+        json.dumps({"tests/known.py": 50.0}),
+        encoding="utf-8",
+    )
+    long_file = tmp_path / "tests" / "long.py"
+    long_file.parent.mkdir(parents=True)
+    long_file.write_text("\n".join(f"# line {i}" for i in range(40)) + "\n", encoding="utf-8")
+
+    # tests/missing.py falls back to weight 1.0
+    shards = partition_files_lpt(
+        ["tests/known.py", "tests/long.py", "tests/missing.py"],
+        2,
+        root=tmp_path,
+    )
+    assert shards[0] == ["tests/known.py"]
+    assert sorted(shards[1]) == ["tests/long.py", "tests/missing.py"]
+
+    with pytest.raises(ValueError, match="shard_count must be >= 1"):
+        partition_files_lpt(["tests/known.py"], 0, {})
+
+
+def test_committed_tier1_durations_spreads_heavy_files_across_5_shards() -> None:
+    """Committed tier1_durations.json covers all tier1_core files and balances 5 shards."""
+    dag = load_coverage_dag(CONFIG_PATH)
+    tier1 = next(t for t in dag.tiers if t.id == "tier1_core")
+    files = discover_tier_files(ROOT, tier1)
+    durations_path = ROOT / "distribution" / "tier1_durations.json"
+    durations = json.loads(durations_path.read_text(encoding="utf-8"))
+
+    assert set(files).issubset(durations.keys())
+    shards = partition_files_lpt(files, 5, root=ROOT)
+    assert set().union(*shards) == set(files)
+    assert sum(len(s) for s in shards) == len(files)
+
+    shard_for = {f: idx for idx, shard in enumerate(shards) for f in shard}
+    assert (
+        len(
+            {
+                shard_for["tests/controller/test_main_loop.py"],
+                shard_for["tests/export/test_rings.py"],
+                shard_for["tests/inference/test_memo.py"],
+            }
+        )
+        == 3
+    )
+    tiling_shards = {idx for f, idx in shard_for.items() if f.startswith("tests/tiling/")}
+    assert len(tiling_shards) >= 4
+
+
+def test_run_tier_pytest_sharded_command_building_and_no_sync(tmp_path: Path) -> None:
+    """Sharded run executes only shard K files, skips uv sync with --no-sync, sets COVERAGE_FILE."""
+    for rel in ("tests/test_a.py", "tests/test_b.py", "tests/test_c.py", "tests/test_d.py"):
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("def test_ok(): pass\n", encoding="utf-8")
+
+    tier = Tier(
+        id="tier1_core",
+        description="core",
+        measure_coverage=True,
+        uv_sync_extras=("dev",),
+        pytest_args=("tests/", "-q", "--ignore=tests/eda"),
+        coverage_packages=("pkg",),
+    )
+
+    recorded_cmds: list[list[str]] = []
+    recorded_envs: list[dict[str, str]] = []
+
+    def fake_run(cmd, cwd, capture_output, text, check, env=None):  # noqa: ANN001
+        recorded_cmds.append(list(cmd))
+        recorded_envs.append(dict(env or {}))
+        cov_file = Path(env["COVERAGE_FILE"])
+        cov_file.write_text("fake cov", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "2 passed in 0.1s\n", "")
+
+    cov_out = tmp_path / "artifacts" / "shard0" / ".coverage.0"
+    junit_out = tmp_path / "artifacts" / "shard0" / "junit-0.xml"
+
+    with patch("scripts.audit_coverage_dag.subprocess.run", side_effect=fake_run):
+        res = run_tier_pytest(
+            tmp_path,
+            tier,
+            shard_index=0,
+            shard_count=2,
+            cov_data_out=cov_out,
+            junit_xml=junit_out,
+            no_sync=True,
+        )
+
+    assert res.pytest_exit_code == 0
+    assert res.tests_run == 2
+    assert res.tests_failed == 0
+    assert res.line_pct is None
+    assert len(recorded_cmds) == 1
+    cmd = recorded_cmds[0]
+    assert cmd[:3] != ["uv", "sync"]
+    assert cmd[1:3] == ["-m", "pytest"]
+    assert "tests/" not in cmd
+    assert "--cov-report=" in cmd
+    assert not any(arg.startswith("--cov-report=json:") for arg in cmd)
+    assert f"--junitxml={junit_out.resolve()}" in cmd
+    assert recorded_envs[0]["COVERAGE_FILE"] == str(cov_out.resolve())
+    assert cov_out.parent.is_dir()
+    assert junit_out.parent.is_dir()
+
+    shard_files = partition_files_lpt(discover_tier_files(tmp_path, tier), 2, root=tmp_path)[0]
+    for f in shard_files:
+        assert f in cmd
+
+
+def test_main_rejects_invalid_shard_bounds(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_path = _write_contract(tmp_path)
+    from scripts.audit_coverage_dag import main
+
+    assert main(["--root", str(tmp_path), "--config", str(config_path), "--shard-index", "0"]) == 1
+    assert "provided together" in capsys.readouterr().err
+
+    assert (
+        main(
+            [
+                "--root",
+                str(tmp_path),
+                "--config",
+                str(config_path),
+                "--shard-index",
+                "2",
+                "--shard-count",
+                "2",
+            ]
+        )
+        == 1
+    )
+    assert "0 <= K < 2" in capsys.readouterr().err
+
+    assert (
+        main(
+            [
+                "--root",
+                str(tmp_path),
+                "--config",
+                str(config_path),
+                "--shard-index",
+                "0",
+                "--shard-count",
+                "0",
+            ]
+        )
+        == 1
+    )
+    assert "shard-count must be >= 1" in capsys.readouterr().err
+
+
+def _setup_synthetic_coverage_project(
+    tmp_path: Path,
+    *,
+    enforce_line: float = 80.0,
+    enforce_branch: float = 50.0,
+) -> tuple[Path, Path]:
+    """Create a minimal package + 2 test files and generate 2 real .coverage + junit files."""
+    pkg = tmp_path / "mypkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "math_ops.py").write_text(
+        textwrap.dedent(
+            """
+            def add(a: int, b: int) -> int:
+                if a > 0:
+                    return a + b
+                return b
+
+            def mul(a: int, b: int) -> int:
+                if b == 0:
+                    return 0
+                return a * b
+            """
+        ).strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_add.py").write_text(
+        textwrap.dedent(
+            """
+            from mypkg.math_ops import add
+
+            def test_add() -> None:
+                assert add(1, 2) == 3
+                assert add(0, 5) == 5
+            """
+        ).strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "test_mul.py").write_text(
+        textwrap.dedent(
+            """
+            from mypkg.math_ops import mul
+
+            def test_mul() -> None:
+                assert mul(3, 4) == 12
+                assert mul(3, 0) == 0
+            """
+        ).strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    dist_dir = tmp_path / "distribution"
+    dist_dir.mkdir()
+    config_path = dist_dir / "coverage_dag.toml"
+    config_path.write_text(
+        textwrap.dedent(
+            f"""
+            [dag]
+            version = "0.2.2"
+            state_path = ".praxia/coverage_last_measured.json"
+
+            [[tiers]]
+            id = "tier1_core"
+            description = "synthetic"
+            measure_coverage = true
+            uv_sync_extras = ["dev"]
+            pytest_args = ["tests/", "-q"]
+            coverage_packages = ["mypkg"]
+            coverage_omit = ["*/tests/*", "*/__init__.py"]
+            target_line_pct = 90.0
+            target_branch_pct = 80.0
+            enforce_line_pct = {enforce_line}
+            enforce_branch_pct = {enforce_branch}
+            """
+        ).strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    shards_dir = tmp_path / "shards"
+    from scripts.audit_coverage_dag import main
+
+    for idx in range(2):
+        rc = main(
+            [
+                "--root",
+                str(tmp_path),
+                "--config",
+                str(config_path),
+                "--tier",
+                "tier1_core",
+                "--shard-index",
+                str(idx),
+                "--shard-count",
+                "2",
+                "--cov-data-out",
+                str(shards_dir / f"shard-{idx}" / ".coverage"),
+                "--junit-xml",
+                str(shards_dir / f"junit-{idx}.xml"),
+                "--no-sync",
+            ]
+        )
+        assert rc == 0
+
+    return config_path, shards_dir
+
+
+def test_combine_shards_end_to_end_real_coverage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """End-to-end: 2 real shard runs -> --combine-shards combines coverage and enforces."""
+    monkeypatch.syspath_prepend(str(tmp_path))
+    config_path, shards_dir = _setup_synthetic_coverage_project(
+        tmp_path, enforce_line=95.0, enforce_branch=95.0
+    )
+    capsys.readouterr()
+
+    from scripts.audit_coverage_dag import main
+
+    rc = main(
+        [
+            "--root",
+            str(tmp_path),
+            "--config",
+            str(config_path),
+            "--tier",
+            "tier1_core",
+            "--combine-shards",
+            str(shards_dir),
+            "--expected-shards",
+            "2",
+            "--enforce",
+            "tier1_core",
+        ]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "PASS: coverage DAG enforce" in out
+    assert "100.0%" in out
+
+    state = json.loads((tmp_path / ".praxia" / "coverage_last_measured.json").read_text())
+    tier_state = state["tiers"]["tier1_core"]
+    assert tier_state["line_pct"] == 100.0
+    assert tier_state["branch_pct"] == 100.0
+    assert tier_state["tests_run"] == 2
+    assert tier_state["tests_failed"] == 0
+    assert tier_state["enforce_passed"] is True
+
+
+def test_combine_shards_fails_closed_on_missing_shard_or_junit_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """--combine-shards fails closed on missing shard, missing XML, and JUnit failures."""
+    monkeypatch.syspath_prepend(str(tmp_path))
+    config_path, shards_dir = _setup_synthetic_coverage_project(tmp_path)
+    capsys.readouterr()
+
+    from scripts.audit_coverage_dag import main
+
+    # 1. Missing shard when expected_shards=3
+    rc_missing = main(
+        [
+            "--root",
+            str(tmp_path),
+            "--config",
+            str(config_path),
+            "--tier",
+            "tier1_core",
+            "--combine-shards",
+            str(shards_dir),
+            "--expected-shards",
+            "3",
+        ]
+    )
+    assert rc_missing == 1
+    assert "expected 3 .coverage* shard(s), found 2" in capsys.readouterr().err
+
+    # 2. Empty shard directory
+    empty_dir = tmp_path / "empty_shards"
+    empty_dir.mkdir()
+    rc_empty = main(
+        [
+            "--root",
+            str(tmp_path),
+            "--config",
+            str(config_path),
+            "--tier",
+            "tier1_core",
+            "--combine-shards",
+            str(empty_dir),
+        ]
+    )
+    assert rc_empty == 1
+    assert "no .coverage* shard files found" in capsys.readouterr().err
+
+    # 3. JUnit XML reporting a failure -> fails closed even without --enforce
+    (shards_dir / "junit-0.xml").write_text(
+        '<testsuite name="pytest" tests="1" failures="1" errors="0" skipped="0">'
+        '<testcase classname="test_add" name="test_add"><failure message="boom" /></testcase>'
+        "</testsuite>\n",
+        encoding="utf-8",
+    )
+    rc_junit_fail = main(
+        [
+            "--root",
+            str(tmp_path),
+            "--config",
+            str(config_path),
+            "--tier",
+            "tier1_core",
+            "--combine-shards",
+            str(shards_dir),
+            "--expected-shards",
+            "2",
+        ]
+    )
+    assert rc_junit_fail == 1
+    assert "1 failure(s)/error(s)" in capsys.readouterr().err
+
+    # 4. Missing JUnit XML when expected_shards=2
+    (shards_dir / "junit-0.xml").unlink()
+    rc_xml_missing = main(
+        [
+            "--root",
+            str(tmp_path),
+            "--config",
+            str(config_path),
+            "--tier",
+            "tier1_core",
+            "--combine-shards",
+            str(shards_dir),
+            "--expected-shards",
+            "2",
+        ]
+    )
+    assert rc_xml_missing == 1
+    assert "expected 2 JUnit XML report(s), found 1" in capsys.readouterr().err

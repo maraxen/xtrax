@@ -4,12 +4,16 @@
 from __future__ import annotations
 
 import argparse
+import heapq
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import tomllib
+import xml.etree.ElementTree as ET
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,12 +22,26 @@ from xtrax.devtools.gates.test_rigor import parse_coverage_json, parse_pytest_su
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG_PATH = ROOT / "distribution" / "coverage_dag.toml"
+DEFAULT_DURATIONS_PATH = ROOT / "distribution" / "tier1_durations.json"
 DEFAULT_TIER = "tier1_core"
 ENFORCEMENT_RECIPES: dict[str, str] = {
     "tier1_core": "audit-coverage-tier1",
     "tier2_eda": "audit-coverage-tier2",
     "tier4_controller": "audit-coverage-tier4",
 }
+_PYTEST_VALUE_FLAGS = frozenset(
+    {
+        "-k",
+        "-m",
+        "-o",
+        "-c",
+        "--rootdir",
+        "--junitxml",
+        "--cov",
+        "--cov-config",
+        "--cov-report",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -207,7 +225,7 @@ def run_uv_sync(root: Path, extras: tuple[str, ...]) -> tuple[bool, str]:
 
 def write_coverage_config(path: Path, tier: Tier) -> None:
     """Write a tier-scoped coverage config (omit/source packages)."""
-    lines = ["[run]", "branch = True"]
+    lines = ["[run]", "branch = True", "relative_files = True"]
     if tier.coverage_packages:
         if len(tier.coverage_packages) == 1:
             lines.append(f"source = {tier.coverage_packages[0]}")
@@ -220,35 +238,246 @@ def write_coverage_config(path: Path, tier: Tier) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _parse_pytest_args(pytest_args: Sequence[str]) -> tuple[list[str], list[str], list[str]]:
+    """Split pytest_args into (test_roots, ignore_paths, passthrough_flags)."""
+    test_roots: list[str] = []
+    ignore_paths: list[str] = []
+    passthrough_flags: list[str] = []
+
+    idx = 0
+    while idx < len(pytest_args):
+        arg = pytest_args[idx]
+        if arg == "--ignore" and idx + 1 < len(pytest_args):
+            ignore_paths.append(pytest_args[idx + 1])
+            idx += 2
+        elif arg.startswith("--ignore="):
+            ignore_paths.append(arg.split("=", 1)[1])
+            idx += 1
+        elif arg in _PYTEST_VALUE_FLAGS and idx + 1 < len(pytest_args):
+            passthrough_flags.extend([arg, pytest_args[idx + 1]])
+            idx += 2
+        elif arg.startswith("-"):
+            passthrough_flags.append(arg)
+            idx += 1
+        else:
+            test_roots.append(arg)
+            idx += 1
+
+    return test_roots, ignore_paths, passthrough_flags
+
+
+def _is_test_filename(name: str) -> bool:
+    return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+
+
+def _is_ignored_path(candidate: Path, ignore_roots: Sequence[Path]) -> bool:
+    return any(candidate == ign or candidate.is_relative_to(ign) for ign in ignore_roots)
+
+
+def discover_tier_files(root: Path, tier: Tier) -> list[str]:
+    """Discover sorted POSIX relative test file paths for a tier, honouring --ignore."""
+    resolved_root = root.resolve()
+    test_roots, raw_ignores, _ = _parse_pytest_args(tier.pytest_args)
+    ignore_roots = [(resolved_root / ign).resolve() for ign in raw_ignores]
+    discovered: set[str] = set()
+
+    for raw_root in test_roots:
+        target = (resolved_root / raw_root).resolve()
+        if not target.exists():
+            continue
+        if target.is_file():
+            if _is_test_filename(target.name) and not _is_ignored_path(target, ignore_roots):
+                discovered.add(target.relative_to(resolved_root).as_posix())
+            continue
+
+        for dirpath, dirnames, filenames in os.walk(target):
+            dp = Path(dirpath).resolve()
+            if _is_ignored_path(dp, ignore_roots):
+                dirnames[:] = []
+                continue
+            dirnames[:] = [
+                d
+                for d in sorted(dirnames)
+                if d != "__pycache__" and not _is_ignored_path((dp / d).resolve(), ignore_roots)
+            ]
+            for fname in sorted(filenames):
+                if not _is_test_filename(fname):
+                    continue
+                fpath = (dp / fname).resolve()
+                if not _is_ignored_path(fpath, ignore_roots):
+                    discovered.add(fpath.relative_to(resolved_root).as_posix())
+
+    return sorted(discovered)
+
+
+def load_tier_durations(path: Path) -> dict[str, float]:
+    """Load a test-path -> weight mapping from JSON (empty dict if missing)."""
+    if not path.is_file():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"durations file {path} must contain a JSON object")
+    durations: dict[str, float] = {}
+    for key, val in data.items():
+        if not isinstance(key, str) or isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"invalid duration entry {key!r}: {val!r} in {path}")
+        durations[key] = max(0.0, float(val))
+    return durations
+
+
+def _file_weight(file_rel: str, durations: Mapping[str, float], root: Path) -> float:
+    if file_rel in durations:
+        return max(0.0, float(durations[file_rel]))
+    candidate = root / file_rel
+    if candidate.is_file():
+        try:
+            return float(max(1, len(candidate.read_text(encoding="utf-8").splitlines())))
+        except OSError:
+            return 1.0
+    return 1.0
+
+
+def partition_files_lpt(
+    files: Sequence[str],
+    shard_count: int,
+    durations: Mapping[str, float] | None = None,
+    *,
+    root: Path = ROOT,
+) -> list[list[str]]:
+    """Partition files across shard_count shards via deterministic LPT scheduling."""
+    if shard_count < 1:
+        raise ValueError(f"shard_count must be >= 1, got {shard_count}")
+
+    unique_files = sorted(set(files))
+    shards: list[list[str]] = [[] for _ in range(shard_count)]
+    if not unique_files:
+        return shards
+
+    duration_map: Mapping[str, float]
+    if durations is None:
+        duration_map = load_tier_durations(root / "distribution" / "tier1_durations.json")
+    else:
+        duration_map = durations
+
+    weighted = [(_file_weight(path, duration_map, root), path) for path in unique_files]
+    weighted.sort(key=lambda item: (-item[0], item[1]))
+
+    heap: list[tuple[float, int]] = [(0.0, idx) for idx in range(shard_count)]
+    heapq.heapify(heap)
+
+    for weight, path in weighted:
+        load, shard_idx = heapq.heappop(heap)
+        shards[shard_idx].append(path)
+        heapq.heappush(heap, (load + weight, shard_idx))
+
+    for shard in shards:
+        shard.sort()
+    return shards
+
+
+def _validate_shard_args(shard_index: int | None, shard_count: int | None) -> bool:
+    """Validate paired shard arguments; return True if sharding is active."""
+    if shard_index is None and shard_count is None:
+        return False
+    if shard_index is None or shard_count is None:
+        raise ValueError("--shard-index and --shard-count must be provided together")
+    if shard_count < 1:
+        raise ValueError(f"--shard-count must be >= 1, got {shard_count}")
+    if not (0 <= shard_index < shard_count):
+        raise ValueError(f"--shard-index must satisfy 0 <= K < {shard_count}, got {shard_index}")
+    return True
+
+
+def _write_empty_shard_outputs(
+    *,
+    tier: Tier,
+    cov_data_out: Path | None,
+    junit_xml: Path | None,
+) -> None:
+    """Write valid empty shard outputs when a shard has zero assigned test files."""
+    if junit_xml is not None:
+        junit_resolved = junit_xml.resolve()
+        junit_resolved.parent.mkdir(parents=True, exist_ok=True)
+        junit_resolved.write_text(
+            '<testsuite name="pytest" tests="0" failures="0" errors="0" skipped="0" />\n',
+            encoding="utf-8",
+        )
+    if cov_data_out is not None and tier.measure_coverage:
+        cov_resolved = cov_data_out.resolve()
+        cov_resolved.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [sys.executable, "-m", "coverage", "erase"],
+            env={**os.environ, "COVERAGE_FILE": str(cov_resolved)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+
 def run_tier_pytest(
     root: Path,
     tier: Tier,
+    *,
+    shard_index: int | None = None,
+    shard_count: int | None = None,
+    cov_data_out: Path | None = None,
+    junit_xml: Path | None = None,
+    no_sync: bool = False,
 ) -> TierResult:
-    sync_ok, sync_error = run_uv_sync(root, tier.uv_sync_extras)
-    if not sync_ok:
-        return TierResult(
-            tier_id=tier.id,
-            measure_coverage=tier.measure_coverage,
-            line_pct=None,
-            branch_pct=None,
-            tests_run=0,
-            tests_failed=1,
-            pytest_exit_code=1,
-        )
+    is_sharded = _validate_shard_args(shard_index, shard_count)
+
+    if not no_sync:
+        sync_ok, _sync_error = run_uv_sync(root, tier.uv_sync_extras)
+        if not sync_ok:
+            return TierResult(
+                tier_id=tier.id,
+                measure_coverage=tier.measure_coverage,
+                line_pct=None,
+                branch_pct=None,
+                tests_run=0,
+                tests_failed=1,
+                pytest_exit_code=1,
+            )
+
+    pytest_args: tuple[str, ...]
+    if is_sharded:
+        assert shard_index is not None and shard_count is not None
+        all_files = discover_tier_files(root, tier)
+        shards = partition_files_lpt(all_files, shard_count, root=root)
+        shard_files = shards[shard_index]
+        if not shard_files:
+            _write_empty_shard_outputs(
+                tier=tier,
+                cov_data_out=cov_data_out,
+                junit_xml=junit_xml,
+            )
+            return TierResult(
+                tier_id=tier.id,
+                measure_coverage=tier.measure_coverage,
+                line_pct=None,
+                branch_pct=None,
+                tests_run=0,
+                tests_failed=0,
+                pytest_exit_code=0,
+            )
+        _, _, flags = _parse_pytest_args(tier.pytest_args)
+        pytest_args = (*shard_files, *flags)
+    else:
+        pytest_args = tier.pytest_args
 
     env = {**os.environ, "PYTEST_ADDOPTS": ""}
-    cmd = ["uv", "run", "pytest", *tier.pytest_args, "-o", "addopts="]
+    base_cmd = [sys.executable, "-m", "pytest"] if no_sync else ["uv", "run", "pytest"]
+    cmd = [*base_cmd, *pytest_args, "-o", "addopts="]
+    if junit_xml is not None:
+        junit_resolved = junit_xml.resolve()
+        junit_resolved.parent.mkdir(parents=True, exist_ok=True)
+        cmd.append(f"--junitxml={junit_resolved}")
+
     cov_path: Path | None = None
     cov_config_path: Path | None = None
+    cov_data_resolved: Path | None = None
 
     if tier.measure_coverage:
-        handle = tempfile.NamedTemporaryFile(
-            suffix=".json",
-            prefix="coverage-dag-",
-            delete=False,
-        )
-        cov_path = Path(handle.name)
-        handle.close()
         config_handle = tempfile.NamedTemporaryFile(
             suffix=".ini",
             prefix="coverage-dag-config-",
@@ -259,13 +488,21 @@ def run_tier_pytest(
         write_coverage_config(cov_config_path, tier)
         for package in tier.coverage_packages:
             cmd.append(f"--cov={package}")
-        cmd.extend(
-            [
-                "--cov-branch",
-                f"--cov-config={cov_config_path}",
-                f"--cov-report=json:{cov_path}",
-            ]
-        )
+        cmd.extend(["--cov-branch", f"--cov-config={cov_config_path}"])
+        if cov_data_out is not None:
+            cov_data_resolved = cov_data_out.resolve()
+            cov_data_resolved.parent.mkdir(parents=True, exist_ok=True)
+            env["COVERAGE_FILE"] = str(cov_data_resolved)
+            cmd.append("--cov-report=")
+        else:
+            handle = tempfile.NamedTemporaryFile(
+                suffix=".json",
+                prefix="coverage-dag-",
+                delete=False,
+            )
+            cov_path = Path(handle.name)
+            handle.close()
+            cmd.append(f"--cov-report=json:{cov_path}")
 
     try:
         result = subprocess.run(
@@ -285,7 +522,10 @@ def run_tier_pytest(
         line_pct: float | None = None
         branch_pct: float | None = None
         if tier.measure_coverage:
-            if cov_path is None or not cov_path.is_file():
+            if cov_data_resolved is not None:
+                if not cov_data_resolved.is_file():
+                    tests_failed = max(tests_failed, 1)
+            elif cov_path is None or not cov_path.is_file():
                 tests_failed = max(tests_failed, 1)
             else:
                 line_pct, branch_pct = parse_coverage_json(cov_path)
@@ -455,12 +695,193 @@ def format_verdict(
     return "PASS: coverage DAG enforce"
 
 
+def _parse_junit_reports(xml_files: Sequence[Path]) -> tuple[int, int, int, list[str]]:
+    """Aggregate (tests, failures, errors, parse_errors) across JUnit XML files."""
+    total_tests = 0
+    total_failures = 0
+    total_errors = 0
+    parse_errors: list[str] = []
+
+    for xml_path in xml_files:
+        try:
+            tree = ET.parse(xml_path)
+            xml_root = tree.getroot()
+            if xml_root.tag == "testsuite":
+                suites = [xml_root]
+            elif xml_root.tag == "testsuites":
+                suites = xml_root.findall("testsuite")
+                if not suites and any(
+                    key in xml_root.attrib for key in ("tests", "failures", "errors")
+                ):
+                    suites = [xml_root]
+            else:
+                raise ValueError(f"unexpected root tag <{xml_root.tag}>")
+
+            for suite in suites:
+                if "tests" in suite.attrib:
+                    total_tests += int(suite.attrib.get("tests", 0))
+                    total_failures += int(suite.attrib.get("failures", 0))
+                    total_errors += int(suite.attrib.get("errors", 0))
+                else:
+                    cases = suite.findall("testcase")
+                    total_tests += len(cases)
+                    total_failures += sum(1 for c in cases if c.find("failure") is not None)
+                    total_errors += sum(1 for c in cases if c.find("error") is not None)
+        except (ET.ParseError, OSError, ValueError) as exc:
+            parse_errors.append(f"invalid JUnit XML {xml_path}: {exc}")
+
+    return total_tests, total_failures, total_errors, parse_errors
+
+
+def combine_coverage_shards(
+    *,
+    root: Path,
+    config_path: Path,
+    tier: Tier,
+    combine_dir: Path,
+    expected_shards: int | None = None,
+    enforce_tier: str | None = None,
+) -> tuple[bool, TierResult | None, list[str]]:
+    """Combine shard .coverage* files and JUnit XML reports, then evaluate enforcement."""
+    dag = load_coverage_dag(config_path)
+    tier_by_id = {item.id: item for item in dag.tiers}
+    if enforce_tier is not None and enforce_tier not in tier_by_id:
+        return False, None, [f"unknown enforce tier: {enforce_tier!r}"]
+    if not tier.measure_coverage:
+        return False, None, [f"tier {tier.id!r} has measure_coverage=false; cannot combine shards"]
+    if expected_shards is not None and expected_shards < 1:
+        return False, None, [f"--expected-shards must be >= 1, got {expected_shards}"]
+    if not combine_dir.is_dir():
+        return False, None, [f"shard directory does not exist: {combine_dir}"]
+
+    shard_files = sorted(
+        p
+        for p in combine_dir.rglob(".coverage*")
+        if p.is_file() and not p.name.endswith(("-wal", "-shm", "-journal"))
+    )
+    if not shard_files:
+        return False, None, [f"no .coverage* shard files found in {combine_dir}"]
+    if expected_shards is not None and len(shard_files) != expected_shards:
+        return (
+            False,
+            None,
+            [f"expected {expected_shards} .coverage* shard(s), found {len(shard_files)}"],
+        )
+
+    xml_files = sorted(p for p in combine_dir.rglob("*.xml") if p.is_file())
+    if expected_shards is not None and len(xml_files) != expected_shards:
+        return (
+            False,
+            None,
+            [f"expected {expected_shards} JUnit XML report(s), found {len(xml_files)}"],
+        )
+
+    total_tests, total_failures, total_errors, parse_errors = _parse_junit_reports(xml_files)
+    if parse_errors:
+        return False, None, parse_errors
+
+    with tempfile.TemporaryDirectory(prefix="coverage-dag-combine-") as tmpdir_str:
+        tmp_dir = Path(tmpdir_str)
+        cov_config_path = tmp_dir / "coverage.ini"
+        write_coverage_config(cov_config_path, tier)
+
+        copied_shards: list[Path] = []
+        for idx, shard_path in enumerate(shard_files):
+            dest = tmp_dir / f".coverage.shard{idx}"
+            shutil.copy2(shard_path, dest)
+            copied_shards.append(dest)
+
+        combined_cov_file = tmp_dir / ".coverage"
+        env = {**os.environ, "COVERAGE_FILE": str(combined_cov_file)}
+
+        combine_proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "coverage",
+                "combine",
+                f"--rcfile={cov_config_path}",
+                "--keep",
+                *[str(p) for p in copied_shards],
+            ],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if combine_proc.returncode != 0 or not combined_cov_file.is_file():
+            detail = (
+                combine_proc.stderr or combine_proc.stdout
+            ).strip() or "coverage combine failed"
+            return (
+                False,
+                None,
+                [f"coverage combine failed (exit {combine_proc.returncode}): {detail}"],
+            )
+
+        tmp_json = tmp_dir / "coverage.json"
+        json_proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "coverage",
+                "json",
+                f"--rcfile={cov_config_path}",
+                "-o",
+                str(tmp_json),
+            ],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if json_proc.returncode != 0 or not tmp_json.is_file():
+            detail = (json_proc.stderr or json_proc.stdout).strip() or "coverage json failed"
+            return False, None, [f"coverage json failed (exit {json_proc.returncode}): {detail}"]
+
+        try:
+            line_pct, branch_pct = parse_coverage_json(tmp_json)
+        except (OSError, json.JSONDecodeError, KeyError, ValueError) as exc:
+            return False, None, [f"invalid combined coverage JSON: {exc}"]
+
+    junit_failures = total_failures + total_errors
+    result = TierResult(
+        tier_id=tier.id,
+        measure_coverage=True,
+        line_pct=line_pct,
+        branch_pct=branch_pct,
+        tests_run=total_tests,
+        tests_failed=junit_failures,
+        pytest_exit_code=1 if junit_failures > 0 else 0,
+    )
+
+    failures: list[str] = []
+    if enforce_tier == tier.id:
+        result = evaluate_enforce(tier, result)
+        if result.enforce_passed is False:
+            failures.extend(result.enforce_failures)
+    elif junit_failures > 0:
+        failures.append(
+            f"JUnit reports recorded {junit_failures} failure(s)/error(s) across shards"
+        )
+
+    payload = build_state_payload(dag, (result,))
+    write_state(root, dag, payload)
+
+    return len(failures) == 0, result, failures
+
+
 def audit_coverage_dag(
     *,
     root: Path,
     config_path: Path,
     tiers: tuple[Tier, ...],
     enforce_tier: str | None = None,
+    no_sync: bool = False,
+    cov_data_out: Path | None = None,
+    junit_xml: Path | None = None,
 ) -> tuple[bool, tuple[TierResult, ...], list[str]]:
     dag = load_coverage_dag(config_path)
     tier_by_id = {tier.id: tier for tier in dag.tiers}
@@ -472,7 +893,13 @@ def audit_coverage_dag(
     failures: list[str] = []
 
     for tier in tiers:
-        result = run_tier_pytest(root, tier)
+        result = run_tier_pytest(
+            root,
+            tier,
+            cov_data_out=cov_data_out,
+            junit_xml=junit_xml,
+            no_sync=no_sync,
+        )
         if enforce_tier == tier.id:
             result = evaluate_enforce(tier, result)
             if result.enforce_passed is False:
@@ -535,6 +962,53 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Validate coverage_dag.toml contract without running pytest",
     )
+    parser.add_argument(
+        "--shard-index",
+        type=int,
+        default=None,
+        metavar="K",
+        help="0-based shard index (must be paired with --shard-count)",
+    )
+    parser.add_argument(
+        "--shard-count",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Total shard count (must be >= 1, paired with --shard-index)",
+    )
+    parser.add_argument(
+        "--cov-data-out",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="Write raw .coverage data file to PATH and skip per-shard JSON report",
+    )
+    parser.add_argument(
+        "--junit-xml",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="Write pytest JUnit XML report to PATH",
+    )
+    parser.add_argument(
+        "--no-sync",
+        action="store_true",
+        help="Skip uv sync and run using the active Python environment",
+    )
+    parser.add_argument(
+        "--combine-shards",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="Combine .coverage* shard files and *.xml JUnit reports from DIR",
+    )
+    parser.add_argument(
+        "--expected-shards",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Fail closed unless exactly N coverage shards and N JUnit XMLs exist",
+    )
     args = parser.parse_args(argv)
 
     root = args.root.resolve()
@@ -556,6 +1030,20 @@ def main(argv: list[str] | None = None) -> int:
         print("PASS: coverage DAG contract")
         return 0
 
+    try:
+        is_sharded = _validate_shard_args(args.shard_index, args.shard_count)
+    except ValueError as exc:
+        print(f"FAIL: coverage DAG — {exc}", file=sys.stderr)
+        return 1
+
+    if is_sharded and args.combine_shards is not None:
+        print(
+            "FAIL: coverage DAG — --shard-index/--shard-count cannot be combined "
+            "with --combine-shards",
+            file=sys.stderr,
+        )
+        return 1
+
     dag = load_coverage_dag(config_path)
 
     try:
@@ -564,11 +1052,82 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAIL: coverage DAG — {exc}", file=sys.stderr)
         return 1
 
+    if args.combine_shards is not None:
+        if len(tiers) != 1:
+            print("FAIL: coverage DAG — --combine-shards requires a single tier", file=sys.stderr)
+            return 1
+        passed, combined_result, failures = combine_coverage_shards(
+            root=root,
+            config_path=config_path,
+            tier=tiers[0],
+            combine_dir=args.combine_shards.resolve(),
+            expected_shards=args.expected_shards,
+            enforce_tier=args.enforce,
+        )
+        if combined_result is None:
+            print("FAIL: coverage DAG combine", file=sys.stderr)
+            for failure in failures:
+                print(f"  - {failure}", file=sys.stderr)
+            return 1
+
+        results = (combined_result,)
+        print("coverage DAG baseline report")
+        print_results_table(results)
+        state_path = root / dag.state_path
+        print(f"state: {state_path.relative_to(root)}")
+
+        if not passed:
+            label = (
+                "FAIL: coverage DAG enforce"
+                if args.enforce is not None
+                else "FAIL: coverage DAG combine"
+            )
+            print(label, file=sys.stderr)
+            for failure in failures:
+                print(f"  - {failure}", file=sys.stderr)
+            return 1
+
+        print(format_verdict(results, enforce_tier=args.enforce, passed=True))
+        return 0
+
+    if is_sharded:
+        if len(tiers) != 1:
+            print("FAIL: coverage DAG — sharding requires a single tier", file=sys.stderr)
+            return 1
+        shard_result = run_tier_pytest(
+            root,
+            tiers[0],
+            shard_index=args.shard_index,
+            shard_count=args.shard_count,
+            cov_data_out=args.cov_data_out,
+            junit_xml=args.junit_xml,
+            no_sync=args.no_sync,
+        )
+        print("coverage DAG shard report")
+        print_results_table((shard_result,))
+        if shard_result.pytest_exit_code != 0 or shard_result.tests_failed > 0:
+            print(
+                f"FAIL: coverage DAG shard {args.shard_index}/{args.shard_count} "
+                f"({shard_result.tests_failed} failures, exit {shard_result.pytest_exit_code})",
+                file=sys.stderr,
+            )
+            return shard_result.pytest_exit_code or 1
+        return 0
+
+    audit_kwargs: dict[str, object] = {}
+    if args.no_sync:
+        audit_kwargs["no_sync"] = True
+    if args.cov_data_out is not None:
+        audit_kwargs["cov_data_out"] = args.cov_data_out
+    if args.junit_xml is not None:
+        audit_kwargs["junit_xml"] = args.junit_xml
+
     passed, results, failures = audit_coverage_dag(
         root=root,
         config_path=config_path,
         tiers=tiers,
         enforce_tier=args.enforce,
+        **audit_kwargs,  # type: ignore[arg-type]
     )
 
     print("coverage DAG baseline report")
