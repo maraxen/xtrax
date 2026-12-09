@@ -69,6 +69,67 @@ from the same call site and `Context(target="export")` selects the reference
 Interpret-mode parity on CPU is not GPU evidence. Read
 `agent_assets/skills/using-xtrax/references/op.md`.
 
+## Replaced-Piece Measurement, Roofline Trade-offs, & Parity Checklist (#6109)
+
+Before writing or keeping a fused/rematerialized kernel or Tier-3 piece
+replacement:
+
+1. **Replaced-piece timing (`xtrax.profiling.split_probe`)**:
+   - Measure the composed whole alongside each `PieceSpec` via
+     `measure_piece_split` (default `instrument_form="materialized_out_vjp"`,
+     passing an explicit random output cotangent `ct` as a JIT argument — never
+     `grad(sum(out**2))`), with `PhaseHeartbeat` logging phase transitions
+     outside timed loops.
+   - Require `[0.7, 2.0]` piece-sum/whole reconciliation and
+     `doubled_work_ratio >= 1.6`. An `"invalid_measurement"` report suppresses
+     `ranking=()` and cannot justify an optimization target (note the `#6109`
+     open-problem caveat documented in `xtrax-probing`: isolated `jax.vjp` piece
+     sums fell below composed whole on wide hidden layers, and GPU/L40S
+     reconciliation + HBM materialization hypotheses remain explicitly gated
+     rather than assumed).
+2. **Fusion vs backward-GEMM-recompute FLOPs trade-off**:
+   - Budget candidate speedups from the combined single-window roofline floor
+     (`max((fwd_mult * bytes + bwd_bytes) / copy_bps, (fwd_mult * flops + bwd_flops) / gemm_flops_per_sec)`),
+     not byte counts alone.
+   - Rematerializing (`remat_fwd=True`, `fwd_mult=2`) or fusing to trim HBM
+     traffic can shift a piece from memory-bound to compute-bound or double
+     backward GEMM FLOPs, erasing or reversing the wall-time win unless the
+     floor model confirms headroom (`excess_seconds > 0`).
+3. **Prior-art decision note (`tokamax` / `plegadx`)**:
+   - Do **not** add `tokamax` as a dependency or vendor `tokamax`/`plegadx`
+     scripts (`typeguard==2.13.3` conflict, module-scope `jax` imports, and
+     removed `jax.core.is_concrete` / `pl.pallas_call(..., backend=...)` on JAX
+     `0.11.1`). Use native `xtrax.profiling.split_probe`,
+     `xtrax.profiling.heartbeat`, and `xtrax.testing.kernel_parity`.
+4. **Parity & trajectory checklist** (cross-linked to `xtrax-probing` `## Parity Gate Stack (#6109)`):
+   - CPU interpret mode (`Context(interpret=True)`) first, then target GPU.
+   - Randomized weights (never rely solely on zero-init gate/output modules).
+   - Plain-JAX control (`Context(kernels=False)` / `Context(target="export")`)
+     at matching precision.
+   - Deepest-gradient / full-stack `remat` configuration, not just a toy layer.
+   - Training trajectory drift vs multi-seed baseline noise yardstick
+     (`InvariantClass.DYNAMICAL_AMORTIZED`).
+   - Explicit random-cotangent VJP parity with per-argument relative L2
+     (`assert_vjp_parity`) plus non-vacuous negative controls
+     (`require_corruption_red`, `require_vjp_controls_red`).
+
+```python
+from xtrax.profiling import PieceSpec, SplitProbeConfig, measure_piece_split
+
+piece = PieceSpec(
+    name="mlp_up",
+    fn=...,
+    args=...,
+    analytic_bytes=8192,
+    analytic_flops=65536,
+    remat_fwd=True,
+)
+report = measure_piece_split(
+    (piece,),
+    config=SplitProbeConfig(instrument_form="materialized_out_vjp"),
+)
+```
+
 ## Vectorize-First Discipline (replicates, draws, pairs, cells, frames)
 
 A Python loop over replicates, bootstrap draws, pairs, cells or frames is a

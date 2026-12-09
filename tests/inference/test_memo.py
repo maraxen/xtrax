@@ -2610,3 +2610,102 @@ class TestSprint260923NanKeys:
             h = hashlib.sha256()
             memo._leaf_digest(leaf, h)
             assert h.hexdigest() == expected_hexdigest, f"Live _leaf_digest mismatch for {leaf}"
+
+
+class TestWeakTypeDiscrimination:
+    """#5176: concrete-array weak_type=True vs False cache and screened-runner isolation."""
+
+    def test_make_jaxpr_lax_add_collides_while_leaf_digest_and_classify_discriminate(self):
+        """str(closed) & _program_digest collide on lax.add; leaf/classify do not."""
+        with jax.enable_x64(False):
+            x_weak = jnp.asarray(2.0)
+            x_strong = jnp.asarray(2.0, dtype=jnp.float32)
+
+            assert x_weak.dtype == jnp.float32
+            assert x_strong.dtype == jnp.float32
+            assert x_weak.weak_type is True
+            assert x_strong.weak_type is False
+
+            closed_weak = jax.make_jaxpr(lambda x: lax.add(x, 1.0))(x_weak)
+            closed_strong = jax.make_jaxpr(lambda x: lax.add(x, 1.0))(x_strong)
+
+            assert closed_weak.in_avals[0].weak_type is True
+            assert closed_weak.out_avals[0].weak_type is True
+            assert closed_strong.in_avals[0].weak_type is False
+            assert closed_strong.out_avals[0].weak_type is False
+
+            # Collision proof: jaxpr string and _program_digest match identically.
+            assert str(closed_weak) == str(closed_strong)
+            assert memo._program_digest(closed_weak) == memo._program_digest(closed_strong)
+
+            # Non-redundancy proof: _leaf_digest and _classify_leaf separate them.
+            h_weak = hashlib.sha256()
+            h_strong = hashlib.sha256()
+            memo._leaf_digest(x_weak, h_weak)
+            memo._leaf_digest(x_strong, h_strong)
+            assert h_weak.hexdigest() != h_strong.hexdigest()
+
+            _, desc_weak = memo._classify_leaf(x_weak, "ABSTRACT")
+            _, desc_strong = memo._classify_leaf(x_strong, "ABSTRACT")
+            assert desc_weak != desc_strong
+            assert desc_weak[-1] is True
+            assert desc_strong[-1] is False
+
+    @pytest.mark.parametrize("execute_screened", [False, True])
+    def test_memoize_jaxpr_float16_promotion_discriminates_weak_type(self, execute_screened: bool):
+        """weak_type=True + float16 -> float16, weak_type=False + float16 -> float32."""
+        with jax.enable_x64(False):
+            x_weak = jnp.asarray(2.0)
+            x_strong = jnp.asarray(2.0, dtype=jnp.float32)
+
+            wrapped = memoize_jaxpr(
+                lambda x: x + jnp.float16(1.0),
+                policy=MemoPolicy(execute_screened=execute_screened),
+            )
+
+            out_weak = wrapped(x_weak)
+            assert out_weak.dtype == jnp.float16
+            assert out_weak.weak_type is False
+            assert wrapped.memo_get_stats()["misses"] == 1
+            assert wrapped.memo_get_stats()["hits"] == 0
+
+            out_strong = wrapped(x_strong)
+            assert out_strong.dtype == jnp.float32
+            assert out_strong.weak_type is False
+            assert wrapped.memo_get_stats()["misses"] == 2
+            assert wrapped.memo_get_stats()["hits"] == 0
+
+            # Repeat with weak_type=True hits and preserves float16 output.
+            repeat_weak = wrapped(jnp.asarray(2.0))
+            assert repeat_weak.dtype == jnp.float16
+            assert wrapped.memo_get_stats()["misses"] == 2
+            assert wrapped.memo_get_stats()["hits"] == 1
+
+    def test_execute_screened_lax_add_preserves_distinct_output_weak_type(self):
+        """execute_screened=True compiles separate runners and preserves weak_type."""
+        with jax.enable_x64(False):
+            x_weak = jnp.asarray(2.0)
+            x_strong = jnp.asarray(2.0, dtype=jnp.float32)
+
+            wrapped = memoize_jaxpr(
+                lambda x: lax.add(x, 1.0),
+                policy=MemoPolicy(execute_screened=True),
+            )
+
+            out_weak = wrapped(x_weak)
+            assert out_weak.dtype == jnp.float32
+            assert out_weak.weak_type is True
+            assert wrapped.memo_get_stats()["misses"] == 1
+            assert wrapped.memo_get_stats()["hits"] == 0
+
+            out_strong = wrapped(x_strong)
+            assert out_strong.dtype == jnp.float32
+            assert out_strong.weak_type is False
+            assert wrapped.memo_get_stats()["misses"] == 2
+            assert wrapped.memo_get_stats()["hits"] == 0
+
+            repeat_weak = wrapped(jnp.asarray(2.0))
+            assert repeat_weak.dtype == jnp.float32
+            assert repeat_weak.weak_type is True
+            assert wrapped.memo_get_stats()["misses"] == 2
+            assert wrapped.memo_get_stats()["hits"] == 1

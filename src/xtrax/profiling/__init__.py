@@ -51,6 +51,7 @@ from xtrax.profiling.fit import (
     MemoryCeilingReport,
     probe_aot_memory_ceiling,
 )
+from xtrax.profiling.heartbeat import PhaseHeartbeat
 from xtrax.profiling.jaxpr import (
     NestedJitInLoopFinding,
     detect_nested_jit_in_loops,
@@ -59,16 +60,33 @@ from xtrax.profiling.jaxpr import (
     sub_jaxprs,
 )
 from xtrax.profiling.record import ProbeRecord
+from xtrax.profiling.split_probe import (
+    HardwareFloor,
+    PieceSpec,
+    PieceTiming,
+    SplitProbeConfig,
+    SplitProbeReport,
+    emit_split_probe_record,
+    measure_copy_bandwidth_bps,
+    measure_gemm_flops_per_sec,
+    measure_piece_split,
+)
 from xtrax.profiling.trace import hlo_text_for, load_trace_events
 from xtrax.profiling.unit_probe import UnitProbeResult, probe_unit
 
 __all__ = [
     "CONTRACT_VERSION",
     "CallSignature",
+    "HardwareFloor",
     "LeafSignature",
     "MemoryCeilingReport",
     "NestedJitInLoopFinding",
+    "PhaseHeartbeat",
+    "PieceSpec",
+    "PieceTiming",
     "SCALE_EXTRAPOLATION_LIMIT",
+    "SplitProbeConfig",
+    "SplitProbeReport",
     "ClaimClass",
     "ClaimValidityError",
     "ProbeRecord",
@@ -79,11 +97,15 @@ __all__ = [
     "detect_nested_jit_in_loops",
     "detect_nested_jit_in_loops_from_jaxpr",
     "diff_jit_signature",
+    "emit_split_probe_record",
     "explain_cache_miss",
     "extract_jit_signature",
     "hlo_text_for",
     "iter_jaxpr_eqns",
     "load_trace_events",
+    "measure_copy_bandwidth_bps",
+    "measure_gemm_flops_per_sec",
+    "measure_piece_split",
     "paired_configs",
     "permitted_claims",
     "probe_aot_memory_ceiling",
