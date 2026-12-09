@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import textwrap
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -222,26 +223,66 @@ def test_audit_release_readiness_writes_report_with_mocks(tmp_path: Path) -> Non
 
 
 def test_main_cli_generates_report_on_repo(tmp_path: Path) -> None:
-    """The CLI runs end to end on the real repo and writes a usable report.
+    """The CLI runs end to end on the repo and writes a usable report under ``--report-root``.
 
     ``--report-root`` is not optional decoration here (#5003). This test runs
     inside the ``audit-deterministic`` chain, so without it every local run of
     that chain overwrote the *tracked* ``.praxia/release_readiness_report.json``
     -- replacing the committed post-publish ``mode=full`` / ``READY``
-    attestation with this test's ``mode=quick`` / ``BLOCKED_INCOMPLETE`` output,
-    whose "blockers" are all just --quick skips. A full release run rewrote it
-    afterwards, so it self-corrected; an interrupted one left a misleading
-    artifact that reads exactly like a real regression.
+    attestation with this test's ``mode=quick`` output.
+
+    Uses a minimal synthetic config so this CLI/isolation test does not re-run
+    all 18 real repo gates already covered by ``audit-deterministic``.
     """
     tracked_report = ROOT / ".praxia" / "release_readiness_report.json"
     before = tracked_report.read_bytes() if tracked_report.is_file() else None
 
+    cfg = tmp_path / "release_readiness.toml"
+    cfg.write_text(
+        textwrap.dedent(
+            f"""
+            [readiness]
+            version = "0.1.0"
+            epic_id = 1451
+            epic_title = "xtrax distribution readiness (synthetic CLI check)"
+            report_json = ".praxia/release_readiness_report.json"
+            report_markdown = ".praxia/release_readiness_report.md"
+
+            [readiness.verdict]
+            require_automated_pass = true
+            block_on_open_human_gates = true
+
+            [readiness.workflow_markers]
+            ci_workflow = ".github/workflows/ci.yml"
+            publish_workflow = ".github/workflows/publish.yml"
+            docs_workflow = ".github/workflows/docs.yml"
+            required_ci_markers = ["audit-deterministic"]
+            required_publish_markers = ["publish-pypi"]
+
+            [[backlog_items]]
+            id = 1451
+            slug = "fast_backlog_item"
+            title = "Fast synthetic backlog item"
+            expected_status = "completed"
+            blocking = true
+
+            [[automated_checks]]
+            name = "fast_python_check"
+            command = {json.dumps(f"{sys.executable} -c pass")}
+            category = "foundation"
+            blocking = true
+            """
+        ).strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
     result = subprocess.run(
         [
-            "uv",
-            "run",
-            "python",
+            sys.executable,
             "scripts/audit_release_readiness.py",
+            "--config",
+            str(cfg),
             "--quick",
             "--skip-sync",
             "--report-root",

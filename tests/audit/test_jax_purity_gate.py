@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -207,9 +208,7 @@ def test_audit_jax_purity_gate_cli_exits_zero_on_clean_tree(tmp_path: Path) -> N
     ):
         result = subprocess.run(
             [
-                "uv",
-                "run",
-                "python",
+                sys.executable,
                 "scripts/audit_jax_purity_gate.py",
                 "--baseline-path",
                 str(baseline_path),
