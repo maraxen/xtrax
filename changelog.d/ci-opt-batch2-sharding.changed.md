@@ -1,1 +1,0 @@
-- Add LPT sharding (`--shard-index`, `--shard-count`, `--cov-data-out`, `--junit-xml`, `--no-sync`) and fail-closed shard combining (`--combine-shards`, `--expected-shards`) with `relative_files = True` to `scripts/audit_coverage_dag.py`, seeded by `distribution/tier1_durations.json`.
