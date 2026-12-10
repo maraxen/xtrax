@@ -82,6 +82,15 @@ class UnitInterruptedError(BaseException):
     """
 
 
+class UnitTimeoutError(UnitInterruptedError):
+    """Raised inside a unit run when its execution exceeds ``timeout_seconds``.
+
+    Subclasses ``UnitInterruptedError`` (a ``BaseException``) so ``except Exception`` in
+    unit code cannot swallow a timeout, while ``_execute_single_unit``'s ``finally``
+    blocks still release leases and discard partial outputs cleanly.
+    """
+
+
 #: Sentinel: this unit run did not install a SIGTERM handler (not the main thread).
 _NO_SIGTERM_HANDLER: Any = object()
 
@@ -493,6 +502,74 @@ def _restore_sigterm(previous: Any) -> None:
     signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
 
 
+def _kill_process_on_timeout() -> None:
+    """Last-resort SIGKILL backstop if SIGALRM cannot unwind a stuck C extension."""
+    sigkill = getattr(signal, "SIGKILL", None)
+    if sigkill is not None:
+        os.kill(os.getpid(), sigkill)
+
+
+def _install_timeout(
+    timeout_seconds: float,
+    job_id: str,
+) -> tuple[Any, threading.Timer] | None:
+    """Arm a per-unit ``SIGALRM`` timer and a ``SIGKILL`` watchdog backstop.
+
+    Active only when ``timeout_seconds > 0``, ``SIGALRM``/``setitimer`` are supported by
+    the platform, and the caller is on the main thread. Returns ``None`` when inactive, or
+    a ``(previous_handler, watchdog_timer)`` tuple for ``_restore_timeout``.
+    """
+    if not timeout_seconds or timeout_seconds <= 0:
+        return None
+    if not hasattr(signal, "SIGALRM") or not hasattr(signal, "setitimer"):
+        return None
+    if threading.current_thread() is not threading.main_thread():
+        return None
+
+    def _raise_unit_timeout(signum: int, frame: Any) -> None:
+        msg = f"unit {job_id!r} exceeded timeout of {timeout_seconds}s"
+        raise UnitTimeoutError(msg)
+
+    previous_handler = signal.signal(signal.SIGALRM, _raise_unit_timeout)
+    watchdog: threading.Timer | None = None
+    try:
+        watchdog = threading.Timer(float(timeout_seconds) + 5.0, _kill_process_on_timeout)
+        watchdog.daemon = True
+        signal.setitimer(signal.ITIMER_REAL, float(timeout_seconds))
+        watchdog.start()
+    except BaseException:
+        if watchdog is not None:
+            watchdog.cancel()
+        signal.setitimer(signal.ITIMER_REAL, 0.0)
+        signal.signal(
+            signal.SIGALRM,
+            signal.SIG_DFL if previous_handler is None else previous_handler,
+        )
+        raise
+    return previous_handler, watchdog
+
+
+def _restore_timeout(state: tuple[Any, threading.Timer] | None) -> None:
+    """Disarm the unit timeout timer, cancel the watchdog, and restore ``SIGALRM``."""
+    if state is None:
+        return
+    previous_handler, watchdog = state
+    try:
+        try:
+            if hasattr(signal, "SIGALRM"):
+                signal.signal(signal.SIGALRM, signal.SIG_IGN)
+            if hasattr(signal, "setitimer"):
+                signal.setitimer(signal.ITIMER_REAL, 0.0)
+        finally:
+            watchdog.cancel()
+    finally:
+        if hasattr(signal, "SIGALRM"):
+            signal.signal(
+                signal.SIGALRM,
+                signal.SIG_DFL if previous_handler is None else previous_handler,
+            )
+
+
 def _execute_single_unit(
     row: "ManifestRow",
     unit_fn: "Callable[[ManifestRow], Any]",
@@ -650,7 +727,12 @@ def _pool_worker_task(
     """
     _initialize_worker_process(cache_dir)
     out_dir = Path(output_dir)
+    timeout_state: tuple[Any, threading.Timer] | None = None
     try:
+        timeout_state = _install_timeout(
+            row.resource_requirements.timeout_seconds,
+            row.job_id,
+        )
         outcome = _execute_single_unit(
             row=row,
             unit_fn=unit_fn,
@@ -673,6 +755,8 @@ def _pool_worker_task(
             "outcome": None,
             "error": f"{type(exc).__name__}: {exc}",
         }
+    finally:
+        _restore_timeout(timeout_state)
 
 
 #: Positional arguments of one pool task. A ``type`` alias is evaluated lazily, so it may
