@@ -535,6 +535,73 @@ def test_c3_audit_passes_all_modes_and_catches_violations() -> None:
     assert rep_prior.ok is False
     assert any(f.code == "duplicate_scope_across_campaigns" for f in rep_prior.findings)
 
+    # Out-of-range replicate (>= spec.replicates) and dropped replicate fail closed
+    spec_rep = CampaignSpec(
+        campaign_id="rep_audit",
+        target_inputs=["t1.pdb"],
+        arms=_make_arms(),
+        grid=ParamGrid(axes={"temp": [0.1]}, seed_policy={"arm": "shared"}),
+        samples_per_target=10,
+        chunk_size=10,
+        replicates=2,
+        contrast_id="c1",
+    )
+    m_rep = plan_campaign(spec_rep)
+    assert audit_campaign_seed_policy(spec_rep, m_rep).ok is True
+    bad_rep_row = _tamper_row(
+        m_rep.rows[0], parameters={**m_rep.rows[0].parameters, "replicate": 2}
+    )
+    rep_oor = audit_campaign_seed_policy(
+        spec_rep,
+        CampaignManifest(
+            schema_version=m_rep.schema_version,
+            metadata=m_rep.metadata,
+            rows=[bad_rep_row, *m_rep.rows[1:]],
+        ),
+    )
+    assert rep_oor.ok is False
+    assert any(f.code == "invalid_replicate" for f in rep_oor.findings)
+
+    dropped_rep_manifest = CampaignManifest(
+        schema_version=m_rep.schema_version,
+        metadata=m_rep.metadata,
+        rows=[r for r in m_rep.rows if r.parameters.get("replicate") != 1],
+    )
+    rep_dropped = audit_campaign_seed_policy(spec_rep, dropped_rep_manifest)
+    assert rep_dropped.ok is False
+    assert any(f.code == "unbalanced_shared_coverage" for f in rep_dropped.findings)
+
+    # Dropped grid axis parameter fails closed instead of silently hashing empty
+    missing_ax_row = _tamper_row(m_per_arm.rows[0], parameters={})
+    rep_missing_ax = audit_campaign_seed_policy(
+        spec_per_arm,
+        CampaignManifest(
+            schema_version=m_per_arm.schema_version,
+            metadata=m_per_arm.metadata,
+            rows=[missing_ax_row, *m_per_arm.rows[1:]],
+        ),
+    )
+    assert rep_missing_ax.ok is False
+    assert any(f.code == "missing_grid_axis" for f in rep_missing_ax.findings)
+
+
+def test_classify_seed_mode_explicit_arm_overrides_wildcard() -> None:
+    spec_override = CampaignSpec(
+        campaign_id="override_camp",
+        target_inputs=["t1.pdb"],
+        arms=_make_arms(),
+        grid=ParamGrid(axes={"temp": [0.1]}, seed_policy={"*": "shared", "arm": "per_arm"}),
+    )
+    assert classify_seed_mode(spec_override) == "per_arm"
+    res_a = resolve_unit_seed(
+        spec_override, target_input="t1.pdb", arm_id="arm_a", grid_point={"temp": 0.1}
+    )
+    res_b = resolve_unit_seed(
+        spec_override, target_input="t1.pdb", arm_id="arm_b", grid_point={"temp": 0.1}
+    )
+    assert res_a.mode == "per_arm"
+    assert res_a.random_seed != res_b.random_seed
+
 
 def test_seed_policy_is_pure_host_without_jax() -> None:
     proc = subprocess.run(

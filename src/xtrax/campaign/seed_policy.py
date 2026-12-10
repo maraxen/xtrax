@@ -138,7 +138,8 @@ class C3AuditReport:
 def classify_seed_mode(spec: CampaignSpec) -> SeedPolicyMode:
     """Classify the arm-sharing seed policy mode for ``spec``."""
     seed_policy = spec.grid.seed_policy
-    if seed_policy.get("arm") == "shared" or seed_policy.get("*") == "shared":
+    arm_policy = seed_policy.get("arm", seed_policy.get("*", "per_arm"))
+    if arm_policy == "shared":
         return "shared_across_contrast" if spec.contrast_id else "shared_all"
     return "per_arm"
 
@@ -435,14 +436,14 @@ def _check_row_seeds_and_chunks(
             )
 
         rep = _row_replicate(row)
-        if rep is None:
+        if rep is None or rep >= spec.replicates:
             findings.append(
                 C3AuditFinding(
                     code="invalid_replicate",
                     severity="error",
                     message=(
                         f"Row {row.job_id!r} has invalid replicate parameter "
-                        f"{row.parameters.get('replicate')!r}"
+                        f"{row.parameters.get('replicate')!r} (replicates={spec.replicates})"
                     ),
                     job_ids=(row.job_id,),
                 )
@@ -454,6 +455,18 @@ def _check_row_seeds_and_chunks(
         chunk_groups.setdefault(group_key, []).append(row)
 
         if seed_policy_active:
+            missing_axes = [ax for ax in sorted(spec.grid.axes) if ax not in row.parameters]
+            if missing_axes:
+                findings.append(
+                    C3AuditFinding(
+                        code="missing_grid_axis",
+                        severity="error",
+                        message=(
+                            f"Row {row.job_id!r} is missing grid axis parameter(s): {missing_axes}"
+                        ),
+                        job_ids=(row.job_id,),
+                    )
+                )
             if not row.seed_scope_key:
                 findings.append(
                     C3AuditFinding(
@@ -556,7 +569,10 @@ def _check_shared_coverage_and_pairing(
         expected_shared_combos = [()]
 
     spec_arm_ids = tuple(sorted(arm.arm_id for arm in spec.arms))
-    for (_, arm_bucket, _, _), group_rows in shared_groups.items():
+    seen_rep_buckets: dict[tuple[str, str, tuple[tuple[str, bytes], ...]], set[int]] = {}
+    for (target_in, arm_bucket, per_arm_sig, rep), group_rows in shared_groups.items():
+        if rep < spec.replicates:
+            seen_rep_buckets.setdefault((target_in, arm_bucket, per_arm_sig), set()).add(rep)
         expected_arms = spec_arm_ids if shared_arms else (arm_bucket,)
         expected_partners = {
             (arm_id, combo) for arm_id in expected_arms for combo in expected_shared_combos
@@ -595,6 +611,21 @@ def _check_shared_coverage_and_pairing(
                         "Partner units in shared CRN group disagree on (seed, seed_scope_key)"
                     ),
                     job_ids=tuple(r.job_id for r in group_rows),
+                )
+            )
+
+    expected_reps = set(range(spec.replicates))
+    for (target_in, arm_bucket, _), observed_reps in sorted(seen_rep_buckets.items()):
+        missing_reps = sorted(expected_reps - observed_reps)
+        if missing_reps:
+            findings.append(
+                C3AuditFinding(
+                    code="unbalanced_shared_coverage",
+                    severity="error",
+                    message=(
+                        f"Shared CRN group ({target_in!r}, arm={arm_bucket or '*'}) "
+                        f"is missing replicate(s): {missing_reps}"
+                    ),
                 )
             )
 
