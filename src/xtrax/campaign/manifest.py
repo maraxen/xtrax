@@ -1,6 +1,6 @@
 """Manifest schemas, canonical JSON serialization, and pure host planner for xtrax.campaign.
 
-Provides canonical hashing, aminx input hash parity, content-addressed unit identity,
+Provides canonical hashing, content-addressed unit identity,
 and the pure host manifest planner (0 GPUs, deterministic canonical JSON output).
 """
 
@@ -23,22 +23,6 @@ from xtrax.campaign.spec import (
 
 if TYPE_CHECKING:
     pass
-
-#: Keys owned by the campaign runner that must be mapped to normalized names
-#: in aminx-compatible parameter hashing.
-CAMPAIGN_OWNED_KEYS: frozenset[str] = frozenset(
-    {
-        "grid_mode",
-        "samples_chunk_size",
-        "job_id",
-        "chunk_id",
-        "sample_start",
-        "sample_count",
-        "output_path",
-        "output_zarr_path",
-        "output_h5_path",
-    }
-)
 
 
 def normalize_json_value(value: Any) -> Any:  # noqa: ANN401
@@ -126,7 +110,7 @@ class ManifestRow:
     """An individual, content-addressed compute unit."""
 
     manifest_row_hash: str  # 64-character lowercase hex SHA-256 (global unit identity)
-    input_hash: str  # 64-character lowercase hex SHA-256 (aminx parameter parity hash)
+    input_hash: str  # 64-character lowercase hex SHA-256 (canonical row input hash)
     campaign_id: str
     job_id: str
     chunk_id: int
@@ -135,16 +119,15 @@ class ManifestRow:
     target_input: str
     arm_id: str
     arm_backend: str
-    checkpoint_id: str
-    fixed_policy: str
-    state_weight_profile: str
     seed: int
     parameters: dict[str, Any]
     output_locator: str
     resource_requirements: ResourceRequirements
+    client_input_hash: str | None = None
+    seed_scope_key: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "manifest_row_hash": self.manifest_row_hash,
             "input_hash": self.input_hash,
             "campaign_id": self.campaign_id,
@@ -155,14 +138,16 @@ class ManifestRow:
             "target_input": self.target_input,
             "arm_id": self.arm_id,
             "arm_backend": self.arm_backend,
-            "checkpoint_id": self.checkpoint_id,
-            "fixed_policy": self.fixed_policy,
-            "state_weight_profile": self.state_weight_profile,
             "seed": self.seed,
             "parameters": self.parameters,
             "output_locator": self.output_locator,
             "resource_requirements": self.resource_requirements.to_dict(),
         }
+        if self.client_input_hash is not None:
+            d["client_input_hash"] = self.client_input_hash
+        if self.seed_scope_key is not None:
+            d["seed_scope_key"] = self.seed_scope_key
+        return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ManifestRow":
@@ -174,6 +159,8 @@ class ManifestRow:
         else:
             res_req = ResourceRequirements(gpu_memory_bytes=0)
 
+        raw_client_input_hash = data.get("client_input_hash")
+        raw_seed_scope_key = data.get("seed_scope_key")
         row = cls(
             manifest_row_hash=str(data["manifest_row_hash"]),
             input_hash=str(data["input_hash"]),
@@ -185,13 +172,14 @@ class ManifestRow:
             target_input=str(data["target_input"]),
             arm_id=str(data["arm_id"]),
             arm_backend=str(data["arm_backend"]),
-            checkpoint_id=str(data["checkpoint_id"]),
-            fixed_policy=str(data.get("fixed_policy", "none")),
-            state_weight_profile=str(data.get("state_weight_profile", "equal")),
             seed=int(data.get("seed", 42)),
             parameters=dict(data.get("parameters", {})),
             output_locator=str(data["output_locator"]),
             resource_requirements=res_req,
+            client_input_hash=(
+                None if raw_client_input_hash is None else str(raw_client_input_hash)
+            ),
+            seed_scope_key=None if raw_seed_scope_key is None else str(raw_seed_scope_key),
         )
         verify_manifest_row_hashes(row)
         return row
@@ -256,42 +244,60 @@ class CampaignManifest:
         )
 
 
-def aminx_compatible_row_payload(
-    spec_dict: dict[str, Any],
-    campaign_id: str,
-    job_id: str,
-    chunk_id: int,
-    sample_start: int,
-    sample_count: int,
-    checkpoint_id: str,
-    fixed_policy: str,
-    state_weight_profile: str,
-    seed: int,
+def canonical_row_input_payload(
+    parameters: dict[str, Any],
+    *,
+    campaign_id: str = "",
+    job_id: str = "",
+    chunk_id: int = 0,
+    sample_start: int = 0,
+    sample_count: int = 0,
+    target_input: str = "",
+    arm_id: str = "",
+    arm_backend: str = "",
+    seed: int = 0,
 ) -> dict[str, Any]:
-    """Construct normalized dictionary matching aminx compute_unit_input_hash exactly."""
-    clean_params = {
-        str(k): normalize_json_value(v)
-        for k, v in spec_dict.items()
-        if k not in CAMPAIGN_OWNED_KEYS
-    }
-
+    """Construct normalized canonical row input payload for content hashing."""
     return {
         "campaign_id": campaign_id,
         "job_id": job_id,
         "chunk_id": chunk_id,
         "sample_start": sample_start,
         "sample_count": sample_count,
-        "checkpoint_id": checkpoint_id,
-        "fixed_policy": fixed_policy,
-        "state_weight_profile": state_weight_profile,
+        "target_input": target_input,
+        "arm_id": arm_id,
+        "arm_backend": arm_backend,
         "seed": seed,
-        "params": clean_params,
+        "parameters": normalize_json_value(parameters),
     }
 
 
-def compute_unit_input_hash(spec_dict: dict[str, Any], **kwargs: Any) -> str:
-    """Compute 64-char lowercase hex SHA-256 for aminx parameter parity."""
-    payload = aminx_compatible_row_payload(spec_dict, **kwargs)
+def compute_unit_input_hash(
+    parameters: dict[str, Any],
+    *,
+    campaign_id: str = "",
+    job_id: str = "",
+    chunk_id: int = 0,
+    sample_start: int = 0,
+    sample_count: int = 0,
+    target_input: str = "",
+    arm_id: str = "",
+    arm_backend: str = "",
+    seed: int = 0,
+) -> str:
+    """Compute 64-char lowercase hex SHA-256 over the canonical row input payload."""
+    payload = canonical_row_input_payload(
+        parameters,
+        campaign_id=campaign_id,
+        job_id=job_id,
+        chunk_id=chunk_id,
+        sample_start=sample_start,
+        sample_count=sample_count,
+        target_input=target_input,
+        arm_id=arm_id,
+        arm_backend=arm_backend,
+        seed=seed,
+    )
     payload_bytes = canonical_json_bytes(payload)
     return hashlib.sha256(payload_bytes).hexdigest()
 
@@ -312,9 +318,6 @@ def _compute_unit_hashes(
     target_input: str,
     arm_id: str,
     arm_backend: str,
-    checkpoint_id: str,
-    fixed_policy: str,
-    state_weight_profile: str,
     seed: int,
     parameters: dict[str, Any],
     output_locator: str | None = None,
@@ -327,20 +330,20 @@ def _compute_unit_hashes(
 
     ``output_locator`` is passed only for a row whose locator is not the default
     (:func:`default_output_locator`); it then enters ``manifest_row_hash`` but never
-    ``input_hash``, which aminx parity (GATE-11) pins.
+    ``input_hash``.
     """
     normalized_params = normalize_json_value(parameters)
 
     input_hash = compute_unit_input_hash(
-        spec_dict=normalized_params,
+        normalized_params,
         campaign_id=campaign_id,
         job_id=job_id,
         chunk_id=chunk_id,
         sample_start=sample_start,
         sample_count=sample_count,
-        checkpoint_id=checkpoint_id,
-        fixed_policy=fixed_policy,
-        state_weight_profile=state_weight_profile,
+        target_input=target_input,
+        arm_id=arm_id,
+        arm_backend=arm_backend,
         seed=seed,
     )
 
@@ -353,9 +356,6 @@ def _compute_unit_hashes(
         "target_input": target_input,
         "arm_id": arm_id,
         "arm_backend": arm_backend,
-        "checkpoint_id": checkpoint_id,
-        "fixed_policy": fixed_policy,
-        "state_weight_profile": state_weight_profile,
         "seed": seed,
         "parameters": normalized_params,
     }
@@ -394,9 +394,6 @@ def verify_manifest_row_hashes(row: ManifestRow) -> None:
             target_input=row.target_input,
             arm_id=row.arm_id,
             arm_backend=row.arm_backend,
-            checkpoint_id=row.checkpoint_id,
-            fixed_policy=row.fixed_policy,
-            state_weight_profile=row.state_weight_profile,
             seed=row.seed,
             parameters=row.parameters,
             output_locator=output_locator,
@@ -432,13 +429,12 @@ def build_manifest_row(
     target_input: str,
     arm_id: str,
     arm_backend: str,
-    checkpoint_id: str,
-    fixed_policy: str = "none",
-    state_weight_profile: str = "equal",
     seed: int = 42,
     parameters: dict[str, Any] | None = None,
     output_locator: str | None = None,
     resource_requirements: ResourceRequirements | None = None,
+    client_input_hash: str | None = None,
+    seed_scope_key: str | None = None,
 ) -> ManifestRow:
     """Build a content-addressed ManifestRow calculating input_hash and manifest_row_hash."""
     clean_params = dict(parameters) if parameters else {}
@@ -455,9 +451,6 @@ def build_manifest_row(
         target_input=target_input,
         arm_id=arm_id,
         arm_backend=arm_backend,
-        checkpoint_id=checkpoint_id,
-        fixed_policy=fixed_policy,
-        state_weight_profile=state_weight_profile,
         seed=seed,
         parameters=normalized_params,
     )
@@ -487,13 +480,12 @@ def build_manifest_row(
         target_input=target_input,
         arm_id=arm_id,
         arm_backend=arm_backend,
-        checkpoint_id=checkpoint_id,
-        fixed_policy=fixed_policy,
-        state_weight_profile=state_weight_profile,
         seed=seed,
         parameters=normalized_params,
         output_locator=output_locator,
         resource_requirements=resource_requirements,
+        client_input_hash=client_input_hash,
+        seed_scope_key=seed_scope_key,
     )
 
 
@@ -585,9 +577,6 @@ def plan_campaign(
                         target_input=target_input,
                         arm_id=arm.arm_id,
                         arm_backend=arm.backend,
-                        checkpoint_id=arm.checkpoint_id,
-                        fixed_policy=arm.fixed_policy,
-                        state_weight_profile=arm.state_weight_profile,
                         seed=spec.seed,
                         parameters=merged_params,
                         output_locator=None,

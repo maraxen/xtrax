@@ -62,9 +62,6 @@ def _manifest(num_rows: int = 3, campaign_id: str = CAMPAIGN_ID) -> CampaignMani
             target_input="t.pdb",
             arm_id="arm",
             arm_backend="boltz2",
-            checkpoint_id="v1",
-            fixed_policy="none",
-            state_weight_profile="equal",
             seed=10 + i,
             parameters={"index": i},
             resource_requirements=ResourceRequirements(0, 1, 60, None),
@@ -522,7 +519,7 @@ def test_spec_toml_roundtrips_dotted_and_spaced_keys() -> None:
     spec = CampaignSpec(
         campaign_id="c",
         target_inputs=["t.pdb"],
-        arms=[ArmSpec(arm_id="a", backend="b", checkpoint_id="v", parameters={"x.y": 1})],
+        arms=[ArmSpec(arm_id="a", backend="b", parameters={"x.y": 1})],
         grid=ParamGrid(axes={"optimizer.lr": [0.1, 0.01], "has space": [1, 2]}),
         metadata={"owner.name": "m"},
     )

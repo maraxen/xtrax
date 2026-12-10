@@ -14,6 +14,7 @@ from xtrax.campaign.manifest import (
     ResourceRequirements,
     build_manifest_row,
     canonical_json_bytes,
+    canonical_row_input_payload,
     compute_manifest_row_hash,
     compute_unit_input_hash,
     plan_campaign,
@@ -56,13 +57,27 @@ def test_manifest_row_dataclass_and_separation_of_hashes() -> None:
         target_input="target.pdb",
         arm_id="arm_1",
         arm_backend="boltz2",
-        checkpoint_id="ckpt_1",
         parameters={"temperature": 0.2},
     )
-    assert row.manifest_row_hash != row.input_hash
     assert len(row.manifest_row_hash) == 64
     assert len(row.input_hash) == 64
     assert hasattr(row, "__slots__")
+
+    # Custom output_locator enters manifest_row_hash while input_hash remains locator-invariant.
+    custom_row = build_manifest_row(
+        campaign_id="test_camp",
+        job_id="job_001",
+        chunk_id=0,
+        sample_start=0,
+        sample_count=100,
+        target_input="target.pdb",
+        arm_id="arm_1",
+        arm_backend="boltz2",
+        parameters={"temperature": 0.2},
+        output_locator="custom/unit_001.zarr",
+    )
+    assert custom_row.manifest_row_hash != custom_row.input_hash
+    assert custom_row.input_hash == row.input_hash
 
     d = row.to_dict()
     rebuilt = ManifestRow.from_dict(d)
@@ -86,9 +101,6 @@ def test_campaign_manifest_schema_and_roundtrip(tmp_path: Path) -> None:
         target_input="target.pdb",
         arm_id="arm_1",
         arm_backend="boltz2",
-        checkpoint_id="ckpt_1",
-        fixed_policy="none",
-        state_weight_profile="equal",
         seed=42,
         parameters={"temp": 0.1},
     )
@@ -117,18 +129,12 @@ def test_compute_manifest_row_hash_deterministic() -> None:
         "target_input": "t.pdb",
         "arm_id": "a1",
         "arm_backend": "b1",
-        "checkpoint_id": "k1",
-        "fixed_policy": "none",
-        "state_weight_profile": "equal",
         "seed": 42,
         "parameters": {"temperature": 0.2, "step": 10},
     }
     payload2 = {
         "parameters": {"step": 10, "temperature": 0.2},
         "seed": 42,
-        "state_weight_profile": "equal",
-        "fixed_policy": "none",
-        "checkpoint_id": "k1",
         "arm_backend": "b1",
         "arm_id": "a1",
         "target_input": "t.pdb",
@@ -144,32 +150,61 @@ def test_compute_manifest_row_hash_deterministic() -> None:
     assert h1 == h2
 
 
-def test_compute_unit_input_hash_filters_campaign_owned_keys() -> None:
-    spec_params = {
+def test_compute_unit_input_hash_canonical_payload() -> None:
+    params = {
         "temperature": 0.2,
         "step": 50,
-        "output_path": "/ignore/me",
-        "job_id": "ignored_job",
+        "output_path": "/kept/in/params",
+        "job_id": "kept_in_params",
         "chunk_id": 999,
     }
-    h = compute_unit_input_hash(
-        spec_dict=spec_params,
+    payload = canonical_row_input_payload(
+        params,
         campaign_id="c1",
         job_id="real_job",
         chunk_id=0,
         sample_start=0,
         sample_count=100,
-        checkpoint_id="ckpt_1",
-        fixed_policy="none",
-        state_weight_profile="equal",
+        target_input="target.pdb",
+        arm_id="arm_1",
+        arm_backend="b1",
         seed=42,
     )
-    assert len(h) == 64
+    # All keys inside parameters are preserved (no implicit key stripping).
+    assert payload["parameters"] == params
+    h1 = compute_unit_input_hash(
+        params,
+        campaign_id="c1",
+        job_id="real_job",
+        chunk_id=0,
+        sample_start=0,
+        sample_count=100,
+        target_input="target.pdb",
+        arm_id="arm_1",
+        arm_backend="b1",
+        seed=42,
+    )
+    assert len(h1) == 64
+
+    # Changing a parameter key (even one previously filtered) changes input_hash.
+    h2 = compute_unit_input_hash(
+        {**params, "chunk_id": 1000},
+        campaign_id="c1",
+        job_id="real_job",
+        chunk_id=0,
+        sample_start=0,
+        sample_count=100,
+        target_input="target.pdb",
+        arm_id="arm_1",
+        arm_backend="b1",
+        seed=42,
+    )
+    assert h2 != h1
 
 
 def test_plan_campaign_cartesian_expansion_and_chunking() -> None:
-    arm1 = ArmSpec(arm_id="arm_1", backend="b1", checkpoint_id="c1")
-    arm2 = ArmSpec(arm_id="arm_2", backend="b2", checkpoint_id="c2")
+    arm1 = ArmSpec(arm_id="arm_1", backend="b1")
+    arm2 = ArmSpec(arm_id="arm_2", backend="b2")
     grid = ParamGrid(axes={"temperature": [0.1, 0.2], "mode": ["fast"]})
     # 2 targets * 2 arms * 2 temp values = 8 parameter combinations
     # samples_per_target = 250, chunk_size = 100 -> 3 chunks per combination (100, 100, 50)
@@ -200,8 +235,8 @@ def test_plan_campaign_cartesian_expansion_and_chunking() -> None:
 
 def test_gate_01_positive_control_byte_for_byte_identical_manifest(tmp_path: Path) -> None:
     """GATE-01: Byte-for-byte identical manifest.json on successive planning runs."""
-    arm1 = ArmSpec(arm_id="arm_1", backend="b1", checkpoint_id="c1", parameters={"a": 1})
-    arm2 = ArmSpec(arm_id="arm_2", backend="b2", checkpoint_id="c2", parameters={"b": 2})
+    arm1 = ArmSpec(arm_id="arm_1", backend="b1", parameters={"a": 1})
+    arm2 = ArmSpec(arm_id="arm_2", backend="b2", parameters={"b": 2})
     grid = ParamGrid(axes={"temp": [0.1, 0.5, 1.0]})
     # 2 targets * 2 arms * 3 grid combinations = 12 units total
     spec = CampaignSpec(
@@ -234,7 +269,6 @@ def test_gate_02_negative_control_spec_partition_error_on_callable() -> None:
     arm = ArmSpec(
         arm_id="arm_1",
         backend="b1",
-        checkpoint_id="c1",
         parameters={"alpha": 1.0},
     )
 
@@ -252,7 +286,6 @@ def test_gate_02_negative_control_spec_partition_error_on_callable() -> None:
         ArmSpec(
             arm_id="arm_bad",
             backend="b",
-            checkpoint_id="c",
             parameters={"loss_fn": lambda y: y},
         )
 
@@ -282,7 +315,6 @@ def _planned_manifest_dict(tmp_path: Path) -> dict:
     arm = ArmSpec(
         arm_id="arm_1",
         backend="b1",
-        checkpoint_id="c1",
         parameters={"alpha": 0.1, "neg_zero": -0.0, "tags": ["x", "y"]},
     )
     spec = CampaignSpec(
@@ -337,7 +369,7 @@ def _identity_spec(temps: list[float], targets: list[str]) -> CampaignSpec:
     return CampaignSpec(
         campaign_id="identity_campaign",
         target_inputs=targets,
-        arms=[ArmSpec(arm_id="arm_1", backend="b1", checkpoint_id="c1")],
+        arms=[ArmSpec(arm_id="arm_1", backend="b1")],
         grid=ParamGrid(axes={"temp": temps}),
         samples_per_target=100,
         chunk_size=100,

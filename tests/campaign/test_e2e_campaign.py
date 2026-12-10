@@ -77,13 +77,11 @@ def test_e2e_multi_arm_lifecycle_process_pool(tmp_path: Path) -> None:
             ArmSpec(
                 arm_id="arm_boltz",
                 backend="boltz2",
-                checkpoint_id="boltz2_v1",
                 parameters={"recycling_steps": 3},
             ),
             ArmSpec(
                 arm_id="arm_chai",
                 backend="chai1",
-                checkpoint_id="chai1_v2",
                 parameters={"use_esm": False},
             ),
         ],
@@ -238,8 +236,8 @@ def test_e2e_campaign_cli_full_workflow(tmp_path: Path, monkeypatch: pytest.Monk
         campaign_id="cli_camp_e2e",
         target_inputs=["targets/p1.pdb"],
         arms=[
-            ArmSpec(arm_id="arm_seq", backend="boltz2", checkpoint_id="v1"),
-            ArmSpec(arm_id="arm_diff", backend="chai1", checkpoint_id="v2"),
+            ArmSpec(arm_id="arm_seq", backend="boltz2"),
+            ArmSpec(arm_id="arm_diff", backend="chai1"),
         ],
         grid=ParamGrid(axes={"steps": [10, 20]}),
         output_dir=str(out_dir),
@@ -314,7 +312,7 @@ def test_e2e_single_unit_execution_and_array_task(tmp_path: Path) -> None:
     spec = CampaignSpec(
         campaign_id="c_single_unit",
         target_inputs=["t1.pdb", "t2.pdb"],
-        arms=[ArmSpec(arm_id="arm1", backend="b1", checkpoint_id="c1")],
+        arms=[ArmSpec(arm_id="arm1", backend="b1")],
         grid=ParamGrid(axes={"p": [1, 2]}),
         output_dir=str(out_dir),
     )

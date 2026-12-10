@@ -97,12 +97,6 @@ def _build_condition_key(row: ManifestRow) -> str:
                 continue
             v = row.parameters[k]
             parts.append(f"{k}:{v}")
-    if row.checkpoint_id and row.checkpoint_id not in ("none", "default"):
-        parts.append(f"chk:{row.checkpoint_id}")
-    if row.fixed_policy and row.fixed_policy not in ("none", "default"):
-        parts.append(f"pol:{row.fixed_policy}")
-    if row.state_weight_profile and row.state_weight_profile not in ("none", "uniform", "default"):
-        parts.append(f"swp:{row.state_weight_profile}")
     return "_".join(parts)
 
 

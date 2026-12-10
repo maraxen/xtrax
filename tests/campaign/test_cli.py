@@ -47,8 +47,8 @@ def _write_spec_file(
         campaign_id=campaign_id,
         target_inputs=["protA.pdb", "protB.pdb"],
         arms=[
-            ArmSpec(arm_id="boltz", backend="boltz2", checkpoint_id="chk1"),
-            ArmSpec(arm_id="chai", backend="chai1", checkpoint_id="chk2"),
+            ArmSpec(arm_id="boltz", backend="boltz2"),
+            ArmSpec(arm_id="chai", backend="chai1"),
         ],
         grid=ParamGrid(axes={"temp": [0.1, 0.5]}),
         output_dir=output_dir,

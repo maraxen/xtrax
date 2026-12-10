@@ -54,7 +54,6 @@ ROW = build_manifest_row(
     target_input="t.pdb",
     arm_id="a",
     arm_backend="b",
-    checkpoint_id="c",
     seed=3,
 )
 LEASE = 600  # long enough that no heartbeat renews during a test (interval = 60 s)

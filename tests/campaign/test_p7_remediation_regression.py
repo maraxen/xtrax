@@ -56,7 +56,6 @@ def _make_dummy_row(
         target_input="target.pdb",
         arm_id="arm_test",
         arm_backend="boltz2",
-        checkpoint_id="chk_01",
         output_locator=output_locator or f"{campaign_id}/unit_{index:03d}.zarr",
         resource_requirements=ResourceRequirements(
             gpu_memory_bytes=0,
@@ -179,7 +178,7 @@ def test_cli_run_without_output_dir_no_path_doubling(
     spec = CampaignSpec(
         campaign_id="screen_target",
         target_inputs=["protA.pdb"],
-        arms=[ArmSpec(arm_id="boltz", backend="boltz2", checkpoint_id="chk1")],
+        arms=[ArmSpec(arm_id="boltz", backend="boltz2")],
         grid=ParamGrid(axes={"temp": [0.1, 0.5]}),
         output_dir=str(camp_dir),
     )
@@ -230,7 +229,7 @@ def test_cli_status_and_verify_without_output_dir(
     spec = CampaignSpec(
         campaign_id="audit_target",
         target_inputs=["protA.pdb"],
-        arms=[ArmSpec(arm_id="boltz", backend="boltz2", checkpoint_id="chk1")],
+        arms=[ArmSpec(arm_id="boltz", backend="boltz2")],
         output_dir=str(camp_dir),
     )
     spec_path = tmp_path / "spec.toml"
@@ -288,7 +287,6 @@ def test_process_pool_max_failures_early_exit(tmp_path: Path) -> None:
             target_input="target.pdb",
             arm_id="arm_test",
             arm_backend="boltz2",
-            checkpoint_id="chk_01",
             parameters={"index": i},
             output_locator=f"pool_early_exit/unit_{i:03d}.zarr",
         )

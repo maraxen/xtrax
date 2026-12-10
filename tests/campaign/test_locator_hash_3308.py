@@ -2,7 +2,7 @@
 
 Planner rows keep the default locator ``<campaign_id>/<row_hash>.zarr`` and their hash is
 unchanged; a row with any other locator hashes the locator too. ``input_hash`` never
-covers the locator, so aminx parity (GATE-11) is unaffected.
+covers the locator.
 """
 
 from __future__ import annotations
@@ -26,10 +26,10 @@ from xtrax.campaign.spec import ArmSpec, CampaignSpec, ParamGrid
 from xtrax.cli.campaign_verb import CampaignArgs, run_campaign
 from xtrax.cli.errors import CLIError
 
-#: Planner-row hashes computed on main ad643f5, before #3308 (the back-compat guard).
+#: Model-agnostic planner-row hashes (#3986, preserving #3308 default locator invariance).
 GOLDEN_PLANNER_ROW_HASHES = [
-    "2bfd54756d1aa594769dde80f89c27d6afa8568e730f1c63af30379d8807b0e7",
-    "d373bf8b1c540e6b5acc5ce112a49dcc10ea5677bda15c4f138e1102af1c1d4a",
+    "91f86e3d5a74c987a9814818d75d54274904f453d36c6f23bc68700bee0e9a57",
+    "253d41220d5b153f4dff68458af4e1e24e263a80c315636ac2cc94446146b0cb",
 ]
 
 
@@ -41,7 +41,6 @@ def _planned_manifest_dict(tmp_path: Path) -> dict:
             ArmSpec(
                 arm_id="arm_1",
                 backend="b1",
-                checkpoint_id="c1",
                 parameters={"alpha": 0.1, "neg_zero": -0.0, "tags": ["x", "y"]},
             )
         ],
@@ -66,7 +65,6 @@ def _custom_row(locator: str, **overrides: object) -> ManifestRow:
         "target_input": "t.pdb",
         "arm_id": "a",
         "arm_backend": "b",
-        "checkpoint_id": "ck",
         "parameters": {"p": 1},
         "output_locator": locator,
     }
@@ -144,7 +142,6 @@ def _custom_kwargs() -> dict:
         "target_input": "t.pdb",
         "arm_id": "a",
         "arm_backend": "b",
-        "checkpoint_id": "ck",
         "parameters": {"p": 1},
     }
 
@@ -186,7 +183,7 @@ def test_tampered_locator_cannot_quarantine_a_finished_store(
     CampaignSpec(
         campaign_id="redirect_camp",
         target_inputs=["targets/p1.pdb"],
-        arms=[ArmSpec(arm_id="arm", backend="b", checkpoint_id="v1")],
+        arms=[ArmSpec(arm_id="arm", backend="b")],
         grid=ParamGrid(axes={"steps": [10, 20]}),
         output_dir=str(out_dir),
     ).to_toml(spec_file)

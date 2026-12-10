@@ -31,8 +31,8 @@ All implementation tracks must strictly preserve the three core invariants estab
 1. **The Dispatch-Independence Gate**:
    $$\text{plan}(\text{CampaignSpec}) \longrightarrow \text{CampaignManifest}$$
    Planning is 100% pure host computation: 0 GPUs, 0 network side-effects, 0 child processes, deterministic canonical JSON hashing.
-2. **aminx Manifest Slice Parity**:
-   The domain parameter hash (`input_hash`) stored on each manifest row and done marker reproduces `aminx.host.campaign.compute_unit_input_hash` bit-for-bit against golden test vectors.
+2. **Model-Agnostic Canonical Row Hashing**:
+   The canonical input hash (`input_hash`) stored on each manifest row and done marker is computed deterministically over row identity fields and parameters without domain-specific key stripping.
 3. **Wheel Packaging Boundaries & Self-Sufficiency**:
    All public code resides strictly in `src/xtrax/campaign/` within the distributed wheel (`packages = ["src/xtrax"]`). There are zero imports of `controller/` or `bathos`.
 
@@ -74,7 +74,7 @@ Implementation is organized into five decoupled tracks executed with strict Test
 ## 3. Detailed Track Breakdown
 
 ### Track 1: Core Schemas, Manifest Planning & Canonical Hashing
-**Focus**: Pure host planning, declarative specification schemas, canonical JSON serialization, and unit identity vs aminx parameter hash separation.
+**Focus**: Pure host planning, declarative specification schemas, canonical JSON serialization, and unit identity vs canonical input hash separation.
 
 - **Primary Source Files**:
   - `src/xtrax/campaign/__init__.py`
@@ -103,12 +103,12 @@ Implementation is organized into five decoupled tracks executed with strict Test
 
 - [ ] **[T1-03] Manifest Row & Manifest Schemas (`manifest.py`)**:
   - Implement `ResourceRequirements`, `ManifestRow`, `ManifestMetadata`, `CampaignManifest`.
-  - Include both `manifest_row_hash: str` (global unit identity) and `input_hash: str` (aminx parameter parity hash) on `ManifestRow`.
+  - Include both `manifest_row_hash: str` (global unit identity) and `input_hash: str` (canonical row input hash) on `ManifestRow`.
   - *Test-First Gate*: Verify schema versions (`"campaign_manifest_v1"`), slot constraints, and immutability.
 
 - [ ] **[T1-04] Pure Host Manifest Planner (`manifest.py`)**:
   - Implement `compute_manifest_row_hash(payload: dict[str, Any]) -> str`.
-  - Implement `compute_unit_input_hash(spec_dict: dict[str, Any], **kwargs: Any) -> str` matching `aminx.host.campaign.compute_unit_input_hash`.
+  - Implement `compute_unit_input_hash(parameters: dict[str, Any], **kwargs: Any) -> str` over `canonical_row_input_payload`.
   - Implement `plan_campaign(spec: CampaignSpec, output_manifest_path: str | Path | None = None) -> CampaignManifest`:
     - Inspect input parameters against `_CALLABLE_FIELDS`; immediately raise `SpecPartitionError` if callables are detected.
     - Expand parameter grid cartesian product across targets and arms.
@@ -165,7 +165,7 @@ Implementation is organized into five decoupled tracks executed with strict Test
 - [ ] **[T2-04] Done Marker Schemas & Adapter Consolidation (`marker.py`)**:
   - Implement `ProducerInfo`, `CampaignDoneMarker` (`"campaign_done_marker_v3"`).
   - Implement `DoneMarkerAdapter` base protocol.
-  - Implement `AminxDoneMarkerAdapter` (translating aminx v3 markers) and `AlynxrFragmentAdapter` (translating alynxr fold_stats records) directly in `src/xtrax/campaign/marker.py`, with zero references to phantom `unit_index_adapters.py`.
+  - Implement `DoneMarkerAdapter` base protocol in `src/xtrax/campaign/marker.py`, with client-specific adapters living in consumer packages.
   - *Test-First Gate*: `tests/campaign/test_marker.py` tests parsing, validation, and adapter translation.
 
 - [ ] **[T2-05] Decoupled Two-Tier Resume & Defensive Quarantine (`marker.py`)**:
@@ -252,20 +252,19 @@ Implementation is organized into five decoupled tracks executed with strict Test
 
 ---
 
-### Track 5: End-to-End Acceptance Gate & aminx Manifest Slice Parity
-**Focus**: Golden vector parity verification against `aminx.host.campaign`, end-to-end multi-arm multi-target execution with real Zarr outputs, and multi-process concurrency stress testing.
+### Track 5: End-to-End Acceptance Gate & Concurrency Stress
+**Focus**: Canonical input hash verification, end-to-end multi-arm multi-target execution with real Zarr outputs, and multi-process concurrency stress testing.
 
 - **Primary Test Files**:
-  - `tests/campaign/test_aminx_parity.py`
+  - `tests/campaign/test_canonical_hash.py`
   - `tests/campaign/test_e2e_campaign.py`
   - `tests/campaign/test_concurrency_stress.py`
 
 #### Work Items & Tasks:
-- [ ] **[T5-01] aminx Manifest Slice Parity Regression Suite (`test_aminx_parity.py`)**:
-  - Encode golden test vectors pre-computed from production aminx campaigns.
-  - Assert that `compute_unit_input_hash` and `ManifestRow.input_hash` match expected hash strings with 0 bit divergence.
+- [ ] **[T5-01] Canonical Row Input Hash Regression Suite (`test_canonical_hash.py`)**:
+  - Verify `canonical_row_input_payload` and `compute_unit_input_hash` determinism, `-0.0` / NFC / key-order normalization, and sensitivity to all row identity fields and `parameters` keys.
   - Negative control: perturb float from `0.1` to `0.1000001` and verify hash flip.
-  - *Verification Gate*: Bit-for-bit parity confirmed (AC-02).
+  - *Verification Gate*: Deterministic canonical hashing confirmed (AC-02).
 
 - [ ] **[T5-02] End-to-End Multi-Arm Campaign Execution (`test_e2e_campaign.py`)**:
   - Construct a full end-to-end campaign with 2 targets, 2 arms (e.g. simulated Boltz-2 and Chai-1), and parameter axes.
@@ -297,7 +296,7 @@ Each track must pass its designated synthetic positive and negative controls pri
 | **GATE-08** | Track 3 | Positive Control | `SlurmArrayExecutor` emits sparse range `#SBATCH --array=12,15,44-50%20` on resume. |
 | **GATE-09** | Track 3 | Boundary Control | `SlurmArrayExecutor` returns early with completion message when `pending_indices == []`. |
 | **GATE-10** | Track 4 | Deprecation Gate | Legacy `xtrax sweep` emits `FutureWarning` and completes execution via `LocalSequentialExecutor`. |
-| **GATE-11** | Track 5 | Parity Gate | `test_aminx_parity.py` matches golden vectors bit-for-bit on `input_hash`. |
+| **GATE-11** | Track 5 | Canonical Hash Gate | `test_canonical_hash.py` verifies deterministic canonical input hashing and float perturbation sensitivity. |
 
 ---
 *Implementation Epic authored and approved by `teamwork_worker_p4_editor` for P5 implementation dispatch.*
