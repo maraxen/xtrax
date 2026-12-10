@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- new entries: add a file under changelog.d/ -->
 
+## [0.4.1b16] - 2026-12-10
+
+### Added
+
+- Added `xtrax.campaign.seed_policy` with pure-host deterministic per-axis seed resolution (`resolve_unit_seed`, `classify_seed_mode`), persistent JSONL seed-ledger checks (`extract_seed_ledger_entries`, `load_seed_ledger`, `append_seed_ledger`, `check_seed_ledger`), and the model-agnostic C3 match audit (`audit_campaign_seed_policy`).
+- Extended `ParamGrid` with `seed_policy` (per-axis `"shared"` / `"per_arm"` CRN pairing and `[grid.seed_policy]` TOML serialization) and `CampaignSpec` with `replicates`, `stage`, `attempt`, `contrast_id`, and `canonical_json_version`, wired into `plan_campaign` behind opt-in backward compatibility.
+- Decouple non-JAX CPU `ProbeRecord` capture while keeping `x64_enabled` fail-closed (`#309`).
+
+### Changed
+
+- Bumped `xtrax[export]` (`iree-base-compiler`) and `xtrax[export-runtime]` (`iree-base-runtime`) floors to `>=3.14,<4`, retiring the IREE 3.11 `"random-permutation"` and `"unbatched-threefry-key"` plan-time safety blockers.
+- Added the unsuppressible `"single-lane-batched-rng"` plan-time safety blocker in `xtrax.export.safety` to catch IREE 3.14's `BubbleUpExpandShapesPass` compile failure on single-lane batched threefry draws/splits of rank >= 2 (`error: expected rank to be smaller or equal to the other rank.`).
+- Made `ArmSpec` and `ManifestRow` model-agnostic by removing `checkpoint_id`, `fixed_policy`, and `state_weight_profile` (moving domain-specific config into `parameters`), replacing `CAMPAIGN_OWNED_KEYS` and `aminx_compatible_row_payload` with `canonical_row_input_payload`, and adding optional unverified `client_input_hash` and `seed_scope_key` metadata fields to `ManifestRow`.
+- Removed domain-specific `AminxDoneMarkerAdapter` and `AlynxrFragmentAdapter` from `xtrax.campaign.marker` (keeping the `DoneMarkerAdapter` protocol).
+- Enforced per-unit `timeout_seconds` on `LocalProcessPoolExecutor` units.
+- Remove global `--cov` / HTML coverage `addopts` from `pyproject.toml` so bare `pytest` and doctest runs avoid unconditional coverage overhead (`scripts/audit_coverage_dag.py` configures `--cov` per enforced tier).
+- Add `--check-only` to `scripts/audit_coverage_dag.py` and wire `audit-coverage-dag-contract` into `Justfile`'s `audit-deterministic` recipe to avoid duplicating the full `tier1_core` coverage run in CI.
+- Deduplicate `audit-deterministic` in `Justfile` by restricting `audit-telemetry-coverage` to `tests/audit/test_telemetry_coverage_gate.py`, ignoring the 14 sub-recipe audit test files in the final `pytest tests/audit/` pass, adding `--no-sync` to its prerequisite/body `uv run` calls, and parameterizing `audit-coverage-tier1 *args:`.
+- Switch `test_main_cli_generates_report_on_repo` (`tests/distribution/test_release_readiness.py`) to a minimal synthetic `release_readiness.toml` so CLI `--report-root` isolation and report formatting are verified without re-running all 18 repo gates.
+- Replace `uv run` subprocess calls in `scripts/audit_output_sink_docs.py` and 10 audit/distribution test files with `sys.executable`.
+- Seed `distribution/tier1_durations.json` from PR #312 GHA JUnit per-file timings and rebalance the 3 `dependency-floors` shards.
+- Add LPT sharding (`--shard-index`, `--shard-count`, `--cov-data-out`, `--junit-xml`, `--no-sync`) and fail-closed shard combining (`--combine-shards`, `--expected-shards`) with `relative_files = True` to `scripts/audit_coverage_dag.py`, seeded by `distribution/tier1_durations.json`.
+- Harden GitHub Actions workflow concurrency, explicit `timeout-minutes` caps, and `!cancelled()` sibling step reporting across `ci.yml`, `docs.yml`, `publish.yml`, `promotion-gate.yml`, and `audit-judgment.yml`, and add fail-closed post-merge `main` tree-SHA deduplication (`scripts/ci_already_tested.py`) for `ci.yml` and `docs.yml`.
+
 ## [0.4.1b15] - 2026-12-09
 
 ### Added

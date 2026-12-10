@@ -1,2 +1,0 @@
-- Remove global `--cov` / HTML coverage `addopts` from `pyproject.toml` so bare `pytest` and doctest runs avoid unconditional coverage overhead (`scripts/audit_coverage_dag.py` configures `--cov` per enforced tier).
-- Add `--check-only` to `scripts/audit_coverage_dag.py` and wire `audit-coverage-dag-contract` into `Justfile`'s `audit-deterministic` recipe to avoid duplicating the full `tier1_core` coverage run in CI.

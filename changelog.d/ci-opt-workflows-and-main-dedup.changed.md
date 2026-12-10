@@ -1,1 +1,0 @@
-- Harden GitHub Actions workflow concurrency, explicit `timeout-minutes` caps, and `!cancelled()` sibling step reporting across `ci.yml`, `docs.yml`, `publish.yml`, `promotion-gate.yml`, and `audit-judgment.yml`, and add fail-closed post-merge `main` tree-SHA deduplication (`scripts/ci_already_tested.py`) for `ci.yml` and `docs.yml`.
