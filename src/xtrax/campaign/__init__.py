@@ -18,6 +18,7 @@ from xtrax.campaign.executors import (
     LocalProcessPoolExecutor,
     LocalSequentialExecutor,
     SlurmArrayExecutor,
+    UnitTimeoutError,
     format_slurm_array_indices,
     get_pending_row_indices,
 )
@@ -110,6 +111,7 @@ __all__ = [
     "SpecPartitionError",
     "StolenAttemptDiscarded",
     "StoreMissingError",
+    "UnitTimeoutError",
     "UnitValidationResult",
     "WalltimeBudgetError",
     "build_manifest_row",

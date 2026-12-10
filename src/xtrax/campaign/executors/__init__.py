@@ -9,6 +9,7 @@ Providing scheduler-agnostic execution harnesses:
 from xtrax.campaign.executors.local import (
     LocalProcessPoolExecutor,
     LocalSequentialExecutor,
+    UnitTimeoutError,
 )
 from xtrax.campaign.executors.protocol import (
     CampaignExecutor,
@@ -26,6 +27,7 @@ __all__ = [
     "LocalProcessPoolExecutor",
     "LocalSequentialExecutor",
     "SlurmArrayExecutor",
+    "UnitTimeoutError",
     "format_slurm_array_indices",
     "get_pending_row_indices",
 ]
