@@ -14,20 +14,20 @@ def test_param_grid_rejects_negative_and_positive_zero() -> None:
 
 
 def test_campaign_spec_rejects_duplicate_target_inputs() -> None:
-    arm = ArmSpec(arm_id="arm_1", backend="b1", checkpoint_id="c1")
+    arm = ArmSpec(arm_id="arm_1", backend="b1")
     with pytest.raises(ValueError, match=r"a\.pdb"):
         CampaignSpec(campaign_id="c1", target_inputs=["a.pdb", "a.pdb"], arms=[arm])
 
 
 def test_campaign_spec_rejects_duplicate_arm_ids() -> None:
-    arm1 = ArmSpec(arm_id="dup_arm", backend="b1", checkpoint_id="c1")
-    arm2 = ArmSpec(arm_id="dup_arm", backend="b2", checkpoint_id="c2")
+    arm1 = ArmSpec(arm_id="dup_arm", backend="b1")
+    arm2 = ArmSpec(arm_id="dup_arm", backend="b2")
     with pytest.raises(ValueError, match="dup_arm"):
         CampaignSpec(campaign_id="c1", target_inputs=["a.pdb"], arms=[arm1, arm2])
 
 
 def test_plan_campaign_rejects_duplicate_manifest_row_hash() -> None:
-    arm = ArmSpec(arm_id="arm_1", backend="b1", checkpoint_id="c1")
+    arm = ArmSpec(arm_id="arm_1", backend="b1")
     spec = CampaignSpec(campaign_id="c1", target_inputs=["a.pdb"], arms=[arm])
     object.__setattr__(spec, "target_inputs", ["a.pdb", "a.pdb"])
     with pytest.raises(ValueError, match="manifest_row_hash"):
@@ -35,8 +35,8 @@ def test_plan_campaign_rejects_duplicate_manifest_row_hash() -> None:
 
 
 def test_valid_spec_plans_with_all_unique_hashes() -> None:
-    arm1 = ArmSpec(arm_id="arm_1", backend="b1", checkpoint_id="c1")
-    arm2 = ArmSpec(arm_id="arm_2", backend="b1", checkpoint_id="c2")
+    arm1 = ArmSpec(arm_id="arm_1", backend="b1")
+    arm2 = ArmSpec(arm_id="arm_2", backend="b1")
     spec = CampaignSpec(
         campaign_id="valid_c",
         target_inputs=["a.pdb", "b.pdb"],

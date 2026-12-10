@@ -31,12 +31,9 @@ def test_param_grid_dict_roundtrip() -> None:
 
 
 def test_arm_spec_defaults_and_immutability() -> None:
-    arm = ArmSpec(arm_id="arm_01", backend="boltz2", checkpoint_id="ckpt_v1")
+    arm = ArmSpec(arm_id="arm_01", backend="boltz2")
     assert arm.arm_id == "arm_01"
     assert arm.backend == "boltz2"
-    assert arm.checkpoint_id == "ckpt_v1"
-    assert arm.fixed_policy == "none"
-    assert arm.state_weight_profile == "equal"
     assert arm.parameters == {}
     assert arm.resource_overrides == {}
     assert hasattr(arm, "__slots__")
@@ -46,20 +43,15 @@ def test_arm_spec_defaults_and_immutability() -> None:
 
 def test_arm_spec_validation() -> None:
     with pytest.raises(ValueError, match="arm_id"):
-        ArmSpec(arm_id="", backend="boltz2", checkpoint_id="ckpt_v1")
+        ArmSpec(arm_id="", backend="boltz2")
     with pytest.raises(ValueError, match="backend"):
-        ArmSpec(arm_id="arm_01", backend="", checkpoint_id="ckpt_v1")
-    with pytest.raises(ValueError, match="checkpoint_id"):
-        ArmSpec(arm_id="arm_01", backend="boltz2", checkpoint_id="")
+        ArmSpec(arm_id="arm_01", backend="")
 
 
 def test_arm_spec_dict_roundtrip() -> None:
     arm = ArmSpec(
         arm_id="arm_01",
         backend="boltz2",
-        checkpoint_id="ckpt_v1",
-        fixed_policy="strict",
-        state_weight_profile="weighted",
         parameters={"temp": 0.5},
         resource_overrides={"gpu_memory_bytes": 16000000000},
     )
@@ -69,7 +61,7 @@ def test_arm_spec_dict_roundtrip() -> None:
 
 
 def test_campaign_spec_validation() -> None:
-    arm = ArmSpec(arm_id="a1", backend="b1", checkpoint_id="c1")
+    arm = ArmSpec(arm_id="a1", backend="b1")
     # Empty campaign_id
     with pytest.raises(ValueError, match="campaign_id"):
         CampaignSpec(campaign_id="", target_inputs=["t1.pdb"], arms=[arm])
@@ -92,8 +84,8 @@ def test_campaign_spec_validation() -> None:
 
 
 def test_campaign_spec_dict_roundtrip() -> None:
-    arm1 = ArmSpec(arm_id="a1", backend="b1", checkpoint_id="c1", parameters={"p1": 1})
-    arm2 = ArmSpec(arm_id="a2", backend="b2", checkpoint_id="c2", parameters={"p2": 2})
+    arm1 = ArmSpec(arm_id="a1", backend="b1", parameters={"p1": 1})
+    arm2 = ArmSpec(arm_id="a2", backend="b2", parameters={"p2": 2})
     grid = ParamGrid(axes={"temp": [0.1, 0.2]})
     spec = CampaignSpec(
         campaign_id="camp_test",
@@ -115,7 +107,6 @@ def test_campaign_spec_toml_roundtrip(tmp_path: Path) -> None:
     arm1 = ArmSpec(
         arm_id="arm_alpha",
         backend="backend_alpha",
-        checkpoint_id="ckpt_alpha",
         parameters={"temperature": 0.2, "recycle_count": 3},
         resource_overrides={"gpu_memory_bytes": 17179869184},
     )
@@ -154,7 +145,6 @@ def test_spec_partition_error_on_callables() -> None:
         ArmSpec(
             arm_id="arm_bad",
             backend="b",
-            checkpoint_id="c",
             parameters={"fn": lambda x: x},
         )
 
@@ -163,6 +153,6 @@ def test_spec_partition_error_on_callables() -> None:
         CampaignSpec(
             campaign_id="c_bad",
             target_inputs=["t.pdb"],
-            arms=[ArmSpec(arm_id="a", backend="b", checkpoint_id="c")],
+            arms=[ArmSpec(arm_id="a", backend="b")],
             parameters={"fn": lambda x: x},  # type: ignore[call-arg]
         )

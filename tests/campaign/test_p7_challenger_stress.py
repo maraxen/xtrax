@@ -3,7 +3,7 @@
 Empirical challenge tests targeting:
 1. Distributed lease stealing under clock drift < 300s vs > 300s.
 2. Singleton <output>.commit token under concurrent promotion races.
-3. aminx manifest slice parity against golden vectors and float perturbation sensitivity.
+3. Canonical input hash float perturbation sensitivity and mixed-key handling.
 4. Tier-1 fast resume (< 5 ms) vs Tier-2 deep chunk audit.
 5. Defensive quarantine on ENOSPC and EXDEV.
 """
@@ -319,14 +319,14 @@ def test_concurrent_commit_singleton_token_mutual_exclusion(tmp_path: Path) -> N
 
 
 # ==============================================================================
-# Challenge 3: aminx Parity Float Perturbation Sensitivity
+# Challenge 3: Canonical Input Hash Float Perturbation Sensitivity
 # ==============================================================================
 
 
 def test_fine_grained_float_perturbations() -> None:
     """Stress-test float perturbation sensitivity across IEEE-754 precision thresholds.
 
-    AC-02 & GATE-11:
+    Verifies:
     - np.nextafter(0.1, 1.0) represents smallest possible float perturbation: must flip hash.
     - 0.0 vs -0.0 across python float, np.float32, np.float64: must NEVER flip hash.
     - NaN and Inf must raise ValueError during canonical serialization.
@@ -337,18 +337,18 @@ def test_fine_grained_float_perturbations() -> None:
         "chunk_id": 0,
         "sample_start": 0,
         "sample_count": 100,
-        "checkpoint_id": "ligandmpnn_v_32_020_25",
-        "fixed_policy": "none",
-        "state_weight_profile": "equal",
+        "target_input": "target.pdb",
+        "arm_id": "arm_perturb",
+        "arm_backend": "boltz2",
         "seed": 42,
     }
     base_params = {"temperature": 0.1, "threshold": 0.5}
-    baseline_hash = compute_unit_input_hash(spec_dict=base_params, **base_kwargs)
+    baseline_hash = compute_unit_input_hash(base_params, **base_kwargs)
 
     # 1. Machine epsilon / nextafter perturbation: smallest representable difference
     eps_perturbed = dict(base_params)
     eps_perturbed["temperature"] = float(np.nextafter(0.1, 1.0))
-    eps_hash = compute_unit_input_hash(spec_dict=eps_perturbed, **base_kwargs)
+    eps_hash = compute_unit_input_hash(eps_perturbed, **base_kwargs)
     assert eps_hash != baseline_hash, (
         "Smallest float perturbation (np.nextafter) failed to flip input_hash!"
     )
@@ -356,27 +356,27 @@ def test_fine_grained_float_perturbations() -> None:
     # 2. 1e-15 perturbation
     p15_perturbed = dict(base_params)
     p15_perturbed["temperature"] = 0.1 + 1e-15
-    p15_hash = compute_unit_input_hash(spec_dict=p15_perturbed, **base_kwargs)
+    p15_hash = compute_unit_input_hash(p15_perturbed, **base_kwargs)
     assert p15_hash != baseline_hash
 
     # 3. IEEE-754 -0.0 vs +0.0 must be IDENTICAL
     zero_pos = {"val": 0.0, "np32": float(np.float32(0.0)), "np64": float(np.float64(0.0))}
     zero_neg = {"val": -0.0, "np32": float(np.float32(-0.0)), "np64": float(np.float64(-0.0))}
-    hash_pos = compute_unit_input_hash(spec_dict=zero_pos, **base_kwargs)
-    hash_neg = compute_unit_input_hash(spec_dict=zero_neg, **base_kwargs)
+    hash_pos = compute_unit_input_hash(zero_pos, **base_kwargs)
+    hash_neg = compute_unit_input_hash(zero_neg, **base_kwargs)
     assert hash_pos == hash_neg, (
         f"-0.0 and +0.0 produced different hashes: {hash_neg} != {hash_pos}"
     )
 
     # 4. Non-finite floats: NaN, +Inf, -Inf MUST raise ValueError
     with pytest.raises(ValueError):
-        compute_unit_input_hash(spec_dict={"temperature": float("nan")}, **base_kwargs)
+        compute_unit_input_hash({"temperature": float("nan")}, **base_kwargs)
 
     with pytest.raises(ValueError):
-        compute_unit_input_hash(spec_dict={"temperature": float("inf")}, **base_kwargs)
+        compute_unit_input_hash({"temperature": float("inf")}, **base_kwargs)
 
     with pytest.raises(ValueError):
-        compute_unit_input_hash(spec_dict={"temperature": float("-inf")}, **base_kwargs)
+        compute_unit_input_hash({"temperature": float("-inf")}, **base_kwargs)
 
 
 def test_mixed_key_types_in_parameters() -> None:
@@ -414,7 +414,6 @@ def test_tier1_fast_resume_statistical_latency(tmp_path: Path) -> None:
         target_input="target.pdb",
         arm_id="arm_bench",
         arm_backend="boltz2",
-        checkpoint_id="chk_01",
         output_locator="bench_out.zarr",
     )
 
@@ -476,7 +475,6 @@ def test_tier2_detects_single_bit_flip_in_deep_chunk(tmp_path: Path) -> None:
         target_input="target.pdb",
         arm_id="arm_deep",
         arm_backend="chai1",
-        checkpoint_id="chk_01",
         output_locator=str(store_path),
     )
 

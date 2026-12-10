@@ -180,8 +180,8 @@ def test_8_worker_concurrent_manifest_competition(tmp_path: Path) -> None:
         campaign_id="c_stress_20",
         target_inputs=["t_prot1.pdb", "t_prot2.pdb"],
         arms=[
-            ArmSpec(arm_id="boltz", backend="boltz2", checkpoint_id="chk_b"),
-            ArmSpec(arm_id="chai", backend="chai1", checkpoint_id="chk_c"),
+            ArmSpec(arm_id="boltz", backend="boltz2"),
+            ArmSpec(arm_id="chai", backend="chai1"),
         ],
         grid=ParamGrid(axes={"val": [1.0, 2.0, 3.0, 4.0, 5.0]}),
         output_dir=str(output_dir),
@@ -480,8 +480,8 @@ def test_preemption_crash_recovery_stress(tmp_path: Path) -> None:
         campaign_id="c_crash_recovery",
         target_inputs=["target1.pdb"],
         arms=[
-            ArmSpec(arm_id="arm_a", backend="boltz2", checkpoint_id="chk_a"),
-            ArmSpec(arm_id="arm_b", backend="chai1", checkpoint_id="chk_b"),
+            ArmSpec(arm_id="arm_a", backend="boltz2"),
+            ArmSpec(arm_id="arm_b", backend="chai1"),
         ],
         grid=ParamGrid(axes={"val": [10, 20, 30]}),
         output_dir=str(output_dir),

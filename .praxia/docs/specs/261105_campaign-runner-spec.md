@@ -7,11 +7,12 @@ date: '261105'
 salvaged_by: 261119_branch-triage
 ---
 
-> **Post-ship notes (261119).** This is the 261105 design as written. The shipped code differs in these places:
-> - Canonical hashing lives in `src/xtrax/campaign/manifest.py` (`canonical_json_bytes`, line 75, which normalizes `-0.0`), not `src/xtrax/run/zarr_integrity.py`.
+> **Post-ship notes (261119 & #3986).** This is the 261105 design as originally written, updated for Debt #3986 model-agnostic cleanup:
+> - Canonical hashing lives in `src/xtrax/campaign/manifest.py` (`canonical_json_bytes`, which normalizes `-0.0`), not `src/xtrax/run/zarr_integrity.py`.
 > - `CampaignSpec` also has `parameters: dict[str, Any]` (`src/xtrax/campaign/spec.py`).
 > - Callables are rejected by `_check_no_callables` in `src/xtrax/campaign/spec.py` via `plan_campaign`; there is no `spec_partition.py`.
 > - Leases and done markers carry a fencing token (`fence` / `lease_fence`) since #3312: see `261108_campaign-lease-fencing-token.md`.
+> - Under Debt #3986, `ArmSpec` and `ManifestRow` are model-agnostic (no `checkpoint_id`, `fixed_policy`, or `state_weight_profile`), `ManifestRow` carries optional unverified `client_input_hash` and `seed_scope_key`, `canonical_row_input_payload` / `compute_unit_input_hash` hash generic row inputs without filtering `CAMPAIGN_OWNED_KEYS`, and `marker.py` exposes only the `DoneMarkerAdapter` protocol (client adapters live in client repos).
 > - The wheel `packages` entry is at `pyproject.toml:319`, and this file lives at `.praxia/docs/specs/`, not `docs/spec/`.
 # Formal Engineering Specification: `xtrax.campaign`
 ## Distributed Campaign Runner & Execution Engine
@@ -108,7 +109,7 @@ The design and operational guarantees of `xtrax.campaign` rest upon explicit arc
 | **A-06** | A completed unit's integrity can be reliably verified without reading multi-gigabyte array chunks during fast resume. | `xtrax.run.zarr_integrity:DIGEST_ALGO_VERSION`; `aminx` schema `campaign_done_marker_v3`. | Reading gigabytes of chunks on resume causes host OOM and exceeds 5 ms latency target; bit flips in stored chunks go undetected. | Critical (host OOM or silent data corruption). | Two-tier resume: Tier-1 Fast Resume (< 5 ms) validates `.done.json` input hash & Zarr metadata; Tier-2 Deep Verification (`--verify-chunks`) streams chunk digests with bounded buffer. |
 | **A-07** | Stale locks can be safely stolen after expiration via atomic compare-and-swap (`os.replace`) protected against clock drift. | `aminx.host.campaign:581-606`. | Worker suspended by OS revives after lease stolen; heterogeneous cluster node clock drift causes premature lease theft. | High (stale worker clobbers valid output of new worker). | `CLOCK_DRIFT_GRACE_PERIOD_S = 300` with dual expiration check (`lease_expires_at_unix_s` + `st_mtime`), heartbeat CAS expiry guard, and singleton commit token (`<output_path>.commit`). |
 | **A-08** | Adaptive campaigns can be expressed as a discrete sequence of immutable generational manifest slices ($\mathcal{M}_k \to \mathcal{M}_{k+1}$). | Ax `GenerationStrategy`; evosax generational stepping; Nextflow channel barriers. | Single straggler unit in generation $k$ hangs, blocking the transition to generation $k+1$ indefinitely. | High (pipeline deadlocks, wasting cluster allocation). | Configurable completion threshold ($\theta \in [0.9, 1.0]$) in `AdaptiveCampaignController` with cluster task cancellation (`scancel`), telemetry, and generation sealing. |
-| **A-09** | `src/xtrax/campaign/` must have zero runtime dependencies on `bathos`. | Modular separation of concerns; Hatchling wheel distribution. | Embedding bathos imports in `xtrax.campaign` forces bathos dependencies onto generic JAX users. | Medium (package dependency bloat and circular import hazards). | Zero imports of `bathos` in `src/xtrax/`; adapters defined directly in `src/xtrax/campaign/marker.py` (`AminxDoneMarkerAdapter`, `AlynxrFragmentAdapter`, `DoneMarkerAdapter`). |
+| **A-09** | `src/xtrax/campaign/` must have zero runtime dependencies on `bathos`. | Modular separation of concerns; Hatchling wheel distribution. | Embedding bathos imports in `xtrax.campaign` forces bathos dependencies onto generic JAX users. | Medium (package dependency bloat and circular import hazards). | Zero imports of `bathos` in `src/xtrax/`; generic `DoneMarkerAdapter` protocol defined in `src/xtrax/campaign/marker.py`, with client-specific adapters implemented in consumer repositories. |
 | **A-10** | Existing `xtrax sweep` invocations can be transparently adapted to `xtrax.campaign` without breaking user scripts. | `src/xtrax/cli/sweep_verb.py`. | Legacy CLI arguments rejected; automated CI pipelines fail upon upgrading xtrax. | Medium (user workflow disruption). | Deprecation adapter shim maps `[sweep.axes]` to single-arm `CampaignSpec` and executes via `LocalSequentialExecutor`. |
 
 ---
@@ -135,9 +136,6 @@ class ArmSpec:
     """Specification for a distinct predictor/sampling arm."""
     arm_id: str
     backend: str
-    checkpoint_id: str
-    fixed_policy: str = "none"
-    state_weight_profile: str = "equal"
     parameters: dict[str, Any] = field(default_factory=dict)
     resource_overrides: dict[str, Any] = field(default_factory=dict)
 
@@ -172,7 +170,7 @@ class ResourceRequirements:
 class ManifestRow:
     """An individual, content-addressed compute unit."""
     manifest_row_hash: str          # 64-character lowercase hex SHA-256 (global unit identity)
-    input_hash: str                 # 64-character lowercase hex SHA-256 (aminx parameter parity hash)
+    input_hash: str                 # 64-character lowercase hex SHA-256 (canonical row input hash)
     campaign_id: str
     job_id: str
     chunk_id: int
@@ -181,13 +179,12 @@ class ManifestRow:
     target_input: str
     arm_id: str
     arm_backend: str
-    checkpoint_id: str
-    fixed_policy: str
-    state_weight_profile: str
     seed: int
     parameters: dict[str, Any]
     output_locator: str
     resource_requirements: ResourceRequirements
+    client_input_hash: str | None = None
+    seed_scope_key: str | None = None
 
 @dataclass(frozen=True, slots=True)
 class ManifestMetadata:
@@ -227,9 +224,6 @@ class CampaignManifest:
       "target_input": "inputs/targets/glp1r_active.pdb",
       "arm_id": "boltz2_standard",
       "arm_backend": "boltz2",
-      "checkpoint_id": "boltz2_rec_v1",
-      "fixed_policy": "none",
-      "state_weight_profile": "equal",
       "seed": 42,
       "parameters": {
         "temperature": 0.2,
@@ -360,8 +354,8 @@ def normalize_json_value(value: Any) -> Any:
     return value
 ```
 
-### 4.2 Unit Identity Hashing & aminx Hash Separation
-The specification formally establishes two distinct, complementary hashes to satisfy both global unit uniqueness and bit-for-bit aminx golden vector parity:
+### 4.2 Unit Identity Hashing (`manifest_row_hash` and `input_hash`)
+The specification formally establishes two distinct, complementary hashes for global unit uniqueness and canonical row input identity:
 
 1. **Global Unit Identity (`manifest_row_hash`)**:
    Uniquely identifies the scheduled work unit across campaigns, targets, and backends. This hash names the unit output store (`<manifest_row_hash>.zarr`):
@@ -370,11 +364,11 @@ The specification formally establishes two distinct, complementary hashes to sat
 
    Where $\mathcal{P}_{\text{row\_norm}}$ includes all structural execution fields:
    - `campaign_id`, `job_id`, `chunk_id`, `sample_start`, `sample_count`
-   - `target_input`, `arm_id`, `arm_backend`, `checkpoint_id`, `fixed_policy`, `state_weight_profile`
+   - `target_input`, `arm_id`, `arm_backend`
    - `seed`, and `parameters` (sorted dict of domain hyperparameters)
 
-2. **Domain Parameter Hash (`input_hash`)**:
-   Reproduces `aminx.host.campaign.compute_unit_input_hash` bit-for-bit over domain hyperparameters nested under `"params"`, excluding campaign-owned runtime fields (detailed in Section 10.1). Stored in `ManifestRow.input_hash` and `CampaignDoneMarker.input_hash`.
+2. **Canonical Row Input Hash (`input_hash`)**:
+   Computed via `compute_unit_input_hash` over `canonical_row_input_payload` (canonicalized `parameters` alongside `campaign_id`, `job_id`, `chunk_id`, `sample_start`, `sample_count`, `target_input`, `arm_id`, `arm_backend`, and `seed`, without implicit key stripping). Stored in `ManifestRow.input_hash` and `CampaignDoneMarker.input_hash`. Client-specific input digests may optionally be attached via `ManifestRow.client_input_hash`.
 
 ```python
 def compute_manifest_row_hash(normalized_row_payload: dict[str, Any]) -> str:
@@ -926,11 +920,11 @@ Every acceptance criterion follows the Given-When-Then structure and is bounded 
 - **Positive Control**: Two successive calls on identical specs produce byte-for-byte identical manifest files.
 - **Negative Control**: Injecting a lambda into `spec.parameters` causes `plan()` to immediately fail with `SpecPartitionError`.
 
-### AC-02: aminx Manifest Slice Parity
-- **Given** a canonical parameter dictionary from `aminx.host.campaign`,
-- **When** evaluated under `xtrax.campaign.manifest.build_manifest_row`,
-- **Then** the generated `input_hash` is bit-for-bit identical to `aminx.host.campaign.compute_unit_input_hash`, while `manifest_row_hash` uniquely identifies the execution unit.
-- **Positive Control**: Golden vector regression test passes with zero hash divergence.
+### AC-02: Canonical Row Input Hashing & Perturbation Sensitivity
+- **Given** a canonical parameter dictionary and row identity fields,
+- **When** evaluated under `xtrax.campaign.manifest.build_manifest_row` and `compute_unit_input_hash`,
+- **Then** the generated `input_hash` is deterministic across `-0.0`/`0.0`, NFC Unicode normalization, and dict key ordering, while `manifest_row_hash` uniquely identifies the execution unit.
+- **Positive Control**: Canonical hash regression tests pass deterministically across equivalent JSON representations.
 - **Negative Control**: Modifying a single float parameter from `0.1` to `0.1000001` flips the resulting `input_hash`.
 
 ### AC-03: Distributed Lock Contention & Exclusion
@@ -1005,115 +999,50 @@ Every acceptance criterion follows the Given-When-Then structure and is bounded 
 
 ---
 
-## 10. aminx Manifest Slice Parity Verification Plan
+## 10. Canonical Row Input Hashing Verification Plan
 
-The acceptance criteria demand bit-for-bit parity with `aminx.host.campaign` on manifest row hashing.
+The acceptance criteria require deterministic, model-agnostic canonical hashing over row parameters and identity fields.
 
-### 10.1 Parity Algorithm Specification
-The `input_hash` in `xtrax.campaign` precisely reproduces `compute_unit_input_hash` from `aminx/src/aminx/host/campaign.py:902-938`. This ensures full backward compatibility with historical aminx campaign runs and external catalog stores:
+### 10.1 Canonical Input Hash Specification
+`input_hash` in `xtrax.campaign` is computed over `canonical_row_input_payload(...)` with zero implicit key stripping in `parameters`:
 
 ```python
-# Keys owned by the campaign runner that must be mapped to normalized names:
-CAMPAIGN_OWNED_KEYS = frozenset({
-    "grid_mode",
-    "samples_chunk_size",
-    "job_id",
-    "chunk_id",
-    "sample_start",
-    "sample_count",
-    "output_path",
-    "output_zarr_path",
-    "output_h5_path",
-})
-
-def aminx_compatible_row_payload(
-    spec_dict: dict[str, Any],
-    campaign_id: str,
-    job_id: str,
-    chunk_id: int,
-    sample_start: int,
-    sample_count: int,
-    checkpoint_id: str,
-    fixed_policy: str,
-    state_weight_profile: str,
-    seed: int,
+def canonical_row_input_payload(
+    parameters: dict[str, Any],
+    *,
+    campaign_id: str = "",
+    job_id: str = "",
+    chunk_id: int = 0,
+    sample_start: int = 0,
+    sample_count: int = 0,
+    target_input: str = "",
+    arm_id: str = "",
+    arm_backend: str = "",
+    seed: int = 0,
 ) -> dict[str, Any]:
-    """Construct normalized dictionary matching aminx compute_unit_input_hash exactly."""
-    clean_params = {
-        k: normalize_json_value(v)
-        for k, v in spec_dict.items()
-        if k not in CAMPAIGN_OWNED_KEYS
-    }
-    
-    payload = {
+    """Construct normalized canonical row input payload for content hashing."""
+    return {
         "campaign_id": campaign_id,
         "job_id": job_id,
         "chunk_id": chunk_id,
         "sample_start": sample_start,
         "sample_count": sample_count,
-        "checkpoint_id": checkpoint_id,
-        "fixed_policy": fixed_policy,
-        "state_weight_profile": state_weight_profile,
+        "target_input": target_input,
+        "arm_id": arm_id,
+        "arm_backend": arm_backend,
         "seed": seed,
-        "params": clean_params,
+        "parameters": normalize_json_value(parameters),
     }
-    return payload
 
-def compute_unit_input_hash(spec_dict: dict[str, Any], **kwargs: Any) -> str:
-    """Compute 64-char lowercase hex SHA-256 for aminx parameter parity."""
-    payload = aminx_compatible_row_payload(spec_dict, **kwargs)
+def compute_unit_input_hash(parameters: dict[str, Any], **kwargs: Any) -> str:
+    """Compute 64-char lowercase hex SHA-256 over the canonical row input payload."""
+    payload = canonical_row_input_payload(parameters, **kwargs)
     payload_bytes = canonical_json_bytes(payload)
     return hashlib.sha256(payload_bytes).hexdigest()
 ```
 
-### 10.2 Parity Test Suite Fixture (`tests/campaign/test_aminx_parity.py`)
-```python
-import hashlib
-import json
-import pytest
-from xtrax.campaign.manifest import build_manifest_row, compute_unit_input_hash
-from xtrax.run.zarr_integrity import canonical_json_bytes
-
-# Golden test vectors pre-computed from production aminx runs
-GOLDEN_VECTORS = [
-    {
-        "inputs": {
-            "campaign_id": "c_synth_01",
-            "job_id": "job_000",
-            "chunk_id": 0,
-            "sample_start": 0,
-            "sample_count": 100,
-            "checkpoint_id": "ligandmpnn_v_32_020_25",
-            "fixed_policy": "none",
-            "state_weight_profile": "equal",
-            "seed": 42,
-            "parameters": {"temperature": 0.1, "use_ligand": True}
-        },
-        "expected_input_hash": "2f6c9d1a8e3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d"
-    }
-]
-
-def test_aminx_manifest_slice_parity():
-    for vec in GOLDEN_VECTORS:
-        row = build_manifest_row(**vec["inputs"])
-        # Assert input_hash exactly reproduces aminx compute_unit_input_hash
-        assert row.input_hash == vec["expected_input_hash"]
-        
-        # Verify canonical serialization equivalence
-        computed = compute_unit_input_hash(
-            spec_dict=vec["inputs"]["parameters"],
-            campaign_id=vec["inputs"]["campaign_id"],
-            job_id=vec["inputs"]["job_id"],
-            chunk_id=vec["inputs"]["chunk_id"],
-            sample_start=vec["inputs"]["sample_start"],
-            sample_count=vec["inputs"]["sample_count"],
-            checkpoint_id=vec["inputs"]["checkpoint_id"],
-            fixed_policy=vec["inputs"]["fixed_policy"],
-            state_weight_profile=vec["inputs"]["state_weight_profile"],
-            seed=vec["inputs"]["seed"],
-        )
-        assert computed == vec["expected_input_hash"]
-```
+### 10.2 Canonical Hash Test Suite (`tests/campaign/test_canonical_hash.py`)
+`tests/campaign/test_canonical_hash.py` verifies `-0.0` vs `0.0` normalization, NFC Unicode normalization, dict key order invariance, numpy scalar/array normalization, sensitivity to all row identity fields and `parameters` keys (with no implicit stripping), and optional unverified `client_input_hash` / `seed_scope_key` metadata on `ManifestRow`.
 
 ---
 
@@ -1153,7 +1082,7 @@ def run_sweep(args: SweepArgs) -> None:
     spec = CampaignSpec(
         campaign_id=f"sweep_{uuid.uuid4().hex[:8]}",
         target_inputs=[args.config_path],
-        arms=[ArmSpec(arm_id="sweep_arm", backend="default", checkpoint_id="none")],
+        arms=[ArmSpec(arm_id="sweep_arm", backend="default")],
         grid=ParamGrid(axes=axes),
         output_dir=".xtrax/sweeps",
     )
@@ -1198,7 +1127,7 @@ def run_sweep(args: SweepArgs) -> None:
 - **Replacement**:
   - `alynxr.fold_campaign_plan` emits `CampaignSpec` mapping prediction arms to `ArmSpec`.
   - Replaces custom SLURM array generator with `xtrax.campaign.executors.SlurmArrayExecutor`.
-  - Adapts `fold_stats` Parquet store to register completed units via `AlynxrFragmentAdapter` in `src/xtrax/campaign/marker.py`.
+  - Adapts `fold_stats` Parquet store to register completed units via a client `DoneMarkerAdapter` implementation.
 
 #### 3. `adaptyv` Migration Blueprint
 - **Replacement**:
@@ -1222,8 +1151,8 @@ spec = CampaignSpec(
     campaign_id="glp1r_screen",
     target_inputs=["inputs/glp1r.pdb"],
     arms=[
-        ArmSpec(arm_id="boltz", backend="boltz2", checkpoint_id="v1"),
-        ArmSpec(arm_id="chai", backend="chai1", checkpoint_id="v1"),
+        ArmSpec(arm_id="boltz", backend="boltz2", parameters={"checkpoint": "v1"}),
+        ArmSpec(arm_id="chai", backend="chai1", parameters={"checkpoint": "v1"}),
     ],
     grid=ParamGrid(axes={"temperature": [0.1, 0.2, 0.5]}),
     output_dir="outputs/glp1r_screen",
@@ -1267,10 +1196,10 @@ Execute the exact same manifest across different compute backends:
 ## 13. Verification Method & Acceptance Signoff
 
 To independently verify this specification:
-1. **Schema & Adapter Validation**: Verify all field names and adapter interfaces directly against `src/xtrax/campaign/marker.py` (`DoneMarkerAdapter`, `AminxDoneMarkerAdapter`, `AlynxrFragmentAdapter`), confirming schema strings `"campaign_manifest_v1"`, `"campaign_lock_v1"`, and `"campaign_done_marker_v3"` with zero references to non-existent phantom files.
+1. **Schema & Adapter Validation**: Verify all field names and adapter interfaces directly against `src/xtrax/campaign/marker.py` (`DoneMarkerAdapter`), confirming schema strings `"campaign_manifest_v1"`, `"campaign_lock_v1"`, and `"campaign_done_marker_v3"` with zero references to non-existent phantom files.
 2. **NFS Locking Verification**: Validate `O_CREAT | O_EXCL` atomicity, directory `fsync` error suppression, and singleton `<output>.commit` mutual exclusion against `src/xtrax/campaign/lease.py`.
 3. **Packaging Integrity**: Confirm that `src/xtrax/campaign/` is strictly within `packages = ["src/xtrax"]` in `pyproject.toml:282-286`.
-4. **Parity Gate**: Run `tests/campaign/test_aminx_parity.py` comparing `xtrax.campaign` against canonical test vectors for `input_hash`.
+4. **Canonical Hash Gate**: Run `tests/campaign/test_canonical_hash.py` and `tests/campaign/test_manifest.py` verifying canonical `input_hash` and `manifest_row_hash` determinism.
 
 ---
 *Specification reviewed, amended, and approved by P4 Review Panel (Adjudicator: `teamwork_reviewer_p4_adjudicator`, Defender: `teamwork_worker_p4_defender`, Editor: `teamwork_worker_p4_editor`). Status: APPROVED & CONVERGED.*

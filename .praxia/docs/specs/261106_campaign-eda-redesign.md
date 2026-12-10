@@ -186,7 +186,7 @@ Campaign EDA reads the campaign plan directly from `CampaignManifest` (`src/xtra
 |                                      ManifestRow                                       |
 +----------------------------------------------------------------------------------------+
 | manifest_row_hash: str (64-hex SHA-256 canonical identity)                             |
-| input_hash: str        (64-hex SHA-256 aminx parameter parity hash)                   |
+| input_hash: str        (64-hex SHA-256 canonical row input hash)                  |
 | campaign_id: str                                                                       |
 | job_id: str                                                                            |
 | chunk_id: int                                                                          |
@@ -195,13 +195,12 @@ Campaign EDA reads the campaign plan directly from `CampaignManifest` (`src/xtra
 | target_input: str                                                                      |
 | arm_id: str                                                                            |
 | arm_backend: str                                                                       |
-| checkpoint_id: str                                                                     |
-| fixed_policy: str                                                                      |
-| state_weight_profile: str                                                              |
 | seed: int                                                                              |
 | parameters: dict[str, Any]                                                             |
 | output_locator: str                                                                    |
 | resource_requirements: ResourceRequirements                                           |
+| client_input_hash: str | None                                                          |
+| seed_scope_key: str | None                                                             |
 +----------------------------------------------------------------------------------------+
 ```
 
@@ -209,8 +208,8 @@ Campaign EDA reads the campaign plan directly from `CampaignManifest` (`src/xtra
 Every execution unit is identified by two 64-character lowercase hexadecimal SHA-256 digests:
 1. `manifest_row_hash`: The global content-addressed identity of the unit, computed over the canonical JSON serialization of the normalized row payload:
    $$\text{manifest\_row\_hash} = \text{SHA256}\left( \text{canonical\_json\_bytes}(\mathcal{P}_{\text{row}}) \right)$$
-   where $\mathcal{P}_{\text{row}}$ contains `campaign_id`, `job_id`, `chunk_id`, `sample_start`, `sample_count`, `target_input`, `arm_id`, `arm_backend`, `checkpoint_id`, `fixed_policy`, `state_weight_profile`, `seed`, and `parameters`.
-2. `input_hash`: Computed for backwards compatibility with `aminx` parameter hashing, omitting campaign-owned bookkeeping keys (`job_id`, `chunk_id`, `output_path`, etc.).
+   where $\mathcal{P}_{\text{row}}$ contains `campaign_id`, `job_id`, `chunk_id`, `sample_start`, `sample_count`, `target_input`, `arm_id`, `arm_backend`, `seed`, and `parameters`.
+2. `input_hash`: Computed deterministically over `canonical_row_input_payload` (`campaign_id`, `job_id`, `chunk_id`, `sample_start`, `sample_count`, `target_input`, `arm_id`, `arm_backend`, `seed`, and normalized `parameters`). Optional client-side hashes may be recorded in `ManifestRow.client_input_hash`.
 3. **Canonical Normalization Rules (RFC 8259)**:
    - Floating-point normalization: Python `float` and NumPy floating values equal to `-0.0` are normalized strictly to `0.0`.
    - Non-finite value sanitization (RFC 8259 compliance): RFC 8259 strictly forbids `NaN`, `Infinity`, and `-Infinity` literals. In `xtrax.eda.campaign.export`, a recursive sanitization pass converts all `np.nan` and `math.isnan(v)` values to Python `None` (which serializes to standard JSON `null`), and converts `math.isinf(v)` to `None` with a diagnostic flag. Serializers execute strictly with `json.dumps(obj, allow_nan=False)` to guarantee syntax validity across all downstream JavaScript and standard JSON parsers.
@@ -223,8 +222,8 @@ A central requirement of Campaign EDA is distinguishing independent experimental
 
 1. **Row Knobs (Grid Axes & Facets)**:
    Experimental conditions planned at the manifest level:
-   - Primary arm identifiers: `arm_id`, `arm_backend`, `checkpoint_id`.
-   - Structural policies: `fixed_policy`, `state_weight_profile`.
+   - Primary arm identifiers: `arm_id`, `arm_backend`.
+   - Arm/model parameters: stored in `ArmSpec.parameters` / `ManifestRow.parameters`.
    - Target configuration: `target_input` (PDB path or identifier).
    - User sweep parameters: Any parameter declared in `grid.axes` of `CampaignSpec` (e.g. `noise_level`, `step_count`, `model_variant`).
 2. **Sink Knobs (In-Store Dimensions)**:
