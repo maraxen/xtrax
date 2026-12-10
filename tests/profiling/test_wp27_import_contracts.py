@@ -1,7 +1,6 @@
 """WP27 import-linter contracts, duplicate-claims check, and cisternal-core delegation."""
 
 import ast
-import importlib.util
 import os
 import shutil
 import subprocess
@@ -197,14 +196,11 @@ def test_claims_type_checking_points_to_cisternal_core() -> None:
 def test_cross_repo_delegates_to_cisternal_core_when_importable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    if importlib.util.find_spec("cisternal_core") is None:
-        pytest.skip("cisternal_core not installed in offline CI environment")
-
     import dataclasses
     from types import SimpleNamespace
 
-    import cisternal_core.probe.claims as cc_claims  # ty: ignore[unresolved-import]
-    import cisternal_core.probe.record as cc_record  # ty: ignore[unresolved-import]
+    import cisternal_core.probe.claims as cc_claims
+    import cisternal_core.probe.record as cc_record
     import jax
 
     import xtrax.profiling.bench as x_bench
@@ -331,15 +327,19 @@ def test_no_dynamic_bathos_imports_in_xtrax_core_and_liveness_nc(tmp_path: Path)
 
 
 def test_record_ring3_closeout_marker_excludes_permanent_jax_helpers() -> None:
-    """# REMOVE AT RING 3 CLOSEOUT must scope ONLY the offline pre-PyPI fallback."""
+    """Ring 3 closeout fallbacks are retired while permanent JAX helpers remain."""
+    claims_path = ROOT / "src" / "xtrax" / "profiling" / "claims.py"
     record_path = ROOT / "src" / "xtrax" / "profiling" / "record.py"
+    claims_text = claims_path.read_text(encoding="utf-8")
     text = record_path.read_text(encoding="utf-8")
-    begin_marker = "# --- BEGIN REMOVE AT RING 3 CLOSEOUT"
-    end_marker = "# --- END REMOVE AT RING 3 CLOSEOUT"
-    assert begin_marker in text
-    assert end_marker in text
-    before, rest = text.split(begin_marker, 1)
-    fallback_block, after = rest.split(end_marker, 1)
+
+    for marker in (
+        "REMOVE AT RING 3 CLOSEOUT",
+        "# --- BEGIN REMOVE AT RING 3 CLOSEOUT",
+        "# --- END REMOVE AT RING 3 CLOSEOUT",
+    ):
+        assert marker not in claims_text
+        assert marker not in text
 
     for permanent_helper in (
         "def _capture_x64_enabled(",
@@ -347,18 +347,17 @@ def test_record_ring3_closeout_marker_excludes_permanent_jax_helpers() -> None:
         "def _capture_jaxlib_version(",
         "def _capture_device_kind(",
     ):
-        assert permanent_helper in before
-        assert permanent_helper not in fallback_block
+        assert permanent_helper in text
 
-    for fallback_item in (
+    for retired_fallback in (
         "def _capture_timestamp(",
         "def _capture_xla_flags(",
         "def _normalize_device_kind(",
         "class ProbeRecord:",
         "def _decode_fields(",
     ):
-        assert fallback_item in fallback_block
+        assert retired_fallback not in text
 
-    assert "class ProbeRecord(_cc_record.ProbeRecord):" in after
-    assert "capture_device_kind = _capture_device_kind" in after
-    assert "capture_jax_version = _capture_jax_version" in after
+    assert "class ProbeRecord(_BaseProbeRecord):" in text
+    assert "capture_device_kind = _capture_device_kind" in text
+    assert "capture_jax_version = _capture_jax_version" in text

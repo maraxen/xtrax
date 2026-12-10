@@ -1,0 +1,1 @@
+- Retired offline `# REMOVE AT RING 3 CLOSEOUT` fallbacks in `xtrax.profiling.claims` and `xtrax.profiling.record`, declared `cisternal-core>=0.1.0` in `[project.dependencies]`, and removed the pre-PyPI `ty` suppression override (`#7143`).

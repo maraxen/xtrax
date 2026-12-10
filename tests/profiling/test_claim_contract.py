@@ -668,9 +668,63 @@ def test_non_jax_cc_record_subclass_guard_when_cisternal_core_present(tmp_path: 
     fake_pkg.mkdir(parents=True)
     (tmp_path / "cisternal_core" / "__init__.py").write_text("", encoding="utf-8")
     (fake_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (fake_pkg / "claims.py").write_text(
+        """import enum
+
+CONTRACT_VERSION = "3.0"
+PROBE_CONTRACT_VERSION = CONTRACT_VERSION
+probe_contract_version = CONTRACT_VERSION
+SCALE_EXTRAPOLATION_LIMIT = 10.0
+_UNANIMITY_FIELDS = ("x64_enabled", "xla_flags", "device_kind", "platform", "git_sha")
+
+
+class ClaimValidityError(ValueError):
+    pass
+
+
+class ClaimClass(enum.Enum):
+    STRUCTURAL = "structural"
+    DISPATCH_COUNT = "dispatch_count"
+    TERM_RANKING = "term_ranking"
+    END_TO_END = "end_to_end"
+
+
+REQUIRED_METRICS = {
+    ClaimClass.STRUCTURAL: frozenset(),
+    ClaimClass.DISPATCH_COUNT: frozenset({"total_step_seconds"}),
+    ClaimClass.TERM_RANKING: frozenset({"total_step_seconds"}),
+    ClaimClass.END_TO_END: frozenset({"total_step_seconds"}),
+}
+
+
+def _reject_unverifiable_git_sha(*args, **kwargs):
+    return None
+
+
+def _reject_diagnostic_end_to_end(*args, **kwargs):
+    return None
+
+
+def permitted_claims(*args, **kwargs):
+    return set()
+
+
+def select_sources(*args, **kwargs):
+    return []
+
+
+def paired_configs(*args, **kwargs):
+    return []
+
+
+def assert_claim_supported(*args, **kwargs):
+    return None
+""",
+        encoding="utf-8",
+    )
     (fake_pkg / "record.py").write_text(
         """import dataclasses
-from xtrax.profiling.claims import ClaimValidityError
+from cisternal_core.probe.claims import ClaimValidityError
 
 def _capture_timestamp():
     return "2026-12-09T00:00:00+00:00"
