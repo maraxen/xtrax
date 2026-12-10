@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import signal
 import time
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,9 @@ from xtrax.campaign.executors import (
 from xtrax.campaign.executors.local import (
     UnitInterruptedError,
     UnitTimeoutError,
+    _install_timeout,
     _resolve_output_path,
+    _restore_timeout,
 )
 from xtrax.campaign.manifest import (
     CampaignManifest,
@@ -181,3 +184,30 @@ def test_local_process_pool_max_failures_stops_queued_units_on_timeout(
         assert not store_path.with_name(f"{store_path.name}.done.json").exists()
         assert not list(store_path.parent.glob(f"{store_path.name}.partial.*"))
         assert not list(store_path.parent.glob(f"{store_path.name}.attempt-*"))
+
+
+def test_install_timeout_zero_or_negative_is_noop_and_restore_preserves_handler() -> None:
+    """timeout_seconds <= 0 is inactive; active timer restore resets ITIMER_REAL and handler."""
+    assert _install_timeout(0, "job_zero") is None
+    assert _install_timeout(-5, "job_neg") is None
+    _restore_timeout(None)
+
+    def _custom_handler(signum: int, frame: Any) -> None:
+        return None
+
+    original_handler = signal.getsignal(signal.SIGALRM)
+    signal.signal(signal.SIGALRM, _custom_handler)
+    try:
+        state = _install_timeout(60, "job_active")
+        assert state is not None
+        assert signal.getsignal(signal.SIGALRM) is not _custom_handler
+        remaining, _ = signal.getitimer(signal.ITIMER_REAL)
+        assert remaining > 0.0
+
+        _restore_timeout(state)
+        assert signal.getsignal(signal.SIGALRM) is _custom_handler
+        assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0.0)
+        restored = signal.SIG_DFL if original_handler is None else original_handler
+        signal.signal(signal.SIGALRM, restored)
