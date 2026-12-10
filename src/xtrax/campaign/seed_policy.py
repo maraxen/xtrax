@@ -1,7 +1,5 @@
 """Pure-host per-axis seed policy resolution, prior-manifest ledger, and C3 match audit."""
 
-from __future__ import annotations
-
 import hashlib
 import itertools
 import json
@@ -68,7 +66,7 @@ class SeedLedgerEntry:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> SeedLedgerEntry:
+    def from_dict(cls, data: Mapping[str, Any]) -> "SeedLedgerEntry":
         """Deserialize a ledger entry from a dictionary."""
         random_seed = data["random_seed"]
         attempt = data["attempt"]
