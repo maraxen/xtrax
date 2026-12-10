@@ -533,6 +533,10 @@ def plan_campaign(
     else:
         combinations = [{}]
 
+    seed_policy_active = bool(spec.grid.seed_policy) or spec.replicates > 1
+    if seed_policy_active:
+        from xtrax.campaign.seed_policy import resolve_unit_seed
+
     rows: list[ManifestRow] = []
     seen_row_hashes: dict[str, str] = {}
 
@@ -560,37 +564,67 @@ def plan_campaign(
                 num_chunks = max(
                     1, (spec.samples_per_target + spec.chunk_size - 1) // spec.chunk_size
                 )
-                for chunk_id in range(num_chunks):
-                    sample_start = chunk_id * spec.chunk_size
-                    sample_count = min(spec.chunk_size, spec.samples_per_target - sample_start)
-                    if sample_count <= 0:
-                        continue
+                for replicate in range(spec.replicates):
+                    if spec.replicates > 1:
+                        row_params: dict[str, Any] = {**merged_params, "replicate": replicate}
+                    else:
+                        row_params = merged_params
 
-                    job_id = f"{target_stem}_arm_{arm.arm_id}_p{params_digest}_chunk_{chunk_id:03d}"
-
-                    row = build_manifest_row(
-                        campaign_id=spec.campaign_id,
-                        job_id=job_id,
-                        chunk_id=chunk_id,
-                        sample_start=sample_start,
-                        sample_count=sample_count,
-                        target_input=target_input,
-                        arm_id=arm.arm_id,
-                        arm_backend=arm.backend,
-                        seed=spec.seed,
-                        parameters=merged_params,
-                        output_locator=None,
-                        resource_requirements=res_req,
-                    )
-                    if row.manifest_row_hash in seen_row_hashes:
-                        prev_job_id = seen_row_hashes[row.manifest_row_hash]
-                        msg = (
-                            f"Duplicate manifest_row_hash {row.manifest_row_hash!r} "
-                            f"for job_id={row.job_id!r} and job_id={prev_job_id!r}"
+                    if seed_policy_active:
+                        resolution = resolve_unit_seed(
+                            spec,
+                            target_input=target_input,
+                            arm_id=arm.arm_id,
+                            grid_point=combo,
+                            replicate=replicate,
                         )
-                        raise ValueError(msg)
-                    seen_row_hashes[row.manifest_row_hash] = row.job_id
-                    rows.append(row)
+                        row_seed = resolution.random_seed
+                        row_seed_scope_key: str | None = resolution.seed_scope_key
+                    else:
+                        row_seed = spec.seed
+                        row_seed_scope_key = None
+
+                    for chunk_id in range(num_chunks):
+                        sample_start = chunk_id * spec.chunk_size
+                        sample_count = min(spec.chunk_size, spec.samples_per_target - sample_start)
+                        if sample_count <= 0:
+                            continue
+
+                        if spec.replicates > 1:
+                            job_id = (
+                                f"{target_stem}_arm_{arm.arm_id}_p{params_digest}"
+                                f"_rep_{replicate:03d}_chunk_{chunk_id:03d}"
+                            )
+                        else:
+                            job_id = (
+                                f"{target_stem}_arm_{arm.arm_id}_p{params_digest}"
+                                f"_chunk_{chunk_id:03d}"
+                            )
+
+                        row = build_manifest_row(
+                            campaign_id=spec.campaign_id,
+                            job_id=job_id,
+                            chunk_id=chunk_id,
+                            sample_start=sample_start,
+                            sample_count=sample_count,
+                            target_input=target_input,
+                            arm_id=arm.arm_id,
+                            arm_backend=arm.backend,
+                            seed=row_seed,
+                            parameters=row_params,
+                            output_locator=None,
+                            resource_requirements=res_req,
+                            seed_scope_key=row_seed_scope_key,
+                        )
+                        if row.manifest_row_hash in seen_row_hashes:
+                            prev_job_id = seen_row_hashes[row.manifest_row_hash]
+                            msg = (
+                                f"Duplicate manifest_row_hash {row.manifest_row_hash!r} "
+                                f"for job_id={row.job_id!r} and job_id={prev_job_id!r}"
+                            )
+                            raise ValueError(msg)
+                        seen_row_hashes[row.manifest_row_hash] = row.job_id
+                        rows.append(row)
 
     if created_at_utc is not None:
         timestamp = created_at_utc
