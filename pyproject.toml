@@ -4,7 +4,7 @@ dynamic = [ "version",]
 description = "High-performance composable JAX library"
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = [ "jax>=0.10.2,<0.12", "jaxlib>=0.10.2,<0.12", "jaxtyping>=0.3.3", "numpy>=2.1",]
+dependencies = [ "jax>=0.10.2,<0.12", "jaxlib>=0.10.2,<0.12", "jaxtyping>=0.3.3", "numpy>=2.1", "cisternal-core>=0.1.0",]
 license = "Apache-2.0"
 keywords = [ "jax", "pytree", "training", "distributed",]
 classifiers = [ "Development Status :: 4 - Beta", "Programming Language :: Python :: 3.13", "Intended Audience :: Science/Research", "License :: OSI Approved :: Apache Software License", "Typing :: Typed",]
@@ -359,15 +359,6 @@ python-version = "3.13"
 
 [tool.ty.src]
 include = ["src/**/*.py"]
-
-[[tool.ty.overrides]]
-include = ["src/xtrax/profiling/claims.py"]
-
-[tool.ty.overrides.rules]
-# `from cisternal_core.probe.record import ProbeRecord` carries `# ty: ignore[unresolved-import]`
-# for offline environments where cisternal-core is absent; when cisternal-core is on the search
-# path that suppression becomes unused.
-unused-ignore-comment = "ignore"
 
 [project.entry-points."xtrax.eda.panels"]
 
