@@ -109,9 +109,6 @@ class ArmSpec:
 
     arm_id: str
     backend: str
-    checkpoint_id: str
-    fixed_policy: str = "none"
-    state_weight_profile: str = "equal"
     parameters: dict[str, Any] = field(default_factory=dict)
     resource_overrides: dict[str, Any] = field(default_factory=dict)
 
@@ -120,8 +117,6 @@ class ArmSpec:
             raise ValueError("arm_id must be a non-empty string")
         if not self.backend:
             raise ValueError("backend must be a non-empty string")
-        if not self.checkpoint_id:
-            raise ValueError("checkpoint_id must be a non-empty string")
         _check_no_callables(self.parameters, path=f"ArmSpec({self.arm_id}).parameters")
         _check_no_callables(
             self.resource_overrides, path=f"ArmSpec({self.arm_id}).resource_overrides"
@@ -131,9 +126,6 @@ class ArmSpec:
         return {
             "arm_id": self.arm_id,
             "backend": self.backend,
-            "checkpoint_id": self.checkpoint_id,
-            "fixed_policy": self.fixed_policy,
-            "state_weight_profile": self.state_weight_profile,
             "parameters": dict(self.parameters),
             "resource_overrides": dict(self.resource_overrides),
         }
@@ -143,9 +135,6 @@ class ArmSpec:
         return cls(
             arm_id=str(data["arm_id"]),
             backend=str(data["backend"]),
-            checkpoint_id=str(data["checkpoint_id"]),
-            fixed_policy=str(data.get("fixed_policy", "none")),
-            state_weight_profile=str(data.get("state_weight_profile", "equal")),
             parameters=dict(data.get("parameters", {})),
             resource_overrides=dict(data.get("resource_overrides", {})),
         )
@@ -264,9 +253,6 @@ class CampaignSpec:
             lines.append("[[arms]]")
             lines.append(f"arm_id = {_format_toml_value(arm.arm_id)}")
             lines.append(f"backend = {_format_toml_value(arm.backend)}")
-            lines.append(f"checkpoint_id = {_format_toml_value(arm.checkpoint_id)}")
-            lines.append(f"fixed_policy = {_format_toml_value(arm.fixed_policy)}")
-            lines.append(f"state_weight_profile = {_format_toml_value(arm.state_weight_profile)}")
             if arm.parameters:
                 lines.append(f"parameters = {_format_toml_value(arm.parameters)}")
             if arm.resource_overrides:

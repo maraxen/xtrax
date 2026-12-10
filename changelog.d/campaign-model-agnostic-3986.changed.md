@@ -1,0 +1,3 @@
+- Made `ArmSpec` and `ManifestRow` model-agnostic by removing `checkpoint_id`, `fixed_policy`, and `state_weight_profile` (moving domain-specific config into `parameters`), replacing `CAMPAIGN_OWNED_KEYS` and `aminx_compatible_row_payload` with `canonical_row_input_payload`, and adding optional unverified `client_input_hash` and `seed_scope_key` metadata fields to `ManifestRow`.
+- Removed domain-specific `AminxDoneMarkerAdapter` and `AlynxrFragmentAdapter` from `xtrax.campaign.marker` (keeping the `DoneMarkerAdapter` protocol).
+- Enforced per-unit `timeout_seconds` on `LocalProcessPoolExecutor` units.

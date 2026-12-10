@@ -34,15 +34,14 @@ from xtrax.campaign.lease import (
     fsync_directory,
 )
 from xtrax.campaign.manifest import (
-    CAMPAIGN_OWNED_KEYS,
     CampaignManifest,
     ManifestIntegrityError,
     ManifestMetadata,
     ManifestRow,
     ResourceRequirements,
-    aminx_compatible_row_payload,
     build_manifest_row,
     canonical_json_bytes,
+    canonical_row_input_payload,
     compute_manifest_row_hash,
     compute_unit_input_hash,
     normalize_json_value,
@@ -51,8 +50,6 @@ from xtrax.campaign.manifest import (
 )
 from xtrax.campaign.marker import (
     CAMPAIGN_DONE_MARKER_SCHEMA_VERSION,
-    AlynxrFragmentAdapter,
-    AminxDoneMarkerAdapter,
     CampaignDoneMarker,
     CampaignMarkerError,
     ContentDigestMismatchError,
@@ -78,10 +75,7 @@ from xtrax.campaign.spec import (
 
 __all__ = [
     "CAMPAIGN_DONE_MARKER_SCHEMA_VERSION",
-    "CAMPAIGN_OWNED_KEYS",
     "CLOCK_DRIFT_GRACE_PERIOD_S",
-    "AlynxrFragmentAdapter",
-    "AminxDoneMarkerAdapter",
     "ArmSpec",
     "CampaignDoneMarker",
     "CampaignExecutor",
@@ -118,9 +112,9 @@ __all__ = [
     "StoreMissingError",
     "UnitValidationResult",
     "WalltimeBudgetError",
-    "aminx_compatible_row_payload",
     "build_manifest_row",
     "canonical_json_bytes",
+    "canonical_row_input_payload",
     "compute_content_digest",
     "compute_manifest_row_hash",
     "compute_unit_input_hash",

@@ -181,7 +181,7 @@ def run_sweep(args: SweepArgs) -> None:
     spec = CampaignSpec(
         campaign_id=sweep_id,
         target_inputs=[args.config_path],
-        arms=[ArmSpec(arm_id="sweep_arm", backend="default", checkpoint_id="none")],
+        arms=[ArmSpec(arm_id="sweep_arm", backend="default")],
         grid=ParamGrid(axes=flat_axes if flat_axes else {}),
         samples_per_target=1,
         chunk_size=1,

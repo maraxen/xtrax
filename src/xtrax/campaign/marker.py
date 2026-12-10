@@ -224,54 +224,6 @@ class DoneMarkerAdapter(Protocol):
         ...
 
 
-class AminxDoneMarkerAdapter:
-    """Adapter translating aminx campaign v3 done markers to/from CampaignDoneMarker."""
-
-    def to_done_marker(self, record: dict[str, Any]) -> CampaignDoneMarker:
-        return CampaignDoneMarker.from_dict(record)
-
-    def from_done_marker(self, marker: CampaignDoneMarker) -> dict[str, Any]:
-        return marker.to_dict()
-
-
-class AlynxrFragmentAdapter:
-    """Adapter translating alynxr fold_stats / fold campaign records to/from CampaignDoneMarker."""
-
-    def to_done_marker(self, record: dict[str, Any]) -> CampaignDoneMarker:
-        prod_info = ProducerInfo(
-            version=str(record.get("producer_version", "alynxr@unknown")),
-            git_sha=str(record.get("producer_git_sha", "unknown")),
-            hostname=str(record.get("producer_hostname", socket.getfqdn())),
-        )
-        return CampaignDoneMarker(
-            schema_version=CAMPAIGN_DONE_MARKER_SCHEMA_VERSION,
-            manifest_row_hash=str(record.get("manifest_row_hash", "")),
-            input_hash=str(record.get("input_hash", "")),
-            producer=prod_info,
-            output_locator=str(record.get("output_locator", record.get("output_path", ""))),
-            content_digest_sha256=str(
-                record.get("content_digest_sha256", record.get("digest", ""))
-            ),
-            completed_at_utc=str(record.get("completed_at_utc", "")),
-            completed_at_unix_s=float(record.get("completed_at_unix_s", 0.0)),
-            duration_s=float(record.get("duration_s", 0.0)),
-        )
-
-    def from_done_marker(self, marker: CampaignDoneMarker) -> dict[str, Any]:
-        return {
-            "prediction_id": Path(marker.output_locator).stem,
-            "manifest_row_hash": marker.manifest_row_hash,
-            "input_hash": marker.input_hash,
-            "output_locator": marker.output_locator,
-            "content_digest_sha256": marker.content_digest_sha256,
-            "completed_at_utc": marker.completed_at_utc,
-            "completed_at_unix_s": marker.completed_at_unix_s,
-            "duration_s": marker.duration_s,
-            "producer_version": marker.producer.version,
-            "producer_hostname": marker.producer.hostname,
-        }
-
-
 @dataclass(frozen=True, slots=True)
 class UnitValidationResult:
     """Structured report returned by validate_unit_done."""
