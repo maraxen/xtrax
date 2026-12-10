@@ -28,98 +28,50 @@ __provenance__ = {
     ),
 }
 
-from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from cisternal_core.probe.claims import (
-        _UNANIMITY_FIELDS as _UNANIMITY_FIELDS,
-    )
-    from cisternal_core.probe.claims import (
-        CONTRACT_VERSION as CONTRACT_VERSION,
-    )
-    from cisternal_core.probe.claims import (
-        PROBE_CONTRACT_VERSION as PROBE_CONTRACT_VERSION,
-    )
-    from cisternal_core.probe.claims import (
-        REQUIRED_METRICS as REQUIRED_METRICS,
-    )
-    from cisternal_core.probe.claims import (
-        SCALE_EXTRAPOLATION_LIMIT as SCALE_EXTRAPOLATION_LIMIT,
-    )
-    from cisternal_core.probe.claims import (
-        ClaimClass as ClaimClass,
-    )
-    from cisternal_core.probe.claims import (
-        ClaimValidityError as ClaimValidityError,
-    )
-    from cisternal_core.probe.claims import (
-        permitted_claims as permitted_claims,
-    )
-    from cisternal_core.probe.claims import (
-        probe_contract_version as probe_contract_version,
-    )
-    from cisternal_core.probe.record import ProbeRecord as ProbeRecord
+from cisternal_core.probe.claims import (
+    _UNANIMITY_FIELDS as _UNANIMITY_FIELDS,
+)
+from cisternal_core.probe.claims import (
+    CONTRACT_VERSION as CONTRACT_VERSION,
+)
+from cisternal_core.probe.claims import (
+    PROBE_CONTRACT_VERSION as PROBE_CONTRACT_VERSION,
+)
+from cisternal_core.probe.claims import (
+    REQUIRED_METRICS as REQUIRED_METRICS,
+)
+from cisternal_core.probe.claims import (
+    SCALE_EXTRAPOLATION_LIMIT as SCALE_EXTRAPOLATION_LIMIT,
+)
+from cisternal_core.probe.claims import (
+    ClaimClass as ClaimClass,
+)
+from cisternal_core.probe.claims import (
+    ClaimValidityError as ClaimValidityError,
+)
+from cisternal_core.probe.claims import (
+    _reject_diagnostic_end_to_end as _reject_diagnostic_end_to_end,
+)
+from cisternal_core.probe.claims import (
+    _reject_unverifiable_git_sha as _reject_unverifiable_git_sha,
+)
+from cisternal_core.probe.claims import (
+    assert_claim_supported as assert_claim_supported,
+)
+from cisternal_core.probe.claims import (
+    paired_configs as paired_configs,
+)
+from cisternal_core.probe.claims import (
+    permitted_claims as permitted_claims,
+)
+from cisternal_core.probe.claims import (
+    probe_contract_version as probe_contract_version,
+)
+from cisternal_core.probe.claims import (
+    select_sources as select_sources,
+)
 
-    def _reject_unverifiable_git_sha(sources: Sequence[ProbeRecord], claim: ClaimClass) -> None: ...
-    def _reject_diagnostic_end_to_end(sources: Sequence[ProbeRecord]) -> None: ...
-    def select_sources[RecordT: ProbeRecord](
-        records: Sequence[RecordT], claim: ClaimClass
-    ) -> list[RecordT]: ...
-    def paired_configs[RecordT: ProbeRecord](
-        records: Sequence[RecordT],
-        claim: ClaimClass,
-        *,
-        axis: str,
-        hold_fixed: Sequence[str] = (),
-    ) -> list[tuple[RecordT, RecordT]]: ...
-    def assert_claim_supported(
-        records: Sequence[ProbeRecord],
-        claim: ClaimClass,
-        *,
-        target_n_atoms: int | None = None,
-        allow_no_target: bool = False,
-    ) -> None: ...
-else:
-    from cisternal_core.probe.claims import (
-        _UNANIMITY_FIELDS as _UNANIMITY_FIELDS,
-    )
-    from cisternal_core.probe.claims import (
-        CONTRACT_VERSION as CONTRACT_VERSION,
-    )
-    from cisternal_core.probe.claims import (
-        PROBE_CONTRACT_VERSION as PROBE_CONTRACT_VERSION,
-    )
-    from cisternal_core.probe.claims import (
-        REQUIRED_METRICS as REQUIRED_METRICS,
-    )
-    from cisternal_core.probe.claims import (
-        SCALE_EXTRAPOLATION_LIMIT as SCALE_EXTRAPOLATION_LIMIT,
-    )
-    from cisternal_core.probe.claims import (
-        ClaimClass as ClaimClass,
-    )
-    from cisternal_core.probe.claims import (
-        ClaimValidityError as ClaimValidityError,
-    )
-    from cisternal_core.probe.claims import (
-        _reject_diagnostic_end_to_end as _reject_diagnostic_end_to_end,
-    )
-    from cisternal_core.probe.claims import (
-        _reject_unverifiable_git_sha as _reject_unverifiable_git_sha,
-    )
-    from cisternal_core.probe.claims import (
-        assert_claim_supported as assert_claim_supported,
-    )
-    from cisternal_core.probe.claims import (
-        paired_configs as paired_configs,
-    )
-    from cisternal_core.probe.claims import (
-        permitted_claims as permitted_claims,
-    )
-    from cisternal_core.probe.claims import (
-        probe_contract_version as probe_contract_version,
-    )
-    from cisternal_core.probe.claims import (
-        select_sources as select_sources,
-    )
+if TYPE_CHECKING:
+    from cisternal_core.probe.record import ProbeRecord as ProbeRecord

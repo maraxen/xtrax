@@ -23,6 +23,8 @@ import argparse
 import sys
 from pathlib import Path
 
+from cisternal_core.probe.record import ProbeRecord as _BaseProbeRecord
+
 from xtrax.profiling.claims import (
     CONTRACT_VERSION,
     ClaimClass,
@@ -117,9 +119,9 @@ def _row_sort_key(row: dict[str, str]) -> tuple[int, float, str]:
     return (0, -float(raw), row["scope"])
 
 
-def _rows_from_sources(sources: list[ProbeRecord]) -> list[dict[str, str]]:
-    attributed: list[tuple[ProbeRecord, str, float, int, str]] = []
-    absent: list[tuple[ProbeRecord, str, str]] = []
+def _rows_from_sources(sources: list[_BaseProbeRecord]) -> list[dict[str, str]]:
+    attributed: list[tuple[_BaseProbeRecord, str, float, int, str]] = []
+    absent: list[tuple[_BaseProbeRecord, str, str]] = []
     for rec in sources:
         methods = rec.attribution_method or {}
         scopes = rec.scopes or {}
@@ -176,7 +178,7 @@ def _markdown_table(rows: list[dict[str, str]]) -> str:
 
 def render_report(paths: list[Path] | None = None, *, root: Path | None = None) -> str:
     """Assert TERM_RANKING is supported, then render the bottleneck table."""
-    records = discover_records(paths, root=root)
+    records: list[_BaseProbeRecord] = list(discover_records(paths, root=root))
     assert_claim_supported(records, ClaimClass.TERM_RANKING)
     sources = select_sources(records, ClaimClass.TERM_RANKING)
     rows = _rows_from_sources(sources)
