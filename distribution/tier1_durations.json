@@ -37,6 +37,7 @@
   "tests/campaign/test_review_r2_local_marker.py": 0.2,
   "tests/campaign/test_review_r2_spec.py": 0.01,
   "tests/campaign/test_second_client_demistify.py": 2.5,
+  "tests/campaign/test_seed_policy.py": 0.4,
   "tests/campaign/test_slurm_cli_3318.py": 1.99,
   "tests/campaign/test_slurm_executor.py": 0.16,
   "tests/campaign/test_spec.py": 0.02,

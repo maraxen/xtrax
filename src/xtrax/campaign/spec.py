@@ -9,7 +9,11 @@ import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+SeedAxisPolicy = Literal["shared", "per_arm"]
+VALID_SEED_AXIS_POLICIES: frozenset[str] = frozenset({"shared", "per_arm"})
+_RESERVED_SEED_POLICY_KEYS: frozenset[str] = frozenset({"*", "arm"})
 
 
 class SpecPartitionError(ValueError):
@@ -78,6 +82,7 @@ class ParamGrid:
     """Multi-dimensional parameter sweep grid."""
 
     axes: dict[str, list[Any]] = field(default_factory=dict)
+    seed_policy: dict[str, SeedAxisPolicy] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         from xtrax.campaign.manifest import canonical_json_bytes, normalize_json_value
@@ -94,13 +99,50 @@ class ParamGrid:
                     raise ValueError(msg)
                 seen.add(key)
 
+        if not isinstance(self.seed_policy, dict):
+            msg = f"ParamGrid.seed_policy must be a dict, got {type(self.seed_policy).__name__}"
+            raise ValueError(msg)
+        for axis, policy in self.seed_policy.items():
+            if not isinstance(axis, str) or not axis:
+                msg = f"ParamGrid.seed_policy keys must be non-empty strings, got {axis!r}"
+                raise ValueError(msg)
+            if not isinstance(policy, str) or policy not in VALID_SEED_AXIS_POLICIES:
+                msg = (
+                    f"ParamGrid.seed_policy[{axis!r}] must be one of "
+                    f"{sorted(VALID_SEED_AXIS_POLICIES)}, got {policy!r}"
+                )
+                raise ValueError(msg)
+            if axis not in self.axes and axis not in _RESERVED_SEED_POLICY_KEYS:
+                msg = (
+                    f"ParamGrid.seed_policy key {axis!r} must match an axis in ParamGrid.axes "
+                    f"or a reserved key in {sorted(_RESERVED_SEED_POLICY_KEYS)}"
+                )
+                raise ValueError(msg)
+
     def to_dict(self) -> dict[str, Any]:
-        return {"axes": {str(k): list(v) for k, v in self.axes.items()}}
+        d: dict[str, Any] = {"axes": {str(k): list(v) for k, v in self.axes.items()}}
+        if self.seed_policy:
+            d["seed_policy"] = {str(k): v for k, v in self.seed_policy.items()}
+        return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ParamGrid":
-        axes = data.get("axes", data)
-        return cls(axes={str(k): list(v) for k, v in axes.items()})
+        if "axes" in data or "seed_policy" in data:
+            axes_raw = data.get("axes", {})
+            seed_policy_raw = data.get("seed_policy", {})
+        else:
+            axes_raw = data
+            seed_policy_raw = {}
+        if not isinstance(axes_raw, dict):
+            msg = f"ParamGrid.axes must be a dict, got {type(axes_raw).__name__}"
+            raise ValueError(msg)
+        if not isinstance(seed_policy_raw, dict):
+            msg = f"ParamGrid.seed_policy must be a dict, got {type(seed_policy_raw).__name__}"
+            raise ValueError(msg)
+        return cls(
+            axes={str(k): list(v) for k, v in axes_raw.items()},
+            seed_policy=dict(seed_policy_raw),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +196,11 @@ class CampaignSpec:
     output_dir: str = "outputs"
     metadata: dict[str, Any] = field(default_factory=dict)
     parameters: dict[str, Any] = field(default_factory=dict)
+    replicates: int = 1
+    stage: str = "main"
+    attempt: int = 1
+    contrast_id: str = ""
+    canonical_json_version: str = "v1"
 
     def __post_init__(self) -> None:
         if not self.campaign_id:
@@ -166,6 +213,22 @@ class CampaignSpec:
             raise ValueError(f"chunk_size must be >= 1, got {self.chunk_size}")
         if self.samples_per_target < 1:
             raise ValueError(f"samples_per_target must be >= 1, got {self.samples_per_target}")
+        if (
+            isinstance(self.replicates, bool)
+            or not isinstance(self.replicates, int)
+            or self.replicates < 1
+        ):
+            raise ValueError(f"replicates must be an int >= 1, got {self.replicates!r}")
+        if not isinstance(self.stage, str) or not self.stage:
+            raise ValueError(f"stage must be a non-empty string, got {self.stage!r}")
+        if isinstance(self.attempt, bool) or not isinstance(self.attempt, int) or self.attempt < 1:
+            raise ValueError(f"attempt must be an int >= 1, got {self.attempt!r}")
+        if not isinstance(self.contrast_id, str):
+            raise ValueError(f"contrast_id must be a str, got {self.contrast_id!r}")
+        if self.canonical_json_version not in {"v1"}:
+            raise ValueError(
+                f"canonical_json_version must be 'v1', got {self.canonical_json_version!r}"
+            )
 
         seen_targets: set[str] = set()
         for target in self.target_inputs:
@@ -196,6 +259,11 @@ class CampaignSpec:
             "output_dir": self.output_dir,
             "metadata": dict(self.metadata),
             "parameters": dict(self.parameters),
+            "replicates": self.replicates,
+            "stage": self.stage,
+            "attempt": self.attempt,
+            "contrast_id": self.contrast_id,
+            "canonical_json_version": self.canonical_json_version,
         }
 
     @classmethod
@@ -210,6 +278,24 @@ class CampaignSpec:
         else:
             grid = ParamGrid()
 
+        replicates_raw = data.get("replicates", 1)
+        if isinstance(replicates_raw, bool) or not isinstance(replicates_raw, int):
+            raise ValueError(f"replicates must be an int >= 1, got {replicates_raw!r}")
+        attempt_raw = data.get("attempt", 1)
+        if isinstance(attempt_raw, bool) or not isinstance(attempt_raw, int):
+            raise ValueError(f"attempt must be an int >= 1, got {attempt_raw!r}")
+        stage_raw = data.get("stage", "main")
+        if not isinstance(stage_raw, str):
+            raise ValueError(f"stage must be a non-empty string, got {stage_raw!r}")
+        contrast_id_raw = data.get("contrast_id", "")
+        if not isinstance(contrast_id_raw, str):
+            raise ValueError(f"contrast_id must be a str, got {contrast_id_raw!r}")
+        canonical_json_version_raw = data.get("canonical_json_version", "v1")
+        if not isinstance(canonical_json_version_raw, str):
+            raise ValueError(
+                f"canonical_json_version must be 'v1', got {canonical_json_version_raw!r}"
+            )
+
         return cls(
             campaign_id=str(data["campaign_id"]),
             target_inputs=[str(t) for t in data.get("target_inputs", [])],
@@ -221,6 +307,11 @@ class CampaignSpec:
             output_dir=str(data.get("output_dir", "outputs")),
             metadata=dict(data.get("metadata", {})),
             parameters=dict(data.get("parameters", {})),
+            replicates=replicates_raw,
+            stage=stage_raw,
+            attempt=attempt_raw,
+            contrast_id=contrast_id_raw,
+            canonical_json_version=canonical_json_version_raw,
         )
 
     def to_toml(self, path: str | Path | None = None) -> str:
@@ -232,6 +323,11 @@ class CampaignSpec:
             f"chunk_size = {self.chunk_size}",
             f"seed = {self.seed}",
             f"output_dir = {_format_toml_value(self.output_dir)}",
+            f"replicates = {self.replicates}",
+            f"stage = {_format_toml_value(self.stage)}",
+            f"attempt = {self.attempt}",
+            f"contrast_id = {_format_toml_value(self.contrast_id)}",
+            f"canonical_json_version = {_format_toml_value(self.canonical_json_version)}",
         ]
         if self.parameters:
             lines.append(f"parameters = {_format_toml_value(self.parameters)}")
@@ -246,6 +342,12 @@ class CampaignSpec:
             lines.append("")
             lines.append("[grid.axes]")
             for k, v in sorted(self.grid.axes.items()):
+                lines.append(f"{_format_toml_key(k)} = {_format_toml_value(v)}")
+
+        if self.grid.seed_policy:
+            lines.append("")
+            lines.append("[grid.seed_policy]")
+            for k, v in sorted(self.grid.seed_policy.items()):
                 lines.append(f"{_format_toml_key(k)} = {_format_toml_value(v)}")
 
         for arm in self.arms:
