@@ -93,7 +93,7 @@ from xtrax.eda.campaign.stats import (  # noqa: E402
     looped_cluster_ratio_bootstrap,
     vectorized_cluster_ratio_bootstrap,
 )
-from xtrax.pack import pack_unit  # noqa: E402
+from xtrax.pack import PACK_TELEMETRY_SCHEMA, pack_unit  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
 logger = logging.getLogger("campaign_eda_benchmark")
@@ -473,7 +473,7 @@ def run_control_7_pack_telemetry_seam() -> tuple[bool, dict[str, Any]]:
     """Verification Control 7: Pack telemetry producer and consumer seam (debt #3300).
 
     Criteria:
-    1. Producer: pack_unit emits record["pack_telemetry"] with schema xtrax.pack_telemetry/1,
+    1. Producer: pack_unit emits record["pack_telemetry"] with schema PACK_TELEMETRY_SCHEMA,
        pack_wall_ms > 0, raw_bytes >= compressed_bytes > 0, compression_ratio > 0,
        member_count >= 1, and valid backend.
     2. Consumer: Campaign EDA extracts pack telemetry, aggregates whole-campaign statistics,
@@ -504,7 +504,7 @@ def run_control_7_pack_telemetry_seam() -> tuple[bool, dict[str, Any]]:
         pack_telem = record.get("pack_telemetry", {})
 
         producer_valid = (
-            pack_telem.get("schema") == "xtrax.pack_telemetry/1"
+            pack_telem.get("schema") == PACK_TELEMETRY_SCHEMA
             and float(pack_telem.get("pack_wall_ms", 0.0)) > 0.0
             and int(pack_telem.get("raw_bytes", 0))
             >= int(pack_telem.get("compressed_bytes", 0))

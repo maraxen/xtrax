@@ -5,10 +5,11 @@ carries the same fields as a ``zarr_commit`` ``CommitRecord``. Its ``content_dig
 over the uncompressed members, so a unit has the same identity whether it is loose or packed.
 Packing adds a ``storage`` field outside ``record_digest``, so an index row stays valid.
 
-The logic lives in :mod:`xtrax.pack._node`, which is stdlib-only and Python 3.9 compatible so a
-cluster script can embed it (:func:`node_source`) where xtrax is not installed. The format is
-alynxr's ``alynxr.unit_pack/1`` (one zstd frame per USTAR member, plus a frame index), and a pack
-written by either implementation reads through the other.
+The stdlib-only, Python 3.9+ core lives in :mod:`cisternal_core.pack` and is re-exported here
+and via :mod:`xtrax.pack._node`, so a cluster script can embed it (:func:`node_source`) where
+neither xtrax nor cisternal-core is installed. The format is ``alynxr.unit_pack/1`` (one zstd
+frame per USTAR member, plus a frame index), and packs written by alynxr, earlier xtrax, and
+cisternal-core read interchangeably.
 
 Example:
     >>> from xtrax import pack  # doctest: +SKIP
@@ -17,14 +18,16 @@ Example:
     >>> pack.read_unit_member(unit, "fold/scores.json")  # doctest: +SKIP
 """
 
-from pathlib import Path
-
-from xtrax.pack._node import (
+from cisternal_core.pack import (
+    INDEX_SCHEMA,
     PACK_FILE,
     PACK_FORMAT,
     PACK_INDEX,
+    PACK_LOCK,
     PACK_TELEMETRY_SCHEMA,
+    PACKER,
     RECORD_SCHEMA,
+    STORAGE_SCHEMA,
     UNIT_RECORD,
     CodecUnavailable,
     LockUnavailable,
@@ -45,8 +48,15 @@ from xtrax.pack._node import (
     register_telemetry_hook,
     storage_files,
     unit_content_digest,
+    verify_pack_blob,
+    verify_unit_metadata,
+    verify_unit_pack,
     write_unit_record,
 )
+from cisternal_core.pack import (
+    node_source as _cc_node_source,
+)
+
 from xtrax.pack.lifecycle import (
     ArmFinalizeReport,
     ArmUnitOutcome,
@@ -70,16 +80,20 @@ __all__ = [
     "ArmFinalizeReport",
     "ArmUnitOutcome",
     "CodecUnavailable",
+    "INDEX_SCHEMA",
     "LockUnavailable",
     "MemberByteRange",
+    "PACKER",
     "PACK_FILE",
     "PACK_FORMAT",
     "PACK_INDEX",
+    "PACK_LOCK",
     "PACK_TELEMETRY_SCHEMA",
     "PackCostReport",
     "PackOnCompletionPolicy",
     "RECORD_SCHEMA",
     "RebuildableMemberPolicy",
+    "STORAGE_SCHEMA",
     "UNIT_RECORD",
     "UnitPackRefused",
     "UnitReader",
@@ -109,10 +123,13 @@ __all__ = [
     "select_pack_members",
     "storage_files",
     "unit_content_digest",
+    "verify_pack_blob",
+    "verify_unit_metadata",
+    "verify_unit_pack",
     "write_unit_record",
 ]
 
 
 def node_source() -> str:
     """Source text of the stdlib-only core, for embedding in a rendered cluster script."""
-    return Path(__file__).with_name("_node.py").read_text(encoding="utf-8")
+    return _cc_node_source()
