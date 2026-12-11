@@ -1,0 +1,3 @@
+- `xtrax --version` / `-V` now print the installed package version without importing `tyro`, and non-`plugin` CLI verbs fail cleanly with an `[cli]` extra hint instead of a raw `ModuleNotFoundError` traceback when `tyro` is absent.
+- Removed the unsupported `python-version` input from `astral-sh/setup-uv@v3` across GitHub Actions workflows so `.python-version` controls Python selection without `Unexpected input(s) 'python-version'` warnings.
+- Anchored `test_file_lock_12s_lease_held_10s_renews_and_commits` wall time to `time.monotonic()` with a bounded hold/poll margin to eliminate host `CLOCK_REALTIME` jump flakes.

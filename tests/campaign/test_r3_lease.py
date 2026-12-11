@@ -28,8 +28,16 @@ def _make_marker(output_path: Path, row_hash: str) -> CampaignDoneMarker:
     )
 
 
-def test_file_lock_12s_lease_held_10s_renews_and_commits(tmp_path: Path) -> None:
+def test_file_lock_12s_lease_held_10s_renews_and_commits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A FileLock with lease_seconds=12 and default heartbeat_interval held ~10s keeps its lease."""
+    # Anchor wall time to monotonic time so host CLOCK_REALTIME jumps do not
+    # trip FileLock's wall-clock expiry guard mid-test (#4043).
+    base_wall = time.time()
+    base_mono = time.monotonic()
+    monkeypatch.setattr(time, "time", lambda: base_wall + (time.monotonic() - base_mono))
+
     output_path = tmp_path / "unit_r3_12s.zarr"
     lock_path = output_path.with_name(f"{output_path.name}.lock")
     owner_token = "worker_r3:pid100"
@@ -46,33 +54,45 @@ def test_file_lock_12s_lease_held_10s_renews_and_commits(tmp_path: Path) -> None
     assert lock.acquired_at_unix_s is not None
     initial_expires_at = lock.acquired_at_unix_s + 12
 
-    time.sleep(10.0)
+    start = time.monotonic()
+    min_hold_until = start + 10.0
+    deadline = start + 14.0
+    try:
+        while time.monotonic() < deadline:
+            if lock.heartbeat.abort_event.is_set():
+                break
+            if time.monotonic() >= min_hold_until and lock.heartbeat.heartbeat_count >= 2:
+                break
+            time.sleep(0.1)
 
-    assert not lock.heartbeat.abort_event.is_set()
-    assert lock.heartbeat.heartbeat_count >= 2
-    assert lock_path.exists()
-    lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
-    assert lock_data["owner_token"] == owner_token
-    assert lock_data["heartbeat_count"] >= 2
-    assert lock_data["lease_expires_at_unix_s"] > initial_expires_at
+        assert not lock.heartbeat.abort_event.is_set()
+        assert lock.heartbeat.heartbeat_count >= 2
+        assert lock_path.exists()
+        lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        assert lock_data["owner_token"] == owner_token
+        assert lock_data["heartbeat_count"] >= 2
+        assert lock_data["lease_expires_at_unix_s"] > initial_expires_at
 
-    attempt_uuid = uuid.uuid4().hex[:8]
-    partial_path = tmp_path / f"unit_r3_12s.zarr.partial.{attempt_uuid}"
-    partial_path.mkdir()
-    (partial_path / ".zgroup").write_text('{"zarr_format": 2}', encoding="utf-8")
-    marker = _make_marker(output_path, row_hash)
+        attempt_uuid = uuid.uuid4().hex[:8]
+        partial_path = tmp_path / f"unit_r3_12s.zarr.partial.{attempt_uuid}"
+        partial_path.mkdir()
+        (partial_path / ".zgroup").write_text('{"zarr_format": 2}', encoding="utf-8")
+        marker = _make_marker(output_path, row_hash)
 
-    result = lock.commit_output(
-        partial_path=partial_path,
-        output_path=output_path,
-        done_marker=marker,
-        attempt_uuid=attempt_uuid,
-    )
-    assert result == dataclasses.replace(
-        marker, lease_fence=lock.fence, owner_token=lock.owner_token
-    )
-    assert output_path.exists()
-    assert not lock_path.exists()
+        result = lock.commit_output(
+            partial_path=partial_path,
+            output_path=output_path,
+            done_marker=marker,
+            attempt_uuid=attempt_uuid,
+        )
+        assert result == dataclasses.replace(
+            marker, lease_fence=lock.fence, owner_token=lock.owner_token
+        )
+        assert output_path.exists()
+        assert not lock_path.exists()
+    finally:
+        if lock.is_locked:
+            lock.release()
 
 
 def test_lease_120s_computes_effective_interval_below_guard_window(tmp_path: Path) -> None:
