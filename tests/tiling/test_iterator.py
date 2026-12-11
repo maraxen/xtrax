@@ -126,6 +126,17 @@ class TestSafeMapIterator:
         assert jnp.allclose(got_vmap, ref)
         assert jnp.allclose(got_chunked, ref)
 
+    def test_map_iterator_protocol_accepts_out_axes(self):
+        """MapIterator Protocol types out_axes alongside in_axes."""
+        from xtrax.tiling.iterator import MapIterator
+
+        def run_with_protocol(it: MapIterator) -> jax.Array:
+            arr = jnp.ones((3, 5, 2))
+            return it(lambda x: x, arr, in_axes=1, out_axes=1)
+
+        out = run_with_protocol(ChunkedMapIterator(tile=2))
+        assert out.shape == (3, 5, 2)
+
 
 class TestBucketIterator:
     """Test BucketIterator construction and ValueError."""

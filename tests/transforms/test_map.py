@@ -368,3 +368,60 @@ class TestAxesSupport:
             act,
         )
         assert direct.temp < moved.temp
+
+    def test_pytree_with_none_nodes_on_default_and_custom_axes(self) -> None:
+        xs1 = (jnp.ones((1, 3)), None)
+        out1 = chunked_map(lambda t: t, xs1, batch_size=2)
+        assert out1[0].shape == (1, 3) and out1[1] is None
+
+        xs4 = (jnp.arange(12.0).reshape(3, 4), None)
+        ref = jax.vmap(lambda t: (t[0] * 2.0, None), in_axes=((1, None),), out_axes=(1, None))(xs4)
+        got = chunked_map(
+            lambda t: (t[0] * 2.0, None),
+            xs4,
+            batch_size=2,
+            in_axes=(1, None),
+            out_axes=(1, None),
+        )
+        assert got[1] is None and jnp.allclose(got[0], ref[0])
+
+    def test_out_axes_none_rejects_varying_outputs_like_vmap(self) -> None:
+        with pytest.raises(ValueError, match="out_axes"):
+            chunked_map(
+                lambda x: x * 2, jnp.array([1.0, 2.0, 3.0, 4.0]), batch_size=1, out_axes=None
+            )
+        with pytest.raises(ValueError, match="out_axes"):
+            chunked_map(lambda x: x * 2, jnp.array([1.0]), batch_size=2, out_axes=None)
+        with pytest.raises(ValueError, match="out_axes"):
+            chunked_map(
+                lambda x: (x[:0], x.sum()),
+                jnp.zeros((2, 5)),
+                batch_size=2,
+                in_axes=1,
+                out_axes=(None, 0),
+            )
+
+    @pytest.mark.parametrize("bad_bs", [0, -1])
+    @pytest.mark.parametrize("in_axes", [0, 1])
+    def test_invalid_non_positive_batch_size_raises(self, bad_bs: int, in_axes: int) -> None:
+        with pytest.raises(ValueError, match="positive int"):
+            chunked_map(lambda x: x, jnp.ones((2, 4)), batch_size=bad_bs, in_axes=in_axes)
+
+    @pytest.mark.parametrize("bad_bs", [True, 1.5])
+    def test_invalid_type_batch_size_raises(self, bad_bs) -> None:
+        with pytest.raises((TypeError, Exception)):
+            chunked_map(lambda x: x, jnp.ones((2, 4)), batch_size=bad_bs)
+
+    def test_python_scalar_outputs_and_empty_or_mismatched_fast_path(self) -> None:
+        assert jnp.array_equal(
+            chunked_map(lambda _x: 1.0, jnp.ones((1, 2)), batch_size=2),
+            jnp.array([1.0]),
+        )
+        assert jnp.array_equal(
+            chunked_map(lambda _x: 1.0, jnp.ones((2, 3)), batch_size=2, in_axes=1),
+            jnp.array([1.0, 1.0, 1.0]),
+        )
+        with pytest.raises(ValueError, match="at least one array leaf"):
+            chunked_map(lambda x: x, (), batch_size=2)
+        with pytest.raises(ValueError, match="inconsistent mapped axis sizes"):
+            chunked_map(lambda x: x, (jnp.ones((1, 3)), jnp.ones((5, 3))), batch_size=2)

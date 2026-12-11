@@ -408,9 +408,10 @@ class BatchPlanner:
                 with memory_estimator: budget mode is strict (no silent fallback,
                 no implicit device-limit read) by design.
             solve_batch: When True (requires ``budget``), search ``b`` in
-                ``[1, cardinality - 1]`` for the largest feasible
-                ``ChunkedMap(batch_size=b)`` on each demoted axis instead of
-                requiring the caller to pre-choose ``default_batch_size`` (GH #184).
+                ``[1, upper]`` for the largest feasible ``ChunkedMap(batch_size=b)``
+                on each demoted axis instead of requiring the caller to pre-choose
+                ``default_batch_size`` (GH #184). Assumes ``budget.estimate`` is
+                non-decreasing in ``batch_size``.
             prefer_divisor: When True (requires ``budget``), prefer the largest
                 divisor of ``spec.cardinality`` in ``[ceil(b_max / 2), b_max]``
                 when selecting a solved/derived chunk size, avoiding ragged
@@ -701,7 +702,7 @@ class BatchPlanner:
             idx
             for idx in pending
             if (
-                not specs[idx].heterogeneous and specs[idx].cardinality > 1
+                specs[idx].cardinality > 1
                 if self.solve_batch
                 else _is_demotion_candidate(specs[idx])
             )
@@ -725,7 +726,8 @@ class BatchPlanner:
                 return budget.estimate(_snapshot())
 
             if self.solve_batch:
-                tile, estimate = self._solve_axis_tile(spec, budget, _eval_tile)
+                upper = spec.cardinality if spec.heterogeneous else spec.cardinality - 1
+                tile, estimate = self._solve_axis_tile(spec, budget, _eval_tile, upper=upper)
             else:
                 tile = (
                     _derive_tile_from_budget(spec, budget.bytes, estimate)
@@ -753,9 +755,11 @@ class BatchPlanner:
         spec: AxisSpec,
         budget: MemoryBudget,
         eval_tile: Callable[[int], int],
+        *,
+        upper: int | None = None,
     ) -> tuple[int, int]:
-        """Binary-search the largest feasible chunk size in ``[1, cardinality - 1]``."""
-        limit = spec.cardinality - 1
+        """Binary-search the largest feasible chunk size in ``[1, upper]``."""
+        limit = spec.cardinality - 1 if upper is None else max(1, upper)
         gran = spec.tile_granularity
         if gran <= 1:
             n_cands = limit
@@ -810,7 +814,11 @@ class BatchPlanner:
             if decision is None:
                 continue
             spec = specs[idx]
-            if spec.heterogeneous and isinstance(decision.strategy, ChunkedMap):
+            if (
+                spec.heterogeneous
+                and isinstance(decision.strategy, ChunkedMap)
+                and "(pending final estimate)" in decision.reasoning
+            ):
                 decisions[idx] = AxisDecision(
                     spec=spec,
                     batch_size=decision.batch_size,
@@ -1007,6 +1015,8 @@ class BatchPlanner:
                 if spec.is_unsized
                 else spec.default_batch_size
             )
+            if spec.is_unsized and self.prefer_divisor:
+                tile = _prefer_divisor_tile(spec.cardinality, tile, spec.tile_granularity)
             return AxisDecision(
                 spec=spec,
                 batch_size=tile,
