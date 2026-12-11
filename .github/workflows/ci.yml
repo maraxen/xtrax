@@ -108,8 +108,6 @@ jobs:
           fetch-depth: 0
 
       - uses: astral-sh/setup-uv@v3
-        with:
-          python-version: "3.13"
 
       - name: Install just
         run: uv tool install rust-just
@@ -138,8 +136,6 @@ jobs:
           fetch-depth: 0
 
       - uses: astral-sh/setup-uv@v3
-        with:
-          python-version: "3.13"
 
       - name: Install just
         run: uv tool install rust-just
@@ -203,8 +199,6 @@ jobs:
           fetch-depth: 0
 
       - uses: astral-sh/setup-uv@v3
-        with:
-          python-version: "3.13"
 
       - name: Install dependencies
         run: uv sync --extra dev --extra io --extra plugin --extra pack
@@ -250,8 +244,6 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: astral-sh/setup-uv@v3
-        with:
-          python-version: "3.13"
 
       - name: Install just
         run: uv tool install rust-just
@@ -302,8 +294,6 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: astral-sh/setup-uv@v3
-        with:
-          python-version: "3.13"
 
       - name: Install core + io + cli + training at their floors
         run: |
@@ -356,8 +346,6 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: astral-sh/setup-uv@v3
-        with:
-          python-version: "3.13"
 
       - name: Install the package without the dev extra
         run: |
@@ -400,8 +388,6 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: astral-sh/setup-uv@v3
-        with:
-          python-version: "3.13"
 
       - name: Install the package and a Python 3.9 interpreter
         run: |
@@ -449,8 +435,6 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: astral-sh/setup-uv@v3
-        with:
-          python-version: "3.13"
 
       - name: Install just
         run: uv tool install rust-just
@@ -482,8 +466,6 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: astral-sh/setup-uv@v3
-        with:
-          python-version: "3.13"
 
       # A bare ubuntu-latest runner has no Vulkan ICD, so wgpu finds zero
       # adapters and every SPIR-V validation would silently skip rather than
@@ -548,8 +530,6 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: astral-sh/setup-uv@v3
-        with:
-          python-version: "3.13"
 
       - name: Install the runtime extra alone
         run: uv sync --extra export-runtime
@@ -600,8 +580,6 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: astral-sh/setup-uv@v3
-        with:
-          python-version: "3.13"
 
       - name: Install just
         run: uv tool install rust-just
@@ -622,8 +600,6 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: astral-sh/setup-uv@v3
-        with:
-          python-version: "3.13"
 
       - name: Build wheel (no dev extra)
         run: |

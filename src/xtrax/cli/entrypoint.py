@@ -43,8 +43,25 @@ def main() -> None:
         run_plugin(sys.argv[2:])
         return
 
+    if len(sys.argv) == 2 and sys.argv[1] in ("--version", "-V"):
+        from xtrax import __version__
+
+        print(f"xtrax {__version__}")
+        return
+
     # Lazy tyro import — AC2: keeps this module tyro-free at import time.
-    import tyro
+    try:
+        import tyro
+    except ModuleNotFoundError as exc:
+        if exc.name == "tyro":
+            print(
+                "Error: xtrax CLI verbs require the [cli] extra (missing 'tyro'). "
+                "Install with `pip install 'xtrax[cli]'` or `uv tool install 'xtrax[cli,plugin]'`. "
+                "(Note: `xtrax --version` and `xtrax plugin ...` work without [cli].)",
+                file=sys.stderr,
+            )
+            raise SystemExit(1) from None
+        raise
 
     for args_cls, _ in REGISTRY.values():
         mod = sys.modules[args_cls.__module__]

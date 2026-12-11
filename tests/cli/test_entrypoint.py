@@ -263,3 +263,38 @@ class TestDispatch:
             f"Missing PlanStatsDict keys in dispatch output: {missing}. "
             f"Got keys: {list(parsed.keys())}"
         )
+
+
+class TestMissingTyroAndVersion:
+    """Debt #4041: --version/-V and missing [cli] extra behave cleanly without tyro."""
+
+    @pytest.mark.parametrize("flag", ["--version", "-V"])
+    def test_version_flag_prints_version_without_importing_tyro(
+        self, monkeypatch, capsys, flag: str
+    ) -> None:
+        import xtrax
+        from xtrax.cli.entrypoint import main
+
+        monkeypatch.setitem(sys.modules, "tyro", None)
+        monkeypatch.setattr(sys, "argv", ["xtrax", flag])
+
+        main()
+
+        captured = capsys.readouterr()
+        assert captured.out.strip() == f"xtrax {xtrax.__version__}"
+        assert captured.err == ""
+
+    def test_missing_tyro_gives_clean_cli_error(self, monkeypatch, capsys) -> None:
+        from xtrax.cli.entrypoint import main
+
+        monkeypatch.setitem(sys.modules, "tyro", None)
+        monkeypatch.setattr(sys, "argv", ["xtrax", "plan", "--help"])
+
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+
+        assert exc_info.value.code == 1
+        captured = capsys.readouterr()
+        assert "tyro" in captured.err
+        assert "xtrax[cli]" in captured.err
+        assert "Traceback" not in captured.err
