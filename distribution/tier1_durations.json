@@ -195,6 +195,7 @@
   "tests/pack/test_lifecycle.py": 0.2,
   "tests/pack/test_node_standalone.py": 0.04,
   "tests/pack/test_pack.py": 1.09,
+  "tests/pack/test_wp53_pack_migration.py": 1.97,
   "tests/planning/test_opt_in_sparsity.py": 0.01,
   "tests/port/test_bridge_lint.py": 0.01,
   "tests/profiling/test_bench_records.py": 3.59,
