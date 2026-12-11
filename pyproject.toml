@@ -372,3 +372,9 @@ matplotlib = "xtrax.eda.backends.matplotlib:MatplotlibBackend"
 
 [project.entry-points."bathos.code_key"]
 xtrax = "xtrax.telemetry.ir:code_key_provider"
+
+[project.entry-points."bathos.env_capture"]
+xtrax = "xtrax.telemetry.env_capture:capture_env"
+
+[project.entry-points."bathos.compared_call_env"]
+xtrax = "xtrax.telemetry.env_capture:capture_compared_call_env"
