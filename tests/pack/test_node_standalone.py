@@ -14,8 +14,10 @@ from pathlib import Path
 import pytest
 
 from xtrax import pack
+from xtrax.pack import _node
 
-NODE = Path(pack.__file__).with_name("_node.py")
+# xtrax.pack._node delegates to cisternal_core.pack._node (canonical stdlib-only source).
+NODE = Path(_node.__file__)
 
 
 def _imported_roots(source: str) -> set[str]:
