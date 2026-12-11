@@ -113,7 +113,9 @@ def lowered_memory_analysis(fn: Callable[..., Any], *abstract_args: Any) -> Lowe
             this computation, or reports ``<= 0`` total bytes for non-empty
             inputs. No silent fallback.
     """
-    compiled = jax.jit(fn).lower(*abstract_args).compile()
+    lower_fn = getattr(fn, "lower", None)
+    lowered = lower_fn(*abstract_args) if callable(lower_fn) else jax.jit(fn).lower(*abstract_args)
+    compiled = lowered.compile()
     analysis = compiled.memory_analysis()
     arg_size = getattr(analysis, "argument_size_in_bytes", None)
     out_size = getattr(analysis, "output_size_in_bytes", None)

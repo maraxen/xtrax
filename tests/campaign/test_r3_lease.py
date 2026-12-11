@@ -50,14 +50,14 @@ def test_file_lock_12s_lease_held_10s_renews_and_commits(
         lease_seconds=12,
     )
     assert lock.acquire() is True
-    assert lock.heartbeat is not None
-    assert lock.acquired_at_unix_s is not None
-    initial_expires_at = lock.acquired_at_unix_s + 12
-
-    start = time.monotonic()
-    min_hold_until = start + 10.0
-    deadline = start + 14.0
     try:
+        assert lock.heartbeat is not None
+        assert lock.acquired_at_unix_s is not None
+        initial_expires_at = lock.acquired_at_unix_s + 12
+
+        start = time.monotonic()
+        min_hold_until = start + 10.0
+        deadline = start + 14.0
         while time.monotonic() < deadline:
             if lock.heartbeat.abort_event.is_set():
                 break

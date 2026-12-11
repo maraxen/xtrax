@@ -334,6 +334,14 @@ class TestLoweredMemoryAnalysis:
             with pytest.raises(RuntimeError):
                 lowered_memory_analysis(lambda x: x, jax.ShapeDtypeStruct((4,), jnp.float32))
 
+    def test_preserves_donate_argnums_alias_bytes(self) -> None:
+        donated = jax.jit(lambda x: x + 1.0, donate_argnums=(0,))
+        abstract = jax.ShapeDtypeStruct((1024, 128), jnp.float32)
+        mem = lowered_memory_analysis(donated, abstract)
+        assert mem.argument == 1024 * 128 * 4
+        assert mem.alias == 1024 * 128 * 4
+        assert mem.total == mem.argument + mem.output + mem.temp
+
 
 class TestEstimateMemoryTheoretical:
     """Product-of-extents estimator (domain-free)."""

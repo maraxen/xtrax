@@ -257,3 +257,39 @@ class TestExecuteMapAxisCustomAxes:
             in_axes=1,
         )
         assert seen == [(10 + i, i) for i in range(6)]
+
+    def test_chunked_map_ordered_sink_all_empty_output_fires_callbacks(self) -> None:
+        records: list[int] = []
+        boundary = AxisBoundary(sink=HostRecordSink(records, ordered=True))
+        xs = jnp.arange(4).reshape(1, 4)
+
+        out = execute_map_axis(
+            lambda col: col[0],
+            xs,
+            ChunkedMap(batch_size=2),
+            boundary,
+            in_axes=1,
+        )
+        jax.block_until_ready(out)
+        assert records == [0, 1, 2, 3]
+
+        empty_records: list[int] = []
+
+        class CountingSink:
+            ordered = True
+
+            def __call__(self, x: jax.Array) -> None:
+                def _hit(_v):
+                    empty_records.append(1)
+                    return jnp.int32(0)
+
+                io_callback(_hit, jax.ShapeDtypeStruct((), jnp.int32), x, ordered=True)
+
+        execute_map_axis(
+            lambda col: col[:0],
+            jnp.ones((2, 4)),
+            ChunkedMap(batch_size=2),
+            AxisBoundary(sink=CountingSink()),
+            in_axes=1,
+        )
+        assert len(empty_records) == 4
