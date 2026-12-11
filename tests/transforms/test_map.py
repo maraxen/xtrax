@@ -1,5 +1,6 @@
 import jax
 import jax.numpy as jnp
+import pytest
 
 from xtrax.transforms.map import chunked_map
 
@@ -241,3 +242,129 @@ class TestZeroSizeOutputs:
 
         got = jax.jit(lambda v: chunked_map(empty, v, batch_size=2))(jnp.ones((8, 3)))
         assert got.shape == (8, 0)
+
+
+class TestAxesSupport:
+    """GH #186: in_axes and out_axes support with jax.vmap semantics and no full copy."""
+
+    def test_gh186_repro_in_axes_non_leading_and_broadcast(self) -> None:
+        n, c = 12, 3
+        act = jax.random.normal(jax.random.PRNGKey(0), (n, n, c))
+        mask = jnp.ones((n, n))
+
+        def col_fn(col, m):
+            return (col * m[:, None]).sum(-1)
+
+        ref = jax.vmap(col_fn, in_axes=(1, 1))(act, mask)
+        for batch_size in (None, 20, 4, 1):
+            got = chunked_map(lambda t: col_fn(*t), (act, mask), batch_size=batch_size, in_axes=1)
+            assert got.shape == ref.shape
+            assert jnp.allclose(got, ref)
+
+        bias = jnp.arange(n * n, dtype=jnp.float32).reshape(n, n)
+        want = jax.vmap(lambda r, b: r @ b, in_axes=(0, None))(mask, bias)
+        for batch_size in (None, 4, 1):
+            got = chunked_map(
+                lambda t: t[0] @ t[1],
+                (mask, bias),
+                batch_size=batch_size,
+                in_axes=(0, None),
+            )
+            assert got.shape == want.shape
+            assert jnp.allclose(got, want)
+
+    def test_vmap_branch_bit_identical_to_jax_vmap(self) -> None:
+        act = jax.random.normal(jax.random.PRNGKey(7), (6, 8, 4))
+        fn = lambda col: jnp.sin(col) * 2.0 + 1.0  # noqa: E731
+        ref = jax.vmap(fn, in_axes=1, out_axes=1)(act)
+        got = chunked_map(fn, act, batch_size=8, in_axes=1, out_axes=1)
+        assert jnp.array_equal(got, ref)
+
+    def test_size1_guard_with_in_and_out_axes(self) -> None:
+        act = jax.random.normal(jax.random.PRNGKey(1), (4, 1, 3))
+        fn = lambda col: col + 2.0  # noqa: E731
+        ref = jax.vmap(fn, in_axes=1, out_axes=1)(act)
+        for batch_size in (None, 1, 2):
+            got = chunked_map(fn, act, batch_size=batch_size, in_axes=1, out_axes=1)
+            assert got.shape == ref.shape
+            assert jnp.allclose(got, ref)
+
+    @pytest.mark.parametrize("n,batch_size", [(13, 4), (14, 4), (12, 4), (5, 1)])
+    def test_ragged_and_divisible_in_out_negative_axes_and_grad(
+        self, n: int, batch_size: int
+    ) -> None:
+        a = jax.random.normal(jax.random.PRNGKey(2), (5, n, 3))
+        b = jax.random.normal(jax.random.PRNGKey(3), (3, n))
+        c = jnp.ones((5, 3))
+
+        def fn(tree):
+            x, y, z = tree["x"], tree["y"], tree["c"]
+            return {"sum": (x @ z[0]) + y.sum(), "scaled": y * 2.0, "const": z}
+
+        in_axes = {"x": 1, "y": -1, "c": None}
+        out_axes = {"sum": -1, "scaled": 1, "const": None}
+        xs = {"x": a, "y": b, "c": c}
+
+        ref = jax.vmap(fn, in_axes=(in_axes,), out_axes=out_axes)(xs)
+        got = chunked_map(fn, xs, batch_size=batch_size, in_axes=in_axes, out_axes=out_axes)
+        for g, r in zip(jax.tree.leaves(got), jax.tree.leaves(ref), strict=True):
+            assert g.shape == r.shape
+            assert jnp.allclose(g, r, atol=1e-5)
+
+        def loss(arr):
+            out = chunked_map(
+                lambda col: (col * c[0, :]).sum(),
+                arr,
+                batch_size=batch_size,
+                in_axes=1,
+                out_axes=0,
+            )
+            return jnp.sum(out**2)
+
+        def loss_ref(arr):
+            out = jax.vmap(lambda col: (col * c[0, :]).sum(), in_axes=1, out_axes=0)(arr)
+            return jnp.sum(out**2)
+
+        assert jnp.allclose(jax.grad(loss)(b), jax.grad(loss_ref)(b), atol=1e-5)
+
+    def test_zero_size_outputs_with_non_zero_axes(self) -> None:
+        xs = jnp.ones((5, 8, 3))
+
+        def fn(col):
+            return {"empty": jnp.zeros((0, 2), col.dtype), "norm": col.sum(-1)}
+
+        ref = jax.vmap(fn, in_axes=1, out_axes={"empty": 1, "norm": 1})(xs)
+        got = chunked_map(fn, xs, batch_size=3, in_axes=1, out_axes={"empty": 1, "norm": 1})
+        for g, r in zip(jax.tree.leaves(got), jax.tree.leaves(ref), strict=True):
+            assert g.shape == r.shape
+            assert jnp.allclose(g, r)
+
+    def test_invalid_axes_rejected(self) -> None:
+        xs = (jnp.ones((4, 3)), jnp.ones((5, 3)))
+        with pytest.raises(ValueError, match="at least one non-None"):
+            chunked_map(lambda t: t[0], xs, batch_size=2, in_axes=None)
+        with pytest.raises(ValueError, match="inconsistent mapped axis sizes"):
+            chunked_map(lambda t: t[0], xs, batch_size=2, in_axes=(0, 0))
+        with pytest.raises(ValueError, match="out of bounds"):
+            chunked_map(lambda t: t, xs[0], batch_size=2, in_axes=5)
+        with pytest.raises(TypeError, match="int or None"):
+            chunked_map(lambda t: t, xs[0], batch_size=2, in_axes=True)
+
+    def test_in_axes_non_leading_uses_less_temp_than_moveaxis(self) -> None:
+        from xtrax.tiling import lowered_memory_analysis
+
+        n = 32
+        act = jax.ShapeDtypeStruct((n, n, 16), jnp.float32)
+
+        def step(col):
+            return jnp.sin(col) * 2.0
+
+        direct = lowered_memory_analysis(
+            lambda a: chunked_map(step, a, batch_size=4, in_axes=1),
+            act,
+        )
+        moved = lowered_memory_analysis(
+            lambda a: chunked_map(step, jnp.moveaxis(a, 1, 0), batch_size=4),
+            act,
+        )
+        assert direct.temp < moved.temp

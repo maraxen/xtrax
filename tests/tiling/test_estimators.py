@@ -8,8 +8,10 @@ import jax.numpy as jnp
 import pytest
 
 from xtrax.tiling import (
+    LoweredMemory,
     device_memory_budget,
     estimate_memory_theoretical,
+    lowered_memory_analysis,
     lowered_memory_estimate,
 )
 
@@ -186,6 +188,151 @@ class TestLoweredMemoryEstimate:
 
         monkeypatch.setattr(estimators_module, "jax", _FakeJax())
         assert lowered_memory_estimate(lambda x: x, jax.ShapeDtypeStruct((0, 4), jnp.float32)) == 0
+
+
+class TestLoweredMemoryAnalysis:
+    """Breakdown of argument, output, temp, alias, and total bytes (GH #187)."""
+
+    def test_fields_sum_and_match_lowered_memory_estimate(self) -> None:
+        abstract = jax.ShapeDtypeStruct((64, 64), jnp.float32)
+
+        def fn(x):
+            return (x @ x.T).sum()
+
+        mem = lowered_memory_analysis(fn, abstract)
+        assert isinstance(mem, LoweredMemory)
+        assert mem.argument >= 64 * 64 * 4
+        assert mem.output >= 0
+        assert mem.temp >= 0
+        assert mem.alias >= 0
+        assert mem.total == mem.argument + mem.output + mem.temp
+        assert mem.total == lowered_memory_estimate(fn, abstract)
+
+    def test_attention_rows_chunking_cuts_temp_while_keeping_argument_output(self) -> None:
+        from xtrax.transforms.map import chunked_map
+
+        n, h = 16, 4
+
+        def attn_rows(act, b):
+            def row(x):
+                lg = jnp.einsum("qc,kc->qk", x, x)[None] + jnp.ones((h, 1, 1))
+                return jnp.einsum("hqk,kc->qc", jax.nn.softmax(lg, -1), x)
+
+            return chunked_map(row, act, b)
+
+        act = jax.ShapeDtypeStruct((n, n, 8), jnp.float32)
+        unbounded = lowered_memory_analysis(lambda a: attn_rows(a, None), act)
+        chunked = lowered_memory_analysis(lambda a: attn_rows(a, 4), act)
+        assert chunked.argument == unbounded.argument
+        assert chunked.output == unbounded.output
+        assert chunked.temp < unbounded.temp
+
+    def test_alias_bytes_reported_separately_without_subtracting_from_total(
+        self, monkeypatch
+    ) -> None:
+        class _AliasedAnalysis:
+            argument_size_in_bytes = 1024
+            output_size_in_bytes = 512
+            temp_size_in_bytes = 256
+            alias_size_in_bytes = 512
+
+        class _FakeCompiled:
+            def memory_analysis(self):
+                return _AliasedAnalysis()
+
+        class _FakeLowered:
+            def compile(self):
+                return _FakeCompiled()
+
+        class _FakeJitted:
+            def lower(self, *args):
+                return _FakeLowered()
+
+        class _FakeJax:
+            tree_util = jax.tree_util
+
+            def jit(self, fn):
+                return _FakeJitted()
+
+        import xtrax.tiling.estimators as estimators_module
+
+        monkeypatch.setattr(estimators_module, "jax", _FakeJax())
+        mem = lowered_memory_analysis(lambda x: x, jax.ShapeDtypeStruct((4,), jnp.float32))
+        assert mem == LoweredMemory(argument=1024, output=512, temp=256, alias=512, total=1792)
+
+    def test_missing_alias_attr_defaults_to_zero(self, monkeypatch) -> None:
+        class _NoAliasAttrAnalysis:
+            argument_size_in_bytes = 128
+            output_size_in_bytes = 64
+            temp_size_in_bytes = 32
+
+        class _FakeCompiled:
+            def memory_analysis(self):
+                return _NoAliasAttrAnalysis()
+
+        class _FakeLowered:
+            def compile(self):
+                return _FakeCompiled()
+
+        class _FakeJitted:
+            def lower(self, *args):
+                return _FakeLowered()
+
+        class _FakeJax:
+            tree_util = jax.tree_util
+
+            def jit(self, fn):
+                return _FakeJitted()
+
+        import xtrax.tiling.estimators as estimators_module
+
+        monkeypatch.setattr(estimators_module, "jax", _FakeJax())
+        mem = lowered_memory_analysis(lambda x: x, jax.ShapeDtypeStruct((4,), jnp.float32))
+        assert mem == LoweredMemory(argument=128, output=64, temp=32, alias=0, total=224)
+
+    def test_fails_loud_on_missing_or_zero_analysis(self, monkeypatch) -> None:
+        class _FakeCompiled:
+            def __init__(self, analysis):
+                self._analysis = analysis
+
+            def memory_analysis(self):
+                return self._analysis
+
+        class _FakeLowered:
+            def __init__(self, analysis):
+                self._analysis = analysis
+
+            def compile(self):
+                return _FakeCompiled(self._analysis)
+
+        class _FakeJitted:
+            def __init__(self, analysis):
+                self._analysis = analysis
+
+            def lower(self, *args):
+                return _FakeLowered(self._analysis)
+
+        class _ZeroAnalysis:
+            argument_size_in_bytes = 0
+            output_size_in_bytes = 0
+            temp_size_in_bytes = 0
+
+        import xtrax.tiling.estimators as estimators_module
+
+        for bad in (None, object(), _ZeroAnalysis()):
+
+            class _FakeJax:
+                tree_util = jax.tree_util
+
+                def __init__(self, a=bad):
+                    self._a = a
+
+                def jit(self, fn):
+                    return _FakeJitted(self._a)
+
+            monkeypatch.setattr(estimators_module, "jax", _FakeJax())
+            with pytest.raises(RuntimeError):
+                lowered_memory_analysis(lambda x: x, jax.ShapeDtypeStruct((4,), jnp.float32))
 
 
 class TestEstimateMemoryTheoretical:

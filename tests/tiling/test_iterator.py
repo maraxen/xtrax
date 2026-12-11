@@ -112,6 +112,20 @@ class TestSafeMapIterator:
         expected = jax.vmap(fn)(xs)
         assert jnp.allclose(result, expected)
 
+    def test_chunked_map_and_vmap_iterators_support_in_and_out_axes(self):
+        """ChunkedMapIterator and VmapIterator accept in_axes and out_axes (GH #186)."""
+        act = jax.random.normal(jax.random.PRNGKey(5), (6, 10, 4))
+        mask = jnp.ones((6, 10))
+        fn = lambda col, m: (col * m[:, None]).sum(-1)  # noqa: E731
+        ref = jax.vmap(fn, in_axes=(1, 1), out_axes=1)(act, mask)
+
+        got_vmap = VmapIterator()(lambda t: fn(*t), (act, mask), in_axes=1, out_axes=1)
+        got_chunked = ChunkedMapIterator(tile=4)(
+            lambda t: fn(*t), (act, mask), in_axes=1, out_axes=1
+        )
+        assert jnp.allclose(got_vmap, ref)
+        assert jnp.allclose(got_chunked, ref)
+
 
 class TestBucketIterator:
     """Test BucketIterator construction and ValueError."""

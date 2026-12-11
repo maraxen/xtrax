@@ -199,3 +199,61 @@ def test_execute_map_axis_rejects_unsupported_strategy() -> None:
 
     with pytest.raises((TypeError, TypeCheckError)):
         execute_map_axis(lambda x: x, jnp.arange(4), Scan(), None)
+
+
+class TestExecuteMapAxisCustomAxes:
+    """GH #186: execute_map_axis forwards in_axes and out_axes across strategies."""
+
+    def test_vmap_and_chunked_map_with_in_out_axes(self) -> None:
+        act = jax.random.normal(jax.random.PRNGKey(11), (4, 9, 3))
+        bias = jnp.ones((4,))
+        fn = lambda t: t[0] + t[1][:, None]  # noqa: E731
+        ref = jax.vmap(fn, in_axes=((1, None),), out_axes=1)((act, bias))
+
+        got_vmap = execute_map_axis(fn, (act, bias), Vmap(), in_axes=(1, None), out_axes=1)
+        got_chunked = execute_map_axis(
+            fn, (act, bias), ChunkedMap(batch_size=4), in_axes=(1, None), out_axes=1
+        )
+        assert got_vmap.shape == ref.shape
+        assert jnp.allclose(got_vmap, ref)
+        assert got_chunked.shape == ref.shape
+        assert jnp.allclose(got_chunked, ref)
+
+    def test_chunked_map_ordered_sink_and_indexed_sink_with_custom_axes(self) -> None:
+        records: list[int] = []
+        boundary = AxisBoundary(sink=HostRecordSink(records, ordered=True))
+        xs = jnp.arange(6 * 4).reshape(4, 6)
+
+        out = execute_map_axis(
+            lambda col: col[0],
+            xs,
+            ChunkedMap(batch_size=2),
+            boundary,
+            in_axes=1,
+            out_axes=-1,
+        )
+        jax.block_until_ready(out)
+        assert records == [0, 1, 2, 3, 4, 5]
+        assert list(out) == [0, 1, 2, 3, 4, 5]
+
+        seen: list[tuple[int, int]] = []
+
+        class IndexedSink:
+            ordered = True
+
+            def __call__(self, y: jax.Array, idx: jax.Array) -> None:
+                def _rec(v, i):
+                    seen.append((int(v), int(i)))
+                    return jnp.int32(0)
+
+                io_callback(_rec, jax.ShapeDtypeStruct((), jnp.int32), y, idx, ordered=True)
+
+        idx_boundary = AxisBoundary(sink=IndexedSink(), sink_receives_index=True)
+        execute_map_axis(
+            lambda col: col[0],
+            xs + 10,
+            ChunkedMap(batch_size=2),
+            idx_boundary,
+            in_axes=1,
+        )
+        assert seen == [(10 + i, i) for i in range(6)]

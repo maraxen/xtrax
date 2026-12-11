@@ -377,6 +377,9 @@ class BatchPlanner:
         dedup_specs: list[DedupSpec] | None = None,
         heterogeneous_axes: set[str] | None = None,
         budget: MemoryBudget | None = None,
+        *,
+        solve_batch: bool = False,
+        prefer_divisor: bool = False,
     ) -> None:
         """Initialize the planner.
 
@@ -404,10 +407,32 @@ class BatchPlanner:
                 demotion until the whole-plan estimate fits). Mutually exclusive
                 with memory_estimator: budget mode is strict (no silent fallback,
                 no implicit device-limit read) by design.
+            solve_batch: When True (requires ``budget``), search ``b`` in
+                ``[1, cardinality - 1]`` for the largest feasible
+                ``ChunkedMap(batch_size=b)`` on each demoted axis instead of
+                requiring the caller to pre-choose ``default_batch_size`` (GH #184).
+            prefer_divisor: When True (requires ``budget``), prefer the largest
+                divisor of ``spec.cardinality`` in ``[ceil(b_max / 2), b_max]``
+                when selecting a solved/derived chunk size, avoiding ragged
+                remainder compilations.
 
         Raises:
-            ValueError: If both budget and memory_estimator are provided.
+            TypeError: If ``solve_batch`` or ``prefer_divisor`` is not a ``bool``.
+            ValueError: If both ``budget`` and ``memory_estimator`` are provided,
+                or if ``solve_batch``/``prefer_divisor`` is set without ``budget``.
         """
+        if not isinstance(solve_batch, bool):
+            raise TypeError(
+                f"BatchPlanner: solve_batch must be a bool, got {type(solve_batch).__name__}"
+            )
+        if not isinstance(prefer_divisor, bool):
+            raise TypeError(
+                f"BatchPlanner: prefer_divisor must be a bool, got {type(prefer_divisor).__name__}"
+            )
+        if solve_batch and budget is None:
+            raise ValueError("BatchPlanner: solve_batch=True requires a MemoryBudget")
+        if prefer_divisor and budget is None:
+            raise ValueError("BatchPlanner: prefer_divisor=True requires a MemoryBudget")
         if budget is not None and memory_estimator is not None:
             raise ValueError(
                 "BatchPlanner: budget and memory_estimator are mutually exclusive; "
@@ -418,6 +443,8 @@ class BatchPlanner:
         self.dedup_specs = dedup_specs or []
         self.heterogeneous_axes = heterogeneous_axes or set()
         self.budget = budget
+        self.solve_batch = solve_batch
+        self.prefer_divisor = prefer_divisor
         self._missing_estimator_warned_axes: set[str] = set()
 
     def plan(self, specs: Sequence[AxisSpec]) -> BatchPlan:
@@ -670,7 +697,15 @@ class BatchPlanner:
         def _snapshot() -> tuple[AxisDecision, ...]:
             return tuple(d for d in decisions if d is not None)
 
-        candidates = [idx for idx in pending if _is_demotion_candidate(specs[idx])]
+        candidates = [
+            idx
+            for idx in pending
+            if (
+                not specs[idx].heterogeneous and specs[idx].cardinality > 1
+                if self.solve_batch
+                else _is_demotion_candidate(specs[idx])
+            )
+        ]
         estimate = budget.estimate(_snapshot())
         step = 0
         for idx in candidates:
@@ -679,18 +714,28 @@ class BatchPlanner:
             spec = specs[idx]
             step += 1
             before = estimate
-            tile = (
-                _derive_tile_from_budget(spec, budget.bytes, estimate)
-                if spec.is_unsized
-                else spec.default_batch_size
-            )
-            decisions[idx] = AxisDecision(
-                spec=spec,
-                batch_size=tile,
-                reasoning="joint-budget: demoted (pending final estimate)",
-                strategy=ChunkedMap(batch_size=tile),
-            )
-            estimate = budget.estimate(_snapshot())
+
+            def _eval_tile(b: int) -> int:
+                decisions[idx] = AxisDecision(
+                    spec=spec,
+                    batch_size=b,
+                    reasoning="joint-budget: demoted (pending final estimate)",
+                    strategy=ChunkedMap(batch_size=b),
+                )
+                return budget.estimate(_snapshot())
+
+            if self.solve_batch:
+                tile, estimate = self._solve_axis_tile(spec, budget, _eval_tile)
+            else:
+                tile = (
+                    _derive_tile_from_budget(spec, budget.bytes, estimate)
+                    if spec.is_unsized
+                    else spec.default_batch_size
+                )
+                if spec.is_unsized and self.prefer_divisor:
+                    tile = _prefer_divisor_tile(spec.cardinality, tile, spec.tile_granularity)
+                estimate = _eval_tile(tile)
+
             decisions[idx] = AxisDecision(
                 spec=spec,
                 batch_size=tile,
@@ -702,6 +747,54 @@ class BatchPlanner:
             )
 
         return estimate, len(candidates)
+
+    def _solve_axis_tile(
+        self,
+        spec: AxisSpec,
+        budget: MemoryBudget,
+        eval_tile: Callable[[int], int],
+    ) -> tuple[int, int]:
+        """Binary-search the largest feasible chunk size in ``[1, cardinality - 1]``."""
+        limit = spec.cardinality - 1
+        gran = spec.tile_granularity
+        if gran <= 1:
+            n_cands = limit
+
+            def _cand(index: int) -> int:
+                return index + 1
+        else:
+            n_cands = 1 + (limit // gran)
+
+            def _cand(index: int) -> int:
+                return 1 if index == 0 else index * gran
+
+        est_1 = eval_tile(1)
+        if est_1 > budget.bytes:
+            return 1, est_1
+
+        best_b, best_est = 1, est_1
+        lo, hi = 1, n_cands - 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate = _cand(mid)
+            est = eval_tile(candidate)
+            if est <= budget.bytes:
+                best_b, best_est = candidate, est
+                lo = mid + 1
+            else:
+                hi = mid - 1
+
+        if self.prefer_divisor and best_b > 1:
+            low_div = (best_b + 1) // 2
+            for d in range(best_b, low_div - 1, -1):
+                if spec.cardinality % d == 0 and (gran <= 1 or d % gran == 0):
+                    if d == best_b:
+                        break
+                    est_d = eval_tile(d)
+                    if est_d <= budget.bytes:
+                        return d, est_d
+
+        return best_b, best_est
 
     def _finalize_budget_reasoning(
         self,
@@ -735,7 +828,7 @@ class BatchPlanner:
             vmap_bs = vmap_decision_batch_size(spec)
             is_noop = (
                 spec.cardinality <= 1
-                if spec.is_unsized
+                if (spec.is_unsized or self.solve_batch)
                 else spec.cardinality <= spec.default_batch_size
             )
             if is_noop:
@@ -956,6 +1049,17 @@ def _resolve_per_item_bytes(spec: AxisSpec, estimated_bytes: int | None) -> int:
     return 1
 
 
+def _prefer_divisor_tile(cardinality: int, max_tile: int, granularity: int = 1) -> int:
+    """Return largest divisor of ``cardinality`` in ``[ceil(max_tile / 2), max_tile]``."""
+    if max_tile <= 1 or cardinality <= 1:
+        return max(1, max_tile)
+    low = (max_tile + 1) // 2
+    for d in range(max_tile, low - 1, -1):
+        if cardinality % d == 0 and (granularity <= 1 or d % granularity == 0):
+            return d
+    return max_tile
+
+
 def _derive_tile_from_budget(
     spec: AxisSpec,
     budget_bytes: int,
@@ -1047,6 +1151,8 @@ def plan_axis(
     estimate: int | Callable[..., Any],
     budget: int,
     memo: MutableMapping[Any, int] | None = None,
+    solve_batch: bool = False,
+    prefer_divisor: bool = False,
 ) -> AxisStrategy:
     """Choose one axis's strategy with ``BatchPlanner`` joint-budget mode.
 
@@ -1071,6 +1177,10 @@ def plan_axis(
         estimate: Bytes per live element, or a JAX-traceable callable.
         budget: Joint memory budget in bytes (``MemoryBudget.bytes``).
         memo: Optional cache of lowered per-element byte counts.
+        solve_batch: Forwarded to :class:`BatchPlanner` to solve the largest
+            feasible ``ChunkedMap`` batch size under ``budget``.
+        prefer_divisor: Forwarded to :class:`BatchPlanner` to prefer an exact
+            divisor of ``spec.cardinality`` in ``[ceil(b_max / 2), b_max]``.
 
     Returns:
         The ``AxisStrategy`` for ``spec``.
@@ -1092,5 +1202,9 @@ def plan_axis(
             return max(1, int(per_element * live))
         return int(per_element * live)
 
-    plan = BatchPlanner(budget=MemoryBudget(bytes=budget, estimate=joint_estimate)).plan([spec])
+    plan = BatchPlanner(
+        budget=MemoryBudget(bytes=budget, estimate=joint_estimate),
+        solve_batch=solve_batch,
+        prefer_divisor=prefer_divisor,
+    ).plan([spec])
     return plan.decisions[0].strategy

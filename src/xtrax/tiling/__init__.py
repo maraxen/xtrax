@@ -8,8 +8,9 @@ CORE exports (stable, always available):
     WhileCarry, StaticWhile, WhileBodyFn, WhileCondFn, fixed_step_count_cond
     make_axis_dispatch, axis_dispatch, DispatchRejected
     CarrySpec, CarryShape, DedupSpec
-    MemoryBudget, BudgetInfeasibleError, device_memory_budget, lowered_memory_estimate,
-    estimate_memory_theoretical, plan_axis
+    MemoryBudget, BudgetInfeasibleError, LoweredMemory, device_memory_budget,
+    lowered_memory_analysis, lowered_memory_estimate, estimate_memory_theoretical,
+    plan_axis
     VmapIterator, ChunkedMapIterator, JaxScanIterator, WhileLoopIterator,
     WhileLoopWithYsIterator, BucketIterator,
     MapIterator, ScanIterator
@@ -51,8 +52,10 @@ from xtrax.tiling.dispatch import (
     vmap_any_cond,
 )
 from xtrax.tiling.estimators import (
+    LoweredMemory,
     device_memory_budget,
     estimate_memory_theoretical,
+    lowered_memory_analysis,
     lowered_memory_estimate,
 )
 from xtrax.tiling.grid import make_2d_grid_specs
@@ -127,7 +130,9 @@ __all__ = [
     "DedupSpec",
     "MemoryBudget",
     "BudgetInfeasibleError",
+    "LoweredMemory",
     "device_memory_budget",
+    "lowered_memory_analysis",
     "lowered_memory_estimate",
     "make_2d_grid_specs",
     "estimate_memory_theoretical",

@@ -1,0 +1,3 @@
+- Added `LoweredMemory` and `lowered_memory_analysis` (`xtrax.tiling`) to expose XLA buffer-assignment `argument`, `output`, `temp`, `alias`, and `total` byte counts alongside backward-compatible `lowered_memory_estimate` (GitHub #187).
+- Added `in_axes` and `out_axes` with `jax.vmap` semantics to `chunked_map`, `ChunkedMapIterator`, `VmapIterator`, and `execute_map_axis`, slicing non-leading axes per chunk without full-tensor transpose copies (GitHub #186).
+- Added opt-in `solve_batch` and `prefer_divisor` keyword parameters to `BatchPlanner` and `plan_axis` to search for the largest feasible chunk size (and largest divisor in `[ceil(b_max / 2), b_max]`) under a `MemoryBudget` (GitHub #184).
