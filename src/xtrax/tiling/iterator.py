@@ -105,13 +105,15 @@ class VmapIterator(Struct):
         xs: Any,
         *,
         in_axes: Any = 0,
+        out_axes: Any = 0,
     ) -> Any:
         """Apply fn using jax.vmap.
 
         Args:
             fn: Callable to apply per-element.
             xs: Input pytree.
-            in_axes: Axis specification for vmap (default 0).
+            in_axes: Input axis specification for vmap (default 0).
+            out_axes: Output axis specification for vmap (default 0).
 
         Returns:
             Output after vmapping over the specified axis.
@@ -119,8 +121,8 @@ class VmapIterator(Struct):
         """
         # Same length-1 guard as chunked_map: never emit a vmap-of-1 (#2520).
         if _is_size1_axis(xs, in_axes):
-            return _apply_size1(fn, xs, in_axes)
-        return jax.vmap(fn, in_axes=in_axes)(xs)
+            return _apply_size1(fn, xs, in_axes=in_axes, out_axes=out_axes)
+        return jax.vmap(fn, in_axes=(in_axes,), out_axes=out_axes)(xs)
 
 
 class ChunkedMapIterator(Struct):
@@ -147,24 +149,21 @@ class ChunkedMapIterator(Struct):
         xs: Any,
         *,
         in_axes: Any = 0,
+        out_axes: Any = 0,
     ) -> Any:
         """Apply fn using chunked_map with tiling.
 
         Args:
             fn: Callable to apply per-element.
             xs: Input pytree.
-            in_axes: Axis specification (default 0; chunked_map always uses axis 0).
+            in_axes: Input axis specification (default 0; supports ``jax.vmap`` semantics).
+            out_axes: Output axis specification (default 0; supports ``jax.vmap`` semantics).
 
         Returns:
-            Output after chunked_map over the first axis.
+            Output after chunked_map along the specified axis.
 
         """
-        # Note: chunked_map always iterates over axis 0; in_axes parameter is
-        # accepted for protocol compatibility.
-        if in_axes != 0:
-            msg = "ChunkedMapIterator currently only supports in_axes=0"
-            raise NotImplementedError(msg)
-        return chunked_map(fn, xs, batch_size=self.tile)
+        return chunked_map(fn, xs, batch_size=self.tile, in_axes=in_axes, out_axes=out_axes)
 
 
 class JaxScanIterator(Struct):

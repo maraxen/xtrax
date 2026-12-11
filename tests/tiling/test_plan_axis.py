@@ -188,3 +188,14 @@ class TestPlanAxisCallableEstimate:
     def test_callable_without_abstract_args_rejected(self) -> None:
         with pytest.raises(TypeError, match="abstract args"):
             plan_axis(_spec(), estimate=lambda x: x, budget=1000)
+
+
+class TestPlanAxisSolveBatch:
+    """GH #184: plan_axis threads solve_batch and prefer_divisor to BatchPlanner."""
+
+    def test_solve_batch_and_prefer_divisor(self) -> None:
+        spec = AxisSpec(name="pair_rows", cardinality=12, default_batch_size=12)
+        solved = plan_axis(spec, estimate=1000, budget=5000, solve_batch=True)
+        assert solved == ChunkedMap(batch_size=5)
+        aligned = plan_axis(spec, estimate=1000, budget=5000, solve_batch=True, prefer_divisor=True)
+        assert aligned == ChunkedMap(batch_size=4)

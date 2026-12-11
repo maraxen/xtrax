@@ -27,6 +27,7 @@ Spec: .praxia/docs/specs/260706_joint-budget-batch-planner.md
 
 import math
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import jax
@@ -70,6 +71,83 @@ def device_memory_budget(fraction: float = 0.9, device: Any | None = None) -> in
     return int(stats["bytes_limit"] * fraction)
 
 
+@dataclass(frozen=True, slots=True)
+class LoweredMemory:
+    """XLA compile-time buffer-assignment breakdown in bytes.
+
+    Attributes:
+        argument: Argument buffer bytes (``argument_size_in_bytes``).
+        output: Output buffer bytes (``output_size_in_bytes``).
+        temp: Transient/scratch buffer bytes (``temp_size_in_bytes``).
+        alias: Donated/aliased buffer bytes (``alias_size_in_bytes``; 0 when
+            unreported). Reported separately and NOT subtracted from ``total``.
+        total: Sum ``argument + output + temp`` (matches ``lowered_memory_estimate``).
+    """
+
+    argument: int
+    output: int
+    temp: int
+    alias: int
+    total: int
+
+
+def lowered_memory_analysis(fn: Callable[..., Any], *abstract_args: Any) -> LoweredMemory:
+    """Return XLA's compile-time buffer-assignment breakdown for ``fn``.
+
+    Lowers and compiles ``fn`` ahead-of-time for the given abstract inputs
+    (``jax.ShapeDtypeStruct`` or concrete arrays -- only shapes/dtypes are used)
+    and reads ``Compiled.memory_analysis()``. Returns argument, output, temp,
+    alias, and total bytes as a :class:`LoweredMemory` dataclass.
+
+    Args:
+        fn: JAX-traceable callable to analyze.
+        *abstract_args: Abstract inputs, e.g.
+            ``jax.ShapeDtypeStruct((1024, 128), jnp.float32)``.
+
+    Returns:
+        :class:`LoweredMemory` containing ``argument``, ``output``, ``temp``,
+        ``alias``, and ``total`` (``argument + output + temp``).
+
+    Raises:
+        RuntimeError: If the backend provides no usable memory analysis for
+            this computation, or reports ``<= 0`` total bytes for non-empty
+            inputs. No silent fallback.
+    """
+    compiled = jax.jit(fn).lower(*abstract_args).compile()
+    analysis = compiled.memory_analysis()
+    arg_size = getattr(analysis, "argument_size_in_bytes", None)
+    out_size = getattr(analysis, "output_size_in_bytes", None)
+    temp_size = getattr(analysis, "temp_size_in_bytes", None)
+    if analysis is None or arg_size is None or out_size is None or temp_size is None:
+        raise RuntimeError(
+            "backend returned no usable memory_analysis() for this computation; "
+            "provide a hand-written MemoryBudget.estimate instead."
+        )
+    argument = int(arg_size)
+    output = int(out_size)
+    temp = int(temp_size)
+    alias_raw = getattr(analysis, "alias_size_in_bytes", 0)
+    alias = 0 if alias_raw is None else int(alias_raw)
+    total = argument + output + temp
+    if total <= 0:
+        has_positive_arg = any(
+            getattr(leaf, "shape", None) is not None and math.prod(leaf.shape) > 0
+            for leaf in jax.tree_util.tree_leaves(abstract_args)
+        )
+        if has_positive_arg:
+            raise RuntimeError(
+                "backend reported 0 bytes for computation with non-empty inputs; "
+                "provide a hand-written MemoryBudget.estimate instead."
+            )
+    return LoweredMemory(
+        argument=argument,
+        output=output,
+        temp=temp,
+        alias=alias,
+        total=total,
+    )
+
+
 def lowered_memory_estimate(fn: Callable[..., Any], *abstract_args: Any) -> int:
     """Estimate peak memory of ``fn`` from XLA's own buffer assignment.
 
@@ -96,29 +174,7 @@ def lowered_memory_estimate(fn: Callable[..., Any], *abstract_args: Any) -> int:
         RuntimeError: If the backend provides no memory analysis for this
             computation. No silent fallback.
     """
-    compiled = jax.jit(fn).lower(*abstract_args).compile()
-    analysis = compiled.memory_analysis()
-    sizes = [
-        getattr(analysis, attr, None)
-        for attr in ("argument_size_in_bytes", "output_size_in_bytes", "temp_size_in_bytes")
-    ]
-    if analysis is None or any(size is None for size in sizes):
-        raise RuntimeError(
-            "backend returned no usable memory_analysis() for this computation; "
-            "provide a hand-written MemoryBudget.estimate instead."
-        )
-    total = int(sum(size for size in sizes if size is not None))
-    if total <= 0:
-        has_positive_arg = any(
-            getattr(leaf, "shape", None) is not None and math.prod(leaf.shape) > 0
-            for leaf in jax.tree_util.tree_leaves(abstract_args)
-        )
-        if has_positive_arg:
-            raise RuntimeError(
-                "backend reported 0 bytes for computation with non-empty inputs; "
-                "provide a hand-written MemoryBudget.estimate instead."
-            )
-    return total
+    return lowered_memory_analysis(fn, *abstract_args).total
 
 
 def _validate_theoretical_inputs(

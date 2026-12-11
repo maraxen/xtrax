@@ -97,7 +97,14 @@ import jax.numpy as jnp
 
 from xtrax.stages.boundaries import AxisBoundary
 from xtrax.tiling.strategy import ChunkedMap, Vmap
-from xtrax.transforms.map import _apply_size1, _is_size1_axis, chunked_map
+from xtrax.transforms.map import (
+    _apply_size1,
+    _is_size1_axis,
+    _is_zero_axis_spec,
+    _mapped_cardinality,
+    _normalize_in_axes,
+    chunked_map,
+)
 
 
 class ExecutorError(Exception):
@@ -130,9 +137,14 @@ def _sink_receives_index(boundary: AxisBoundary | None) -> bool:
     return bool(boundary.sink_receives_index)
 
 
-def _attach_index(xs: Any) -> tuple[Any, jax.Array]:
-    """Pair ``xs`` with ``int32`` positions along the leading axis."""
-    n = jax.tree.leaves(xs)[0].shape[0]
+def _attach_index(xs: Any, in_axes: Any = 0) -> tuple[Any, jax.Array]:
+    """Pair ``xs`` with ``int32`` positions along the mapped axis."""
+    if _is_zero_axis_spec(in_axes):
+        n = jax.tree.leaves(xs)[0].shape[0]
+    else:
+        xs_leaves, xs_treedef = jax.tree.flatten(xs)
+        norm_in = _normalize_in_axes(xs_leaves, xs_treedef, xs, in_axes)
+        n = _mapped_cardinality(xs_leaves, norm_in)
     return xs, jnp.arange(n, dtype=jnp.int32)
 
 
@@ -196,14 +208,19 @@ def execute_map_axis(
     xs: Any,
     strategy: Vmap | ChunkedMap,
     boundary: AxisBoundary | None = None,
+    *,
+    in_axes: Any = 0,
+    out_axes: Any = 0,
 ) -> Any:
     """Execute one `Vmap`/`ChunkedMap` axis, firing `tap`/`sink` per step and `fuse` once after.
 
     Args:
         fn: Per-element function to apply.
-        xs: Input pytree; the leading axis is iterated.
+        xs: Input pytree.
         strategy: `Vmap` or `ChunkedMap` -- selects the iteration strategy.
         boundary: Optional `AxisBoundary` for this axis.
+        in_axes: Input mapped axis specification (``jax.vmap`` semantics, default 0).
+        out_axes: Output mapped axis specification (``jax.vmap`` semantics, default 0).
 
     Returns:
         The (optionally fused) stacked output.
@@ -220,7 +237,8 @@ def execute_map_axis(
         position, including on a remainder chunk.
     """
     with_index = _sink_receives_index(boundary)
-    mapped_xs = _attach_index(xs) if with_index else xs
+    mapped_xs = _attach_index(xs, in_axes=in_axes) if with_index else xs
+    effective_in_axes = (in_axes, 0) if with_index else in_axes
     wrapped = _wrap_step(fn, boundary, with_index=with_index)
 
     if isinstance(strategy, Vmap):
@@ -235,11 +253,11 @@ def execute_map_axis(
             raise ExecutorError(msg)
         # Unordered Vmap. A length-1 axis is a direct call, not a vmap (#2520).
         # The ordered-boundary rejection above is unchanged.
-        if _is_size1_axis(mapped_xs, 0):
-            ys = _apply_size1(wrapped, mapped_xs)
+        if _is_size1_axis(mapped_xs, effective_in_axes):
+            ys = _apply_size1(wrapped, mapped_xs, in_axes=effective_in_axes, out_axes=out_axes)
         else:
             try:
-                ys = jax.vmap(wrapped)(mapped_xs)
+                ys = jax.vmap(wrapped, in_axes=(effective_in_axes,), out_axes=out_axes)(mapped_xs)
             except ValueError as exc:
                 if "Cannot `vmap` ordered IO callback" not in str(exc):
                     raise
@@ -261,16 +279,28 @@ def execute_map_axis(
         if _has_ordered_op(boundary):
             # jax.lax.map(..., batch_size=B) always batches via jax.vmap internally,
             # for ANY B >= 1 (verified empirically -- even batch_size=1 raises "Cannot
-            # vmap ordered IO callback"; only batch_size=None, a pure sequential
-            # jax.lax.map == jax.lax.scan, tolerates ordered=True). There is no
-            # partially-batched path that preserves ordering, so strategy.batch_size
-            # is NOT honored here: an ordered ChunkedMap axis always runs one element at
-            # a time, regardless of the configured batch_size. This is a real,
-            # possibly large performance cliff relative to the unordered path -- see
-            # the module docstring; it is not a corner case, it is unconditional.
-            ys = jax.lax.map(wrapped, mapped_xs)
+            # vmap ordered IO callback"; only batch_size=1 sequential scan or
+            # jax.lax.map(batch_size=None) tolerates ordered=True). Route in_axes/
+            # out_axes through sequential chunked_map(..., batch_size=1), and keep
+            # the default axis-0 path on jax.lax.map(wrapped, mapped_xs).
+            if _is_zero_axis_spec(effective_in_axes) and _is_zero_axis_spec(out_axes):
+                ys = jax.lax.map(wrapped, mapped_xs)
+            else:
+                ys = chunked_map(
+                    wrapped,
+                    mapped_xs,
+                    batch_size=1,
+                    in_axes=effective_in_axes,
+                    out_axes=out_axes,
+                )
         else:
-            ys = chunked_map(wrapped, mapped_xs, batch_size=strategy.batch_size)
+            ys = chunked_map(
+                wrapped,
+                mapped_xs,
+                batch_size=strategy.batch_size,
+                in_axes=effective_in_axes,
+                out_axes=out_axes,
+            )
         return _apply_fuse(ys, boundary)
 
     msg = f"execute_map_axis: unsupported strategy type {type(strategy)}"

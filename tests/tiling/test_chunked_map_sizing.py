@@ -202,3 +202,123 @@ class TestUnsizedBatchPlannerExecution:
         strategy = plan_axis(spec, estimate=64, budget=256)
         assert isinstance(strategy, ChunkedMap)
         assert strategy.batch_size == 4
+
+
+class TestSolveBatchAndPreferDivisor:
+    """GH #184: opt-in chunk-size solver and divisor-of-n preference under MemoryBudget."""
+
+    @pytest.mark.parametrize("default_batch_size", [16, 8, 4, 2])
+    def test_gh184_repro_solves_chunk_size_regardless_of_default(
+        self, default_batch_size: int
+    ) -> None:
+        n, per_item, cap = 16, 1000, 4000
+
+        def est(decisions) -> int:
+            s = decisions[0].strategy
+            return per_item * (n if isinstance(s, Vmap) else s.batch_size)
+
+        spec = AxisSpec(name="pair_rows", cardinality=n, default_batch_size=default_batch_size)
+        decision = (
+            BatchPlanner(budget=MemoryBudget(bytes=cap, estimate=est), solve_batch=True)
+            .plan([spec])
+            .decisions[0]
+        )
+        assert isinstance(decision.strategy, ChunkedMap)
+        assert decision.strategy.batch_size == 4
+        assert decision.batch_size == 4
+
+    def test_solves_with_fixed_overhead(self) -> None:
+        n, fixed, per_item, cap = 16, 1500, 1000, 4000
+
+        def est(decisions) -> int:
+            s = decisions[0].strategy
+            return fixed + per_item * (n if isinstance(s, Vmap) else s.batch_size)
+
+        spec = AxisSpec(name="rows", cardinality=n, default_batch_size=n)
+        decision = (
+            BatchPlanner(budget=MemoryBudget(bytes=cap, estimate=est), solve_batch=True)
+            .plan([spec])
+            .decisions[0]
+        )
+        assert isinstance(decision.strategy, ChunkedMap)
+        assert decision.strategy.batch_size == 2  # 1500 + 2*1000 = 3500 <= 4000
+
+    def test_solve_batch_raises_only_when_b_equals_1_exceeds_budget(self) -> None:
+        n, fixed, per_item, cap = 16, 3500, 1000, 4000
+
+        def est(decisions) -> int:
+            s = decisions[0].strategy
+            return fixed + per_item * (n if isinstance(s, Vmap) else s.batch_size)
+
+        spec = AxisSpec(name="rows", cardinality=n, default_batch_size=n)
+        with pytest.raises(BudgetInfeasibleError):
+            BatchPlanner(budget=MemoryBudget(bytes=cap, estimate=est), solve_batch=True).plan(
+                [spec]
+            )
+
+    def test_prefer_divisor_picks_largest_divisor_in_half_window(self) -> None:
+        # n=12, cap=5000, per_item=1000 => b_max=5; largest divisor in [3, 5] is 4
+        spec12 = AxisSpec(name="rows", cardinality=12, default_batch_size=12)
+
+        def est12(decisions) -> int:
+            s = decisions[0].strategy
+            return 1000 * (12 if isinstance(s, Vmap) else s.batch_size)
+
+        d12 = (
+            BatchPlanner(
+                budget=MemoryBudget(bytes=5000, estimate=est12),
+                solve_batch=True,
+                prefer_divisor=True,
+            )
+            .plan([spec12])
+            .decisions[0]
+        )
+        assert isinstance(d12.strategy, ChunkedMap)
+        assert d12.strategy.batch_size == 4
+
+        # Prime n=13 => no divisor in [3, 5], keeps b_max=5
+        spec13 = AxisSpec(name="rows", cardinality=13, default_batch_size=13)
+
+        def est13(decisions) -> int:
+            s = decisions[0].strategy
+            return 1000 * (13 if isinstance(s, Vmap) else s.batch_size)
+
+        d13 = (
+            BatchPlanner(
+                budget=MemoryBudget(bytes=5000, estimate=est13),
+                solve_batch=True,
+                prefer_divisor=True,
+            )
+            .plan([spec13])
+            .decisions[0]
+        )
+        assert isinstance(d13.strategy, ChunkedMap)
+        assert d13.strategy.batch_size == 5
+
+    def test_solve_batch_respects_tile_granularity_and_multi_axis(self) -> None:
+        spec_a = AxisSpec(name="a", cardinality=12, default_batch_size=12, tile_granularity=4)
+        spec_b = AxisSpec(name="b", cardinality=10, default_batch_size=10)
+
+        def est_multi(decisions) -> int:
+            live = 1
+            for d in decisions:
+                live *= d.spec.cardinality if isinstance(d.strategy, Vmap) else d.batch_size
+            return 100 * live
+
+        # Full vmap = 12000; demote a to b=1 (est 1000 > 500), then demote b to 5 (1*5*100=500)
+        plan = BatchPlanner(
+            budget=MemoryBudget(bytes=500, estimate=est_multi),
+            solve_batch=True,
+        ).plan([spec_a, spec_b])
+        assert plan.decisions[0].strategy == ChunkedMap(batch_size=1)
+        assert plan.decisions[1].strategy == ChunkedMap(batch_size=5)
+
+    def test_validation_guards(self) -> None:
+        with pytest.raises(ValueError, match="solve_batch=True requires a MemoryBudget"):
+            BatchPlanner(solve_batch=True)
+        with pytest.raises(ValueError, match="prefer_divisor=True requires a MemoryBudget"):
+            BatchPlanner(prefer_divisor=True)
+        with pytest.raises(TypeError, match="solve_batch"):
+            BatchPlanner(budget=MemoryBudget(bytes=1000), solve_batch=1)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="prefer_divisor"):
+            BatchPlanner(budget=MemoryBudget(bytes=1000), prefer_divisor="yes")  # type: ignore[arg-type]
