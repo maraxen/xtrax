@@ -213,7 +213,6 @@ select = [ "E", "F", "I", "UP", "S110"] # includes S110 (try-except-pass), added
 "tests/eda/test_render_errors.py" = ["E402"]
 "port/reference/**/*.py" = ["UP047"]
 "src/xtrax/fileguard/_node.py" = ["UP"]
-"src/xtrax/pack/_node.py" = ["UP"]
 "src/xtrax/run/writer_liveness.py" = ["UP"]
 
 [tool.jaxlint]
@@ -299,6 +298,9 @@ forbidden_modules = ["xtrax.export"]
 
 [[tool.importlinter.contracts]]
 name = "Campaign EDA isolation from external frameworks"
+# WP53: `cisternal` (and its CLI/MCP/telemetry dependencies) remains forbidden in
+# `xtrax.eda`. Stdlib-only `cisternal_core` (a separate top-level distribution) IS
+# permitted in `xtrax.eda` via `xtrax.pack` (e.g. `xtrax.eda.campaign.reader`).
 type = "forbidden"
 source_modules = ["xtrax.eda"]
 forbidden_modules = [
