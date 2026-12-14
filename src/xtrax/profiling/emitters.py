@@ -78,9 +78,7 @@ def resolve_bathos_probe_path(
     resolved_dir = probe_dir.resolve()
     resolved_candidate = candidate.resolve()
     if not resolved_candidate.is_relative_to(resolved_dir):
-        raise ClaimValidityError(
-            f"resolved probe path {resolved_candidate} escapes {resolved_dir}"
-        )
+        raise ClaimValidityError(f"resolved probe path {resolved_candidate} escapes {resolved_dir}")
     return candidate
 
 
