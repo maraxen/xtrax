@@ -276,6 +276,19 @@ def capture_compared_call_env() -> dict[str, dict[str, Any]]:
                     "reason": "jax_not_loaded",
                 },
             }
+        if "jax._src.xla_bridge" in sys.modules and not _jax_backend_initialized(jax_mod):
+            return {
+                "jax_backend": {
+                    "status": "not_applicable",
+                    "value": None,
+                    "reason": "not_initialised",
+                },
+                "device_kinds": {
+                    "status": "not_applicable",
+                    "value": None,
+                    "reason": "not_initialised",
+                },
+            }
         return _capture_initialized_jax(jax_mod)
     except Exception as exc:  # noqa: BLE001 - compared_call must never fail the wrapped call
         return {
