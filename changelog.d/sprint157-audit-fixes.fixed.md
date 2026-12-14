@@ -1,0 +1,3 @@
+- Fixed `chunked_map` axis broadcasting for pytrees containing `None` nodes, validated `batch_size` (rejecting `bool`, non-`int`, and `<= 0`) and fast-path empty/mismatched axis lengths, enforced `jax.vmap` invariance when `out_axes` includes `None`, handled Python scalar outputs, and preserved sequential `batch_size=1` callbacks on all-empty outputs.
+- Updated `MapIterator` protocol to include `out_axes`, preserved `donate_argnums` (`alias`) in `lowered_memory_analysis` for already-jitted functions, and enabled `solve_batch`/`prefer_divisor` to solve `heterogeneous=True` axes under `BatchPlanner`.
+- Guarded `FileLock` acquisition assertions in `test_file_lock_12s_lease_held_10s_renews_and_commits` inside `try ... finally` cleanup.

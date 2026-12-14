@@ -21,6 +21,8 @@ __provenance__ = Provenance(
 
 T: type
 
+_UNMAPPED = object()
+
 
 def _none_leaf(node: Any) -> bool:
     """None is an unmapped prefix, not an empty pytree node."""
@@ -28,9 +30,16 @@ def _none_leaf(node: Any) -> bool:
 
 
 def _broadcast_axes(xs: Any, in_axes: Any) -> list[Any]:
-    """One axis per leaf of ``xs``. None means that leaf is not mapped."""
+    """One axis per real leaf of ``xs`` (skipping ``None`` pytree nodes)."""
     broadcasted = jax.tree.broadcast(in_axes, xs, is_leaf=_none_leaf)
-    return jax.tree.flatten(broadcasted, is_leaf=_none_leaf)[0]
+
+    def _mark(subtree: Any, axis: Any) -> Any:
+        if axis is None:
+            return jax.tree.map(lambda _leaf: _UNMAPPED, subtree)
+        return jax.tree.map(lambda _leaf: axis, subtree)
+
+    aligned = jax.tree.map(_mark, xs, broadcasted, is_leaf=_none_leaf)
+    return [None if ax is _UNMAPPED else ax for ax in jax.tree.leaves(aligned)]
 
 
 def _is_size1_axis(xs: Any, in_axes: Any) -> bool:
@@ -74,8 +83,9 @@ def _apply_size1(
 
     out_leaves, out_treedef = jax.tree.flatten(out)
     norm_out = _normalize_out_axes(out_leaves, out_treedef, out, out_axes)
+    _validate_unmapped_out_axes(fn, xs, in_axes, out_axes, norm_out)
     expanded = [
-        leaf if ax is None else jnp.expand_dims(leaf, axis=ax)
+        leaf if ax is None else jnp.expand_dims(jnp.asarray(leaf), axis=ax)
         for leaf, ax in zip(out_leaves, norm_out, strict=True)
     ]
     return jax.tree.unflatten(out_treedef, expanded)
@@ -128,9 +138,21 @@ def _normalize_out_axes(
     if len(raw_axes) != len(out_leaves):
         raise ValueError("chunked_map out_axes treedef does not match output treedef")
     return [
-        _normalize_axis(axis, len(leaf.shape), allow_insert=True, role="out_axes")
+        _normalize_axis(axis, len(jnp.shape(leaf)), allow_insert=True, role="out_axes")
         for leaf, axis in zip(out_leaves, raw_axes, strict=True)
     ]
+
+
+def _validate_unmapped_out_axes(
+    fn: Callable[..., Any],
+    xs: Any,
+    in_axes: Any,
+    out_axes: Any,
+    norm_out: list[int | None],
+) -> None:
+    """Enforce ``jax.vmap`` invariance whenever an ``out_axes`` leaf is ``None``."""
+    if any(ax is None for ax in norm_out):
+        jax.eval_shape(jax.vmap(fn, in_axes=(in_axes,), out_axes=out_axes), xs)
 
 
 def _mapped_cardinality(xs_leaves: list[Any], norm_in: list[int | None]) -> int:
@@ -194,6 +216,7 @@ def _chunked_map_without_zero_size(
     n = _mapped_cardinality(xs_leaves, norm_in)
     flat_struct, treedef = jax.tree.flatten(out_struct)
     norm_out = _normalize_out_axes(flat_struct, treedef, out_struct, out_axes)
+    _validate_unmapped_out_axes(fn, xs, in_axes, out_axes, norm_out)
     empty_set = set(empty)
     kept = [i for i in range(len(flat_struct)) if i not in empty_set]
     kept_out_axes = [norm_out[i] for i in kept]
@@ -233,6 +256,7 @@ def _chunked_map_with_axes(
     norm_in: list[int | None],
     n: int,
     batch_size: int,
+    in_axes: Any,
     out_axes: Any,
 ) -> Any:
     """Chunk ``fn`` along arbitrary ``in_axes`` / ``out_axes`` via scan without copying ``xs``."""
@@ -245,6 +269,7 @@ def _chunked_map_with_axes(
     out_struct = jax.eval_shape(fn, jax.tree.unflatten(xs_treedef, elem_leaves))
     out_struct_leaves, out_treedef = jax.tree.flatten(out_struct)
     norm_out = _normalize_out_axes(out_struct_leaves, out_treedef, out_struct, out_axes)
+    _validate_unmapped_out_axes(fn, xs, in_axes, out_axes, norm_out)
 
     mapped = [
         (idx, leaf, ax)
@@ -361,9 +386,24 @@ def chunked_map[T](
     Returns:
         Result of applying ``fn`` to ``xs`` placed along ``out_axes``.
     """
+    if batch_size is not None:
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int):
+            raise TypeError(
+                "chunked_map batch_size must be a positive int or None, "
+                f"got {type(batch_size).__name__}"
+            )
+        if batch_size <= 0:
+            raise ValueError(f"chunked_map batch_size must be a positive int, got {batch_size}")
+
     if _is_zero_axis_spec(in_axes) and _is_zero_axis_spec(out_axes):
         # Fast path for the default axis-0 contract: keeps behavior bit-identical.
-        n = jax.tree.leaves(xs)[0].shape[0]
+        leaves = jax.tree.leaves(xs)
+        if not leaves:
+            raise ValueError("chunked_map must have at least one array leaf")
+        lengths = [leaf.shape[0] for leaf in leaves]
+        if any(length != lengths[0] for length in lengths[1:]):
+            raise ValueError(f"chunked_map got inconsistent mapped axis sizes: {lengths}")
+        n = lengths[0]
 
         # vmap (and lax.map's per-chunk vmap) over a length-1 axis miscompiles (#2520).
         if n == 1:
@@ -373,18 +413,19 @@ def chunked_map[T](
         if batch_size is None or n <= batch_size:
             return jax.vmap(fn)(xs)
 
+        # lax.map(batch_size=1) vmaps every element. Sequential map does not.
+        # Keep batch_size == 1 ahead of zero-size splitting so sequential callbacks execute.
+        if batch_size == 1:
+            return jax.lax.map(fn, xs)
+
         # lax.map reshapes each output leaf with a -1 axis, which divides by a zero-size
         # trailing extent (#6151). Zero-size leaves carry no data, so chunk only the rest.
         if (split := _split_zero_size_outputs(fn, xs)) is not None:
             return _chunked_map_without_zero_size(fn, xs, batch_size, *split)
 
-        # lax.map(batch_size=1) vmaps every element. Sequential map does not.
-        if batch_size == 1:
-            return jax.lax.map(fn, xs)
-
         # Peel a remainder of 1 so the final chunk is not a vmap-of-1. The prefix
         # length is a multiple of batch_size, and batch_size > 1 here.
-        if batch_size > 1 and n % batch_size == 1:
+        if n % batch_size == 1:
             prefix = jax.tree.map(lambda leaf: leaf[:-1], xs)
             last = jax.tree.map(lambda leaf: leaf[-1:], xs)
             prefix_ys = jax.lax.map(fn, prefix, batch_size=batch_size)
@@ -408,9 +449,11 @@ def chunked_map[T](
     if batch_size is None or n <= batch_size:
         return jax.vmap(fn, in_axes=(in_axes,), out_axes=out_axes)(xs)
 
-    if (split := _split_zero_size_outputs(fn, xs, in_axes=in_axes)) is not None:
+    if batch_size > 1 and (split := _split_zero_size_outputs(fn, xs, in_axes=in_axes)) is not None:
         return _chunked_map_without_zero_size(
             fn, xs, batch_size, *split, in_axes=in_axes, out_axes=out_axes
         )
 
-    return _chunked_map_with_axes(fn, xs, xs_leaves, xs_treedef, norm_in, n, batch_size, out_axes)
+    return _chunked_map_with_axes(
+        fn, xs, xs_leaves, xs_treedef, norm_in, n, batch_size, in_axes, out_axes
+    )

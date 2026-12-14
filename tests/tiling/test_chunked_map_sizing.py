@@ -322,3 +322,39 @@ class TestSolveBatchAndPreferDivisor:
             BatchPlanner(budget=MemoryBudget(bytes=1000), solve_batch=1)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="prefer_divisor"):
             BatchPlanner(budget=MemoryBudget(bytes=1000), prefer_divisor="yes")  # type: ignore[arg-type]
+
+    def test_solve_batch_solves_heterogeneous_axes_and_unsized_prefer_divisor(self) -> None:
+        for default_bs in (0, 5):
+            spec = AxisSpec(
+                name="het",
+                cardinality=10,
+                default_batch_size=default_bs,
+                heterogeneous=True,
+            )
+
+            def est(decisions) -> int:
+                d = decisions[0]
+                live = d.spec.cardinality if isinstance(d.strategy, Vmap) else d.batch_size
+                return 100 * live
+
+            decision = (
+                BatchPlanner(budget=MemoryBudget(bytes=300, estimate=est), solve_batch=True)
+                .plan([spec])
+                .decisions[0]
+            )
+            assert decision.strategy == ChunkedMap(batch_size=3)
+            assert "demoted to ChunkedMap(batch_size=3)" in decision.reasoning
+
+        unsized_het = AxisSpec(
+            name="het_div",
+            cardinality=12,
+            default_batch_size=0,
+            heterogeneous=True,
+            element_input_bytes=10,
+        )
+        div_decision = (
+            BatchPlanner(budget=MemoryBudget(bytes=50), prefer_divisor=True)
+            .plan([unsized_het])
+            .decisions[0]
+        )
+        assert div_decision.strategy == ChunkedMap(batch_size=4)

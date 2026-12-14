@@ -36,10 +36,10 @@ class MapIterator(Protocol):
     Maps a function over an axis without carrying state. Signature:
         fn: Callable — function to apply per-element
         xs: Any — pytree of arrays; first axis will be iterated
-        in_axes: Any — specifies which axes to iterate over (default: 0)
+        in_axes: Any — specifies which input axes to iterate over (default: 0)
+        out_axes: Any — specifies where mapped output axes are placed (default: 0)
 
-    Returns: ys where tree_structure(ys) == tree_structure(xs) but with
-    the mapped axis consumed.
+    Returns: ys matching jax.vmap output placement.
     """
 
     def __call__(
@@ -48,16 +48,18 @@ class MapIterator(Protocol):
         xs: Any,
         *,
         in_axes: Any = 0,
+        out_axes: Any = 0,
     ) -> Any:
         """Apply fn over the first (or specified) axis of xs.
 
         Args:
             fn: Callable to apply per-element.
             xs: Input pytree; iteration happens over axis 0 (or in_axes).
-            in_axes: Axis specification (default 0).
+            in_axes: Input axis specification (default 0).
+            out_axes: Output axis specification (default 0).
 
         Returns:
-            Output pytree with iterated axis consumed.
+            Output pytree placed along out_axes.
 
         """
         ...
