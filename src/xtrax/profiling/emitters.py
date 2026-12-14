@@ -265,7 +265,14 @@ def _emit_to_path(
     eff_run_id = (
         bathos_run_id.strip()
         if bathos_run_id is not None
-        else (os.environ.get("BTH_RUN_ID", "").strip() if capture_bathos_env else "")
+        else (
+            (
+                os.environ.get("BTH_CHILD_RUN_ID", "").strip()
+                or os.environ.get("BTH_RUN_ID", "").strip()
+            )
+            if capture_bathos_env
+            else ""
+        )
     )
     if eff_run_id:
         merged_config["bathos_run_id"] = eff_run_id

@@ -228,3 +228,25 @@ def test_emitters_has_zero_bathos_imports() -> None:
                 assert alias.name.split(".")[0] != "bathos"
         elif isinstance(node, ast.ImportFrom) and node.module:
             assert node.module.split(".")[0] != "bathos"
+
+
+def test_emit_probe_record_prefers_bth_child_run_id_over_bth_run_id(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    bth_out = tmp_path / "bth_out"
+    monkeypatch.setenv("BTH_OUTPUT_DIR", str(bth_out))
+    monkeypatch.setenv("BTH_CHILD_RUN_ID", "child-run-123")
+    monkeypatch.setenv("BTH_RUN_ID", "parent-run-999")
+
+    rec = emit_probe_record_to_bathos(
+        probe_id="probe_child_run",
+        stage=1,
+        n_atoms=16,
+        platform="cpu",
+        metrics={"wall_ms": 1.0},
+        git_sha=SHA_A,
+    )
+    assert rec.config["bathos_run_id"] == "child-run-123"
+    saved = ProbeRecord.read(bth_out / "probe_records" / "probe_child_run.probe.json")
+    assert saved.config["bathos_run_id"] == "child-run-123"

@@ -1,0 +1,1 @@
+- `xtrax.profiling.emitters.emit_probe_record_to_bathos` now checks `BTH_CHILD_RUN_ID` before `BTH_RUN_ID` when capturing bathos run identity, and `xtrax.telemetry.env_capture.capture_compared_call_env` avoids initializing an uninitialized `jax._src.xla_bridge` backend.

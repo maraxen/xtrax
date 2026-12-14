@@ -240,3 +240,30 @@ def test_capture_compared_call_env_when_jax_not_loaded_and_device_error() -> Non
     _assert_bathos_plugin_shape(failed)
     assert failed["jax_backend"]["status"] == "failed:RuntimeError"
     assert failed["device_kinds"]["status"] == "failed:RuntimeError"
+
+
+def test_capture_compared_call_env_skips_uninitialized_xla_bridge() -> None:
+    called = False
+
+    def _boom() -> list[object]:
+        nonlocal called
+        called = True
+        return []
+
+    uninit_jax = SimpleNamespace(__version__="0.10.2", devices=_boom)
+    uninit_bridge = SimpleNamespace(backends_are_initialized=lambda: False)
+    with patch.dict(sys.modules, {"jax": uninit_jax, "jax._src.xla_bridge": uninit_bridge}):
+        res = capture_compared_call_env()
+
+    assert called is False
+    _assert_bathos_plugin_shape(res)
+    assert res["jax_backend"] == {
+        "status": "not_applicable",
+        "value": None,
+        "reason": "not_initialised",
+    }
+    assert res["device_kinds"] == {
+        "status": "not_applicable",
+        "value": None,
+        "reason": "not_initialised",
+    }
