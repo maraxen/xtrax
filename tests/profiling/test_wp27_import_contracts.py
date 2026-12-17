@@ -62,7 +62,7 @@ def test_pyproject_uses_bathos_extra_not_controller() -> None:
     data = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
     extras = data["project"]["optional-dependencies"]
     assert "controller" not in extras
-    assert extras["bathos"] == ["bathos>=0.19.0,<0.22"]
+    assert extras["bathos"] == ["bathos>=0.19.0,<0.25"]
 
 
 def test_importlinter_forbids_bathos_in_xtrax_core_and_passes() -> None:
